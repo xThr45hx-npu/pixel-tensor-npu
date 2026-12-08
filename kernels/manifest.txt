@@ -18,6 +18,9 @@ fc 7168 2048 128 64 fc7168x2048_r128
 fc 2048 7168 16 64 fc2048x7168_r16
 fc 32000 2048 16 64 fc32000x2048_r16
 expert 16 lfm2moe_expert_rot_m16.g6map exprot_m16
+# exloop <dir>: exprot_m16 with a DIVE p0 loop (loop_cave.s, hook at 0xa1a2): p1 = all experts of a layer (stride 0x553000);
+# control block at input+0x20000 = int32 idx[16], n, x stride, out stride; pass k: idx[k] on x + k*xs -> out + k*os
+exloop exprot_m16_loop
 # horizontally fused groups (one call for weights sharing an input): q|k|v (3072) and dense gate|up (14336; no 128-row: its p1 layout differs)
 fc 3072 2048 2 64 fc3072x2048_r2
 fc 3072 2048 16 64 fc3072x2048_r16

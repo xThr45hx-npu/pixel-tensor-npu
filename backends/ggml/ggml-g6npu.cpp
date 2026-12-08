@@ -9,6 +9,10 @@
 //                per (expert, ≤16 tokens), for rotated per-channel Q4_0 experts (Gnarl's rot+GPTQ export): the backend
 //                applies x' = R1 x on the CPU, the program carries blockdiag(H256)/16 before down. Enabled by
 //                G6NPU_EXPERTS=rot (a stock GGUF's experts would be wrong under the rotated program).
+//                With the looped program (manifest "exloop", G6NPU_EXLOOP=0 disables): all experts of a layer live in ONE
+//                buffer (expert e at e × p1 bytes) and a loop in the program's DIVE image runs n passes per call, reading
+//                idx[k], n and the input/output strides from the input: a decode token runs its n_used experts in ONE
+//                NPU call; batches run up to G6NPU_LOOP_N (8, max 16) (expert, ≤16 tokens) chunks per call.
 // Everything else (norms, attention, conv1d, router, KV cache) stays on llama.cpp's CPU backend.
 // Env: G6NPU_KERNELS (template dir), G6NPU_EXPERTS=rot, G6NPU_DISABLE=1, G6NPU_VERBOSE=1, G6NPU_MAX_SLICES (4), G6NPU_IDLE_MS (wake-lock
 // release after idle, default 500). Needs root (NPU device) and LD_LIBRARY_PATH=/system/lib64:/vendor/lib64 first.
@@ -40,7 +44,7 @@ bool verbose() { static int v = getenv("G6NPU_VERBOSE") ? 1 : 0; return v; }
 #define G6LOG(...) do { if (verbose()) { fprintf(stderr, "[g6npu] " __VA_ARGS__); } } while (0)
 
 struct tpl_fc { int N, K, rows, chunk; std::string dir; g6_prog * prog = nullptr; };
-struct tpl_ex { int M; std::string map, dir; g6_prog * prog = nullptr; g6_rotmap * rmap = nullptr; };
+struct tpl_ex { int M; std::string map, dir, loop_dir; g6_prog * prog = nullptr, * loop = nullptr; g6_rotmap * rmap = nullptr; };
 
 struct fc_graph { int rows; void * g; g6_buf * in; g6_buf * out; };
 struct packed_fc {                       // one weight tensor (sliced along N when N = slices × template N)
@@ -48,7 +52,17 @@ struct packed_fc {                       // one weight tensor (sliced along N wh
     std::vector<g6_buf *> p1;           // per slice
     std::vector<std::vector<fc_graph>> graphs;   // [slice][bucket]
 };
-struct packed_moe { std::vector<g6_buf *> p1; };   // per expert (rotated program layout)
+struct packed_moe { std::vector<g6_buf *> p1; g6_buf * all = nullptr; };   // per expert, or all experts in one buffer (loop)
+// looped expert program (kernels/exprot_m16_loop/loop_cave.s): control block at input + LOOP_CTL = int32 idx[16], n, xs, os;
+// pass k: weights = p1 + idx[k] × 0x553000, x = input + k × xs (16 rows f32), out = output + k × os (16 rows).
+// Decode (one token): xs = 0, os = 8 KB (each pass's row 0 survives the next pass's overlapping write). Batch: one 16-row
+// block per chunk, xs = LOOP_XS (128 KB + control page), os = 128 KB.
+constexpr size_t LOOP_CTL = 0x20000, LOOP_XS = 0x21000, LOOP_OS = 0x20000, LOOP_ROW = 0x2000;
+constexpr int LOOP_MAXN = 16;
+void loop_ctl(void * in, const int32_t * idx, int n, uint32_t xs, uint32_t os) {
+    char * c = (char *) in + LOOP_CTL; memcpy(c, idx, n * sizeof(int32_t));
+    *(int32_t *) (c + 0x40) = n; *(uint32_t *) (c + 0x44) = xs; *(uint32_t *) (c + 0x48) = os;
+}
 
 struct inflight { void * req; int slot; };
 
@@ -59,6 +73,8 @@ struct state {
     std::vector<tpl_fc> fcs;
     tpl_ex ex;
     void * ex_graph = nullptr;
+    bool ex_loop = false; int loop_n = 8;         // looped program on; chunks per batch call
+    std::vector<g6_buf *> ex_in1, ex_out1;        // looped program, one-token ring (small buffers: flush cost is per buffer)
     std::vector<g6_buf *> ex_in, ex_out;          // ring of in-flight expert slots
     std::unordered_map<const void *, packed_fc *> fc_cache;   // key: weight data pointer (or first member's, for groups)
     struct group {                                            // weights sharing one input → one NPU call (q|k|v, gate|up)
@@ -72,8 +88,9 @@ struct state {
     bool awake = true;
     std::thread idle;
     int idle_ms = 500;
-    double t_pack = 0;
-    long n_calls = 0;
+    double t_pack = 0, t_mm = 0;               // packing; wall time in run_mul_mat (G6NPU_PROF=1 prints at exit)
+    double t_moe[2] = {0, 0}, t_wait[2] = {0, 0};   // run_moe wall time without packing / time blocked on the NPU: [decode, batch]
+    long n_calls = 0, n_moe[2] = {0, 0}, n_moe_calls[2] = {0, 0};
 };
 state & S() { static state s; return s; }
 
@@ -111,6 +128,7 @@ bool init_state() {
         if (sscanf(line, "%15s", kind) != 1) continue;
         if (!strcmp(kind, "fc") && sscanf(line, "%*s %d %d %d %d %255s", &N, &K, &R, &C, a) == 5) s.fcs.push_back({N, K, R, C, kd + "/" + a});
         else if (!strcmp(kind, "expert") && sscanf(line, "%*s %d %255s %255s", &M, a, b) == 3) { s.ex.M = M; s.ex.map = kd + "/" + a; s.ex.dir = kd + "/" + b; }
+        else if (!strcmp(kind, "exloop") && sscanf(line, "%*s %255s", a) == 1) s.ex.loop_dir = kd + "/" + a;
     }
     fclose(f);
     s.dev = g6_open(6);
@@ -121,6 +139,12 @@ bool init_state() {
         s.ex.rmap = g6_rotmap_load(s.ex.map.c_str()); s.ex.prog = g6_load(s.dev, s.ex.dir.c_str());
         s.experts = s.ex.rmap && s.ex.prog;
         if (!s.experts) GGML_LOG_WARN("g6npu: expert template/map not loaded — experts stay on CPU\n");
+        const char * el = getenv("G6NPU_EXLOOP");
+        if (s.experts && s.ex.M == 16 && !s.ex.loop_dir.empty() && !(el && !strcmp(el, "0"))) {
+            s.ex.loop = g6_load(s.dev, s.ex.loop_dir.c_str()); s.ex_loop = s.ex.loop != nullptr;
+            if (!s.ex_loop) GGML_LOG_WARN("g6npu: cannot load looped expert program %s — one call per expert\n", s.ex.loop_dir.c_str());
+            if (const char * e = getenv("G6NPU_LOOP_N")) s.loop_n = std::max(1, std::min(LOOP_MAXN, atoi(e)));
+        }
     }
     s.last_use = now_ms();
     s.idle = std::thread([] {
@@ -132,7 +156,12 @@ bool init_state() {
         }
     });
     s.idle.detach();
-    GGML_LOG_INFO("g6npu: Tensor G6 NPU ready: %zu FC templates, experts %s (%s)\n", s.fcs.size(), s.experts ? "on (rotated)" : "off", kd.c_str());
+    if (getenv("G6NPU_PROF")) atexit([] { state & st = S();
+        for (int b = 0; b < 2; ++b) fprintf(stderr, "[g6npu] prof %s: moe %.1f ms (wait %.1f) %ld nodes %ld calls\n", b ? "batch " : "decode",
+                                            st.t_moe[b], st.t_wait[b], st.n_moe[b], st.n_moe_calls[b]);
+        fprintf(stderr, "[g6npu] prof: mul_mat %.1f ms, all calls %ld, pack %.0f ms\n", st.t_mm, st.n_calls, st.t_pack); });
+    GGML_LOG_INFO("g6npu: Tensor G6 NPU ready: %zu FC templates, experts %s (%s)\n", s.fcs.size(),
+                  s.experts ? (s.ex_loop ? "on (rotated, looped)" : "on (rotated)") : "off", kd.c_str());
     return true;
 }
 bool ready() { static bool ok = init_state(); return ok; }
@@ -287,16 +316,21 @@ bool is_exps(const ggml_tensor * w, const char * kind) { return w && strstr(w->n
 packed_moe * pack_moe(const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * down) {
     state & s = S(); auto it = s.moe_cache.find(down->data); if (it != s.moe_cache.end()) return it->second;
     double a = now_ms(); auto * p = new packed_moe; const int E = (int) down->ne[2]; const size_t sz = g6_rotmap_p1_size(s.ex.rmap);
+    if (s.ex_loop) { GGML_ASSERT(sz == 0x553000 && "looped program stride"); p->all = g6_alloc(s.dev, sz * E); GGML_ASSERT(p->all); }
     for (int e = 0; e < E; ++e) {
-        g6_buf * b = g6_alloc(s.dev, sz);
-        if (g6_pack_rot_expert_q40(b->host, s.ex.rmap, (const char *) gate->data + e * gate->nb[2], (const char *) up->data + e * up->nb[2], (const char *) down->data + e * down->nb[2])) {
+        g6_buf * b = p->all ? nullptr : g6_alloc(s.dev, sz); void * dst = p->all ? (char *) p->all->host + (size_t) e * sz : b->host;
+        if (g6_pack_rot_expert_q40(dst, s.ex.rmap, (const char *) gate->data + e * gate->nb[2], (const char *) up->data + e * up->nb[2], (const char *) down->data + e * down->nb[2])) {
             GGML_ABORT("g6npu: %s expert %d is not per-channel Q4_0 (block scales differ within a row) — use the rotated per-channel export", down->name, e);
         }
-        g6_flush(b); p->p1.push_back(b);
+        if (b) { g6_flush(b); p->p1.push_back(b); }
     }
+    if (p->all) g6_flush(p->all);
     if (!s.ex_graph) {
-        s.ex_graph = g6_bind_buf(s.dev, s.ex.prog, p->p1[0]); GGML_ASSERT(s.ex_graph);
-        for (int i = 0; i < 8; ++i) { s.ex_in.push_back(g6_alloc(s.dev, g6_in_size(s.ex_graph, 0))); s.ex_out.push_back(g6_alloc(s.dev, g6_out_size(s.ex_graph, 0))); }
+        s.ex_graph = p->all ? g6_bind_buf(s.dev, s.ex.loop, p->all) : g6_bind_buf(s.dev, s.ex.prog, p->p1[0]); GGML_ASSERT(s.ex_graph);
+        const size_t ni = p->all ? s.loop_n * LOOP_XS : g6_in_size(s.ex_graph, 0), no = p->all ? s.loop_n * LOOP_OS : g6_out_size(s.ex_graph, 0);
+        if (p->all) GGML_ASSERT(g6_in_size(s.ex_graph, 0) == LOOP_OS && g6_out_size(s.ex_graph, 0) == LOOP_OS && s.ex.M == 16);
+        for (int i = 0; i < 8; ++i) { s.ex_in.push_back(g6_alloc(s.dev, ni)); s.ex_out.push_back(g6_alloc(s.dev, no)); }
+        if (p->all) for (int i = 0; i < 4; ++i) { s.ex_in1.push_back(g6_alloc(s.dev, LOOP_XS)); s.ex_out1.push_back(g6_alloc(s.dev, LOOP_OS + LOOP_MAXN * LOOP_ROW)); }
     }
     release_src(gate); release_src(up); release_src(down);
     s.t_pack += now_ms() - a; s.moe_cache[down->data] = p; G6LOG("packed %s: %d experts in %.0f ms\n", down->name, E, now_ms() - a);
@@ -321,21 +355,59 @@ void run_moe(ggml_tensor * dst) {
     for (int t = 0; t < T; ++t) for (int j = 0; j < n_used; ++j) {
         int e = *(const int32_t *) ((const char *) ids->data + t * ids->nb[1] + j * ids->nb[0]); if (e >= 0 && e < E) by_e[e].push_back({t, j});
     }
-    struct job { void * req; int slot; std::vector<std::pair<int, int>> tok; };
-    std::vector<job> ring; const int NS = (int) s.ex_in.size(); int next = 0;
+    struct dst_row { int t, j; size_t off; };                            // dst (token, slot) ← output bytes at off
+    struct job { void * req; int slot; std::vector<dst_row> rows; };
+    std::vector<job> ring; int next = 0;
+    std::vector<g6_buf *> & rin = (p->all && T == 1) ? s.ex_in1 : s.ex_in, & rout = (p->all && T == 1) ? s.ex_out1 : s.ex_out;
+    const int NS = (int) rin.size();
+    const int bt = T > 1;
     auto finish = [&](job & jb) {
-        GGML_ASSERT(g6_wait(jb.req) == 0); g6_invalidate(s.ex_out[jb.slot]); const float * o = (const float *) s.ex_out[jb.slot]->host;
-        for (size_t r = 0; r < jb.tok.size(); ++r) memcpy((char *) dst->data + jb.tok[r].first * dst->nb[2] + jb.tok[r].second * dst->nb[1], o + r * D, D * sizeof(float));
+        const double w0 = now_ms(); GGML_ASSERT(g6_wait(jb.req) == 0); s.t_wait[bt] += now_ms() - w0; g6_invalidate(rout[jb.slot]); const char * o = (const char *) rout[jb.slot]->host;
+        for (const dst_row & r : jb.rows) memcpy((char *) dst->data + r.t * dst->nb[2] + r.j * dst->nb[1], o + r.off, D * sizeof(float));
     };
-    for (int e = 0; e < E; ++e) for (size_t c = 0; c < by_e[e].size(); c += Mx) {
-        if ((int) ring.size() == NS) { finish(ring.front()); ring.erase(ring.begin()); }
-        const int slot = next; next = (next + 1) % NS; float * in = (float *) s.ex_in[slot]->host;
-        job jb{nullptr, slot, {}}; const size_t n = std::min<size_t>(Mx, by_e[e].size() - c);
-        for (size_t r = 0; r < n; ++r) { jb.tok.push_back(by_e[e][c + r]); memcpy(in + r * D, xr.data() + (size_t) by_e[e][c + r].first * D, D * sizeof(float)); }
-        // rows n..Mx-1 keep stale data: their outputs are never read
-        g6_flush(s.ex_in[slot]); GGML_ASSERT(g6_set_param(s.ex_graph, 1, p->p1[e]) == 0);
-        jb.req = g6_submit(s.dev, s.ex_graph, &s.ex_in[slot], 1, &s.ex_out[slot], 1); GGML_ASSERT(jb.req); s.n_calls++;
+    auto take_slot = [&]() { if ((int) ring.size() == NS) { finish(ring.front()); ring.erase(ring.begin()); } const int sl = next; next = (next + 1) % NS; return sl; };
+    auto submit = [&](job && jb) {
+        g6_flush(rin[jb.slot]); jb.req = g6_submit(s.dev, s.ex_graph, &rin[jb.slot], 1, &rout[jb.slot], 1); GGML_ASSERT(jb.req); s.n_calls++;
         ring.push_back(std::move(jb));
+    };
+    if (p->all) {                                                       // looped program: one weight buffer per layer
+        GGML_ASSERT(g6_set_param(s.ex_graph, 1, p->all) == 0);
+        if (T == 1) {                                                   // decode: the token's experts in one call
+            int32_t ex[LOOP_MAXN]; int n = 0; job jb{nullptr, 0, {}};
+            for (int j = 0; j < n_used && n < LOOP_MAXN; ++j) {
+                const int e = *(const int32_t *) ((const char *) ids->data + j * ids->nb[0]); if (e < 0 || e >= E) continue;
+                ex[n] = e; jb.rows.push_back({0, j, (size_t) n * LOOP_ROW}); ++n;
+            }
+            GGML_ASSERT(n_used <= LOOP_MAXN);
+            if (n) {
+                jb.slot = take_slot(); char * in = (char *) rin[jb.slot]->host;
+                memcpy(in, xr.data(), D * sizeof(float)); loop_ctl(in, ex, n, 0, LOOP_ROW); submit(std::move(jb));
+            }
+        } else {                                                        // batch: up to loop_n (expert, ≤16 tokens) chunks per call
+            job jb{nullptr, -1, {}}; int32_t ex[LOOP_MAXN]; int n = 0;
+            auto flush_job = [&]() { if (!n) return; loop_ctl(rin[jb.slot]->host, ex, n, (uint32_t) LOOP_XS, (uint32_t) LOOP_OS); submit(std::move(jb)); jb = job{nullptr, -1, {}}; n = 0; };
+            for (int e = 0; e < E; ++e) for (size_t c = 0; c < by_e[e].size(); c += Mx) {
+                if (n == 0) jb.slot = take_slot();
+                float * xb = (float *) ((char *) rin[jb.slot]->host + n * LOOP_XS); const size_t cnt = std::min<size_t>(Mx, by_e[e].size() - c);
+                for (size_t r = 0; r < cnt; ++r) {
+                    const auto & tj = by_e[e][c + r]; memcpy(xb + r * D, xr.data() + (size_t) tj.first * D, D * sizeof(float));
+                    jb.rows.push_back({tj.first, tj.second, n * LOOP_OS + r * D * sizeof(float)});
+                }
+                ex[n++] = e;                                            // rows cnt..15 of the block keep stale data, never read
+                if (n == s.loop_n) flush_job();
+            }
+            flush_job();
+        }
+        for (auto & jb : ring) finish(jb);
+        return;
+    }
+    for (int e = 0; e < E; ++e) for (size_t c = 0; c < by_e[e].size(); c += Mx) {
+        const int slot = take_slot(); float * in = (float *) rin[slot]->host;
+        job jb{nullptr, slot, {}}; const size_t n = std::min<size_t>(Mx, by_e[e].size() - c);
+        for (size_t r = 0; r < n; ++r) { jb.rows.push_back({by_e[e][c + r].first, by_e[e][c + r].second, r * D * sizeof(float)}); memcpy(in + r * D, xr.data() + (size_t) by_e[e][c + r].first * D, D * sizeof(float)); }
+        // rows n..Mx-1 keep stale data: their outputs are never read
+        GGML_ASSERT(g6_set_param(s.ex_graph, 1, p->p1[e]) == 0);
+        submit(std::move(jb));
     }
     for (auto & jb : ring) finish(jb);
 }
@@ -380,8 +452,11 @@ ggml_status be_graph_compute(ggml_backend_t, ggml_cgraph * cgraph) {
         ggml_tensor * node = cgraph->nodes[i];
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
         switch (node->op) {
-            case GGML_OP_MUL_MAT: run_mul_mat(node); break;
-            case GGML_OP_MUL_MAT_ID: if (is_exps(node->src[0], "ffn_down")) run_moe(node); break;   // gate/up: fused into down
+            case GGML_OP_MUL_MAT: { const double a = now_ms(); run_mul_mat(node); s.t_mm += now_ms() - a; break; }
+            case GGML_OP_MUL_MAT_ID: if (is_exps(node->src[0], "ffn_down")) {                    // gate/up: fused into down
+                const double a = now_ms(), pk = s.t_pack; const long c = s.n_calls; run_moe(node);
+                const int b = node->src[2]->ne[1] > 1; s.t_moe[b] += now_ms() - a - (s.t_pack - pk); s.n_moe[b]++; s.n_moe_calls[b] += s.n_calls - c;
+            } break;
             case GGML_OP_GLU: break;                                                              // fused
             case GGML_OP_NONE: case GGML_OP_RESHAPE: case GGML_OP_VIEW: case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE: break;
             default: GGML_ABORT("g6npu: unsupported op %s", ggml_op_desc(node));

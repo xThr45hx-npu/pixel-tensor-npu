@@ -5,7 +5,8 @@ backends, tools, apps, models/*/ code, docs). It does not cover:
 
 - Compiled NPU programs (kernels/*/desc.bin, p0.bin, p2.bin and other DGC0 output) are produced with Google's Tensor
   SDK / compiler. They are shared separately (like the AOT-compiled models published on Hugging Face and packaged in
-  apps as Google's own docs describe), not under this MIT license. The Tensor SDK / compiler itself is never
+  apps as Google's own docs describe), not under this MIT license: https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6
+  and https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6, each under its model's license. The Tensor SDK / compiler itself is never
   redistributed by this project.
 - Google vendor libraries (/vendor/lib64/libedgetpu_util.so, libedgetpu_litert.so, libedgetpu_tflite_compiler.so,
   ...). They are not included; the runtime loads the copies already on the device.
@@ -16,7 +17,8 @@ backends, tools, apps, models/*/ code, docs). It does not cover:
 - models/bonsai27/dspark.c follows PrismML-Eng/llama.cpp (branch prism, MIT, Copyright (c) 2023-2026 The ggml authors)
   src/models/dspark.cpp and common/speculative.cpp; bn_vision.cpp builds on llama.cpp's mtmd. Bonsai-27B and its DSpark
   drafter are PrismML's models (see their repositories for the model licenses); no weights are included here.
-- The compiled Bonsai-27B NPU programs and the offline tooling that builds them are not included.
+- The compiled Bonsai-27B NPU programs are published separately (https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6,
+  Apache-2.0 like Bonsai-27B); the offline tooling that builds them is not included.
 - g4/: the compiled G4 NPU programs (FC / expert / attention templates, test models), vendor descriptor captures and the
   offline tooling that builds the programs are not included. g4/backends/ggml/llama-kv-restore-hook.patch is a patch to
   llama.cpp (MIT, The ggml authors).

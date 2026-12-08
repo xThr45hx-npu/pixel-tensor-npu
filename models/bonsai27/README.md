@@ -29,8 +29,10 @@ weight matmul on the G6 NPU. llama.cpp is used only for the vocabulary (tokenize
 | `santafe_stub.c`, `build.sh` | build: `LLAMA_DIR=<built llama.cpp turboquant tree> ./build.sh` |
 
 ## Not included
-The compiled NPU programs (per-layer `desc`/`p0`/`p1`/`p2` parts under `<model_dir>`) and the offline tooling that builds
-them are not part of this repository (see `NOTICE`). The engine runs as root today (`/dev/edgetpu-soc`); the no-root app
+The compiled NPU programs (`desc`/`p0`/`p1`/`p2` parts under `<model_dir>`) are published on Hugging Face:
+[`xThr45hx/Bonsai-27B-Tensor_G6`](https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6) (`Bonsai-27B-Tensor_G6/` = the
+`<model_dir>`; fused layout, 4.4 GB incl. the DSpark drafter programs). The offline tooling that builds them is not part of
+this repository (see `NOTICE`). The engine runs as root today (`/dev/edgetpu-soc`); the no-root app
 path documented for the LFM backend has not been tried with it yet.
 
 Usage: `bonsai_npu <gguf> <model_dir> [-p prompt] [-n n] [-c ctx] [--chat] [--spec N] [--dspark f] ...` (full option list

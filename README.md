@@ -1,14 +1,21 @@
 # Tensor G6 NPU Runtime — direct, native inference on the Pixel 11 NPU
 
 An independent C runtime for the Google Tensor G6 NPU (Pixel 11, `santafe_a0`), plus a llama.cpp backend on top of it.
-It loads NPU programs, packs weights into the NPU's own layouts at load time, and submits work straight to
-`/dev/edgetpu-soc` — no LiteRT, NNAPI or Google runtime libraries on the inference path. No Google code is included;
-the NPU protocol and program formats were worked out by reverse engineering on our own device.
+It loads NPU programs, packs weights into the NPU's own layouts at load time, and submits work through the NPU
+userspace library that ships on the device (`/vendor/lib64/libedgetpu_util.so`, its DarwinnApi2 C API: device, dma-buf
+import, graph registration, submit) — no LiteRT, NNAPI or AICore on the inference path. No Google code is included in
+this repository; the program formats, weight layouts and driver interface were worked out by reverse engineering on our
+own device. (The Tensor G4 runtime in `g4/` goes one step further: raw ioctls, no vendor libraries at all.)
+
+**Ready-to-run models (Tensor_G6) on Hugging Face:**
+[`xThr45hx/LFM2.5-8B-A1B-Tensor_G6`](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6) (GGUF + NPU program
+templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6)
+(compiled NPU programs for `models/bonsai27`).
 
 ## What works (measured on a Pixel 11 Pro XL)
 - **LLM on the NPU through llama.cpp.** `backends/ggml` (`GGML_G6NPU`) runs every weight matmul of LFM2.5-8B-A1B on the
-  NPU (MoE experts fused per expert, dense layers grouped, 128k-vocab head included); attention, norms and KV cache stay on
-  the CPU. Weights are packed at load by C packers that are byte-identical to the compiler's own layouts.
+  NPU (MoE experts fused, a token's 4 experts in one NPU call; dense layers grouped; 128k-vocab head included); attention,
+  norms and KV cache stay on the CPU. Weights are packed at load by C packers that are byte-identical to the compiler's own layouts.
   - Needle-in-a-haystack, SELinux **enforcing**, inference server **without root**, thermal-gated, same model as stock CPU
     llama.cpp (upstream fd27b20, Q4_0, repack on), every answer correct:
 
@@ -25,10 +32,15 @@ the NPU protocol and program formats were worked out by reverse engineering on o
     (a cool `llama-bench` burst gives tg32 35.1, tg32 @ depth 4096 20.1). The NPU's real wins are prompt speed, CPU load and
     sustained (non-throttling) throughput; short-context generation is still faster on the CPU.
   - `llama-bench` as an unprivileged app uid under enforcing: pp512 259.8, tg32 17.35 t/s.
+  - Looped expert program (2026-12-08, `kernels/exprot_m16_loop`): a 152-byte loop patched into the expert program's DIVE
+    control code runs several experts per call from one per-layer weight buffer: 88 → 22 expert calls per token, MoE time
+    −13 to −16 % in decode and −13 to −36 % in prefill, output bit-identical, greedy text identical.
   - Google Camera photo + video while our server generated, NNAPI `google-edgetpu` still working during and after,
     0 NPU errors in dmesg.
-- **Bonsai-27B (1-bit) end to end on the NPU** (`models/bonsai27`): 132 NPU programs, 3.76 GB of weights at ~1.17
-  bits/weight, logits match llama.cpp (cos ≥ 0.99997, identical greedy text); decode 4.88 tok/s; 5,462-token needle with
+- **Bonsai-27B (1-bit) end to end on the NPU** (`models/bonsai27`; programs:
+  [`xThr45hx/Bonsai-27B-Tensor_G6`](https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6)): 3.76 GB of weights at ~1.17
+  bits/weight (132 per-layer programs on 2026-11-04; the published set uses the later fused layout, 69 programs + 65 T=4
+  variants on the same weights), logits match llama.cpp (cos ≥ 0.99997, identical greedy text); decode 4.88 tok/s; 5,462-token needle with
   prefill 13.3 tok/s, ~10 tok/s generation with speculative drafting, 0.49 J per prompt token, 0.13 CPU cores.
 - **Tensor G4 (Pixel 9) too** (`g4/`): `libnpu_g4` drives the G4 NPU with no vendor libraries at all (raw ioctls + VII
   commands, own descriptors; outputs and descriptors byte-identical to Google's library), plus a llama.cpp backend that
@@ -58,13 +70,14 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | 2026-11-19 | `libnpu_g4`: fully raw Tensor G4 runtime, outputs 12/12 and descriptors 30/30 byte-identical to the vendor library | `g4/` |
 | 2026-11-20 | LFM2.5-8B-A1B all-NPU on the G4 incl. attention; sustained 4,000 tokens 2.5× CPU-only (2026-11-21) | `g4/` |
 | 2026-12-05 | public release (G6 runtime, LFM backend, Bonsai-27B engine, G4 runtime) | |
+| 2026-12-08 | LFM2.5 MoE: a token's 4 experts in one NPU call (looped expert program, 88 → 22 expert calls per token); compiled models published on Hugging Face | `kernels/exprot_m16_loop/`, [Hugging Face](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6) |
 
 
 ## Layout
 | dir | what | language |
 |---|---|---|
 | `core/` | `libnpu_g6.so`: device open, memory power state + wake lock, cross-process NPU lock, dma-buf buffers, program load/bind, weight swap, submit/wait ring, weight packers. Stable C header `include/npu_g6.h`, functions `g6_*`. | C |
-| `kernels/` | NPU program templates per op × shape × batch bucket (weights are packed at load) + manifest | data |
+| `kernels/` | manifest + layout maps for the NPU program templates (per op × shape × batch bucket; weights are packed at load). The compiled templates are in [`xThr45hx/LFM2.5-8B-A1B-Tensor_G6`](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6) (`Tensor_G6_kernels/`) | data |
 | `backends/ggml/` | llama.cpp backend (`GGML_G6NPU`): claims the weight matmuls, fuses known patterns into single programs | C++ |
 | `backends/litert_plugin/` | LiteRT compiler plugin serving precompiled programs to unchanged LiteRT apps | C |
 | `llama/` | llama.cpp build/wiring scripts (CPU + Vulkan PowerVR + OpenCL + G6NPU), turbo3 KV CPU fast path patch | scripts |
@@ -78,16 +91,26 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 Production code is C/C++; Python is only used offline (a Python prototype spent 35 of 135 ms per token in host code).
 
 ## Running
-NPU programs are compiled per model shape (see `docs/PIPELINE.md`); weights come from the GGUF at load time.
+NPU programs are compiled per model shape (see `docs/PIPELINE.md`); weights come from the GGUF at load time. Ready-made
+programs and weights for the two models above are on Hugging Face:
+
+| model | Hugging Face | runs with |
+|---|---|---|
+| LFM2.5-8B-A1B (Tensor_G6) | [`xThr45hx/LFM2.5-8B-A1B-Tensor_G6`](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6): `LFM2.5-8B-A1B-Tensor_G6.gguf` + `Tensor_G6_kernels/` | llama.cpp + `backends/ggml` |
+| Bonsai-27B 1-bit (Tensor_G6) | [`xThr45hx/Bonsai-27B-Tensor_G6`](https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6): `Bonsai-27B-Tensor_G6/` (+ PrismML's `Bonsai-27B-Q1_0.gguf`) | `models/bonsai27` (`bonsai_npu`) |
+
 - Library path first: `LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:$PREFIX/lib`.
 - Env: `G6_MPS=6 G6_WL_TPU=6 G6_WL_MEM=6` (memory power state + wake lock: removes the clock ramp per request).
   Every process takes `/data/local/tmp/.npu_lock` (flock) in `g6_open` (`G6_NOLOCK=1` opts out).
-- LLM: `G6NPU_EXPERTS=rot llama-server -m <recipe.gguf> -t 4 -tb 6 --no-repack` (recipe GGUF from `tools/g6gguf_recipe`).
+- LLM: `G6NPU_EXPERTS=rot G6NPU_KERNELS=<dir>/Tensor_G6_kernels llama-server -m LFM2.5-8B-A1B-Tensor_G6.gguf -t 4 -tb 6
+  --no-repack` (the GGUF is the recipe built by `tools/g6gguf_recipe`; `G6NPU_EXLOOP=0` = one NPU call per expert).
+- Bonsai-27B: `bonsai_npu <dir>/Bonsai-27B-Q1_0.gguf <dir>/Bonsai-27B-Tensor_G6 --chat -p "..."` (root).
 - Device access: root, or an app uid on the EdgeTPU allowlist (see above).
 
-Status: research-grade. Not solved yet: fewer NPU calls per token (each costs ~0.4 ms CPU), attention/KV on the NPU for
-long context, other framework adapters (ONNX Runtime, ExecuTorch, MNN) on the same C ABI.
+Status: research-grade. Not solved yet: fewer NPU calls per token beyond the experts (each call costs ~0.4 ms CPU),
+attention/KV on the NPU for long context, other framework adapters (ONNX Runtime, ExecuTorch, MNN) on the same C ABI.
 
 ## License
 MIT (see `LICENSE`), Copyright (c) 2026 xThr45hx. `NOTICE` lists what the license does not cover (compiled NPU
-programs, Google vendor libraries, the LiquidAI-derived chat template, llama.cpp).
+programs, Google vendor libraries, the LiquidAI-derived chat template, llama.cpp). The models on Hugging Face keep their
+own licenses (LFM Open License v1.0 for LFM2.5, Apache-2.0 for Bonsai-27B).
