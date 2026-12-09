@@ -27,3 +27,7 @@ fc 3072 2048 16 64 fc3072x2048_r16
 fc 3072 2048 128 64 fc3072x2048_r128
 fc 14336 2048 2 64 fc14336x2048_r2
 fc 14336 2048 16 64 fc14336x2048_r16
+# attn <dir>: attention chunk programs (G6NPU_ATTN=1, backends/ggml/ggml-g6npu-attn.inc): <dir>/C1_B<b> (one token) and
+# <dir>/C64_B<b> (64 tokens), b = 1024..16384; q f32 [8, rows, 64], per kv head K int8 [b, 64] + V uint4 [b, 64] + f32 row
+# scales, mask f32 [rows, b] -> unnormalized o [8, rows, 64] + (row max, row sum) [8, rows, 2]. Programs on Hugging Face.
+attn attn

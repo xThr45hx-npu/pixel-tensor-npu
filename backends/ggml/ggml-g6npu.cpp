@@ -13,7 +13,8 @@
 //                buffer (expert e at e × p1 bytes) and a loop in the program's DIVE image runs n passes per call, reading
 //                idx[k], n and the input/output strides from the input: a decode token runs its n_used experts in ONE
 //                NPU call; batches run up to G6NPU_LOOP_N (8, max 16) (expert, ≤16 tokens) chunks per call.
-// Everything else (norms, attention, conv1d, router, KV cache) stays on llama.cpp's CPU backend.
+//   FLASH_ATTN_EXT  G6NPU_ATTN=1: attention over an int8 mirror of the KV cache on the NPU (ggml-g6npu-attn.inc).
+// Everything else (norms, conv1d, router, KV cache, short-context attention) stays on llama.cpp's CPU backend.
 // Env: G6NPU_KERNELS (template dir), G6NPU_EXPERTS=rot, G6NPU_DISABLE=1, G6NPU_VERBOSE=1, G6NPU_MAX_SLICES (4), G6NPU_IDLE_MS (wake-lock
 // release after idle, default 500). Needs root (NPU device) and LD_LIBRARY_PATH=/system/lib64:/vendor/lib64 first.
 #include "ggml-g6npu.h"
@@ -35,6 +36,7 @@
 #include <vector>
 
 #include <sys/mman.h>
+#include <arm_neon.h>
 #include <unistd.h>
 
 namespace {
@@ -93,6 +95,7 @@ struct state {
     long n_calls = 0, n_moe[2] = {0, 0}, n_moe_calls[2] = {0, 0};
 };
 state & S() { static state s; return s; }
+std::string & attn_dir() { static std::string d; return d; }   // manifest `attn <dir>` (ggml-g6npu-attn.inc)
 
 const tpl_fc * find_fc(int N, int K, int rows) {      // exact N, else the largest template N that divides N (slices)
     const tpl_fc * best = nullptr;
@@ -129,6 +132,7 @@ bool init_state() {
         if (!strcmp(kind, "fc") && sscanf(line, "%*s %d %d %d %d %255s", &N, &K, &R, &C, a) == 5) s.fcs.push_back({N, K, R, C, kd + "/" + a});
         else if (!strcmp(kind, "expert") && sscanf(line, "%*s %d %255s %255s", &M, a, b) == 3) { s.ex.M = M; s.ex.map = kd + "/" + a; s.ex.dir = kd + "/" + b; }
         else if (!strcmp(kind, "exloop") && sscanf(line, "%*s %255s", a) == 1) s.ex.loop_dir = kd + "/" + a;
+        else if (!strcmp(kind, "attn") && sscanf(line, "%*s %255s", a) == 1) attn_dir() = kd + "/" + a;
     }
     fclose(f);
     s.dev = g6_open(6);
@@ -443,6 +447,8 @@ bool supports_moe_node(const ggml_tensor * op) {
     return false;
 }
 
+#include "ggml-g6npu-attn.inc"
+
 // ---------------------------------------------------------------- backend interface
 const char * be_get_name(ggml_backend_t) { return "G6NPU"; }
 void be_free(ggml_backend_t backend) { delete backend; }
@@ -458,6 +464,7 @@ ggml_status be_graph_compute(ggml_backend_t, ggml_cgraph * cgraph) {
                 const int b = node->src[2]->ne[1] > 1; s.t_moe[b] += now_ms() - a - (s.t_pack - pk); s.n_moe[b]++; s.n_moe_calls[b] += s.n_calls - c;
             } break;
             case GGML_OP_GLU: break;                                                              // fused
+            case GGML_OP_FLASH_ATTN_EXT: att::run(node); break;
             case GGML_OP_NONE: case GGML_OP_RESHAPE: case GGML_OP_VIEW: case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE: break;
             default: GGML_ABORT("g6npu: unsupported op %s", ggml_op_desc(node));
         }
@@ -506,10 +513,14 @@ bool dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
         case GGML_OP_NONE: case GGML_OP_RESHAPE: case GGML_OP_VIEW: case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE: return true;
         case GGML_OP_MUL_MAT: return supports_mul_mat(op);
         case GGML_OP_MUL_MAT_ID: case GGML_OP_GLU: return supports_moe_node(op);
+        case GGML_OP_FLASH_ATTN_EXT: return att::supports(op);
         default: return false;
     }
 }
 bool dev_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t buft) { return ggml_backend_buft_is_host(buft); }
+bool dev_offload_op(ggml_backend_dev_t, const ggml_tensor * op) {   // the scheduler places weightless FLASH_ATTN_EXT here only via this
+    return ready() && op->op == GGML_OP_FLASH_ATTN_EXT && att::supports(op);
+}
 const ggml_backend_device_i dev_iface = {
     /* .get_name             = */ dev_get_name,
     /* .get_description      = */ dev_get_description,
@@ -522,7 +533,7 @@ const ggml_backend_device_i dev_iface = {
     /* .buffer_from_host_ptr = */ dev_buffer_from_host_ptr,
     /* .supports_op          = */ dev_supports_op,
     /* .supports_buft        = */ dev_supports_buft,
-    /* .offload_op           = */ nullptr,
+    /* .offload_op           = */ dev_offload_op,
     /* .event_new            = */ nullptr,
     /* .event_free           = */ nullptr,
     /* .event_synchronize    = */ nullptr,

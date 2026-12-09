@@ -1,0 +1,20 @@
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1097,6 +1097,17 @@
+         return cur_backend_id;
+     }
+ 
++    // G6 (Tensor_G6_runtime): FLASH_ATTN_EXT has no weights, so nothing below would ever place it on an accelerator; a
++    // non-CPU backend can claim it through offload_op (ggml-g6npu: attention on the NPU when G6NPU_ATTN=1)
++    if (tensor->op == GGML_OP_FLASH_ATTN_EXT) {
++        for (int b = 0; b < sched->n_backends - 1; b++) {
++            if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
++                SET_CAUSE(tensor, "1.g6off");
++                return b;
++            }
++        }
++    }
++
+     // operations with weights are preferably run on the same backend as the weights
+     // TODO: there are exceptions (see below) - not an ideal solution
+     bool allow = true;

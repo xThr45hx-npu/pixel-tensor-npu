@@ -1,19 +1,24 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # OpenClaw's always-on model: LFM2.5-8B-A1B on the Tensor G6 NPU (ggml-g6npu backend, Tensor_G6_runtime), loopback :8100.
-# Every weight matmul on the NPU (recipe GGUF: rot+GPTQ int4 experts, int8 per-channel rest from BF16); CPU does
-# attention/KV (turbo3), norms, conv1d, router. Runs as ROOT (NPU device). -t 2 = measured sweet spot (4 spins).
+# Every weight matmul on the NPU (recipe GGUF: rot+GPTQ int4 experts, int8 per-channel rest from BF16), and attention from
+# 2048 cached tokens (G6NPU_ATTN=1: int8-K + uint4-V copy of the turbo3 KV cache, programs in $G6NPU_KERNELS/attn; 16k prompt:
+# prefill 2.65x, decode ~1.4x vs CPU attention). CPU: KV cache (turbo3), norms, conv1d, router, short-context attention.
+# Threads: 4 pinned to the mid cores (2-5), CPU pieces of only small one-token ops capped at 2 (patches/cpu-split-thread-cap),
+# idle OpenMP threads sleep. Runs as ROOT (NPU device).
 # CPU-only version: openclaw-llm.cpu (stock Q4_0, -t 6).
 # Chat template: LiquidAI's official HF template + an enable_thinking toggle. Server default = thinking OFF (-rea off,
 # owner 2026-11-01: tgpt/Termux-Ai can't send the toggle); per request chat_template_kwargs {"enable_thinking": true} turns it on.
 H=/data/data/com.termux/files/home
 export G6NPU_EXPERTS=rot G6NPU_KERNELS=$H/agents/G6_NPU_Models/g6npu_kernels
+export G6NPU_ATTN=1 G6NPU_ATTN_MIN=2048 G6NPU_ATTN_SEG=4096
+export GGML_CPU_TASKS_SMALL=2 GGML_CPU_FA_STEPS=3072:2 OMP_WAIT_POLICY=passive
 export LLAMA_MMAP_NO_PREFETCH=1   # do not pre-read the 5.8 GB GGUF; the NPU backend pages each weight back out after packing
 export LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:/data/data/com.termux/files/usr/lib
 EXTRA=$(cat "$H/agents/build/openclaw-llm.extra" 2>/dev/null)   # optional extra server args (e.g. speculative decoding)
 exec "$H/agents/build/llama-server-g6npu" $EXTRA \
   -m "$H/agents/llama_turbo/models/LFM2.5-8B-A1B-npu-recipe.gguf" --alias lfm2.5-8b-a1b \
   --host 127.0.0.1 --port 8100 \
-  -c 128000 -np 1 -fa on -ctk turbo3 -ctv turbo3 --no-repack -t 2 -tb 4 \
+  -c 128000 -np 1 -fa on -ctk turbo3 -ctv turbo3 --no-repack -t 4 -tb 4 -C 0x3c --cpu-strict 1 \
   -b 512 -ub 512 --cache-ram 512 --ctx-checkpoints 16 -n -1 \
   --jinja --chat-template-file "$H/agents/llama_turbo/models/LFM2.5-8B-A1B.chat_template.jinja" \
   -rea off --temp 0.2 --top-k 80 --repeat-penalty 1.05 "$@"

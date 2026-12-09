@@ -20,3 +20,9 @@ grep -q 'LLAMA_MMAP_NO_PREFETCH' "$L/src/llama-mmap.cpp" || patch -d "$L" -p1 < 
 # thinking off bans the <think> token. common/chat: LFM2 parser treats a prefilled closed think block as fixed prefix.
 grep -q 'ban_reasoning_start_tag' "$L/tools/server/server-schema.cpp" || patch -d "$L" -p1 < "$(dirname "$0")/patches/server-reasoning-levels.patch"
 grep -q 'no_think_prefill' "$L/common/chat.cpp" || patch -d "$L" -p1 < "$(dirname "$0")/patches/chat-lfm2-nothink-parser.patch"
+# ggml-cpu: per-split thread cap (GGML_CPU_TASKS_SMALL / GGML_CPU_FA_STEPS): CPU pieces between NPU calls of only small
+# one-token ops run on fewer threads than the pool (decode with -t 4 back at the -t 2 speed); off when the env is unset
+grep -q 'ggml_g6_cap_tasks' "$L/ggml/src/ggml-cpu/ggml-cpu.c" || patch -d "$L" -p1 < "$(dirname "$0")/patches/cpu-split-thread-cap.patch"
+# scheduler: FLASH_ATTN_EXT has no weights, so nothing placed it on an accelerator; a backend can claim it via offload_op
+# (ggml-g6npu: attention on the NPU, G6NPU_ATTN=1)
+grep -q 'FLASH_ATTN_EXT has no weights' "$L/ggml/src/ggml-backend.cpp" || patch -d "$L" -p1 < "$(dirname "$0")/patches/sched-fa-offload.patch"

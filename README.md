@@ -14,8 +14,8 @@ templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://hug
 
 ## What works (measured on a Pixel 11 Pro XL)
 - **LLM on the NPU through llama.cpp.** `backends/ggml` (`GGML_G6NPU`) runs every weight matmul of LFM2.5-8B-A1B on the
-  NPU (MoE experts fused, a token's 4 experts in one NPU call; dense layers grouped; 128k-vocab head included); attention,
-  norms and KV cache stay on the CPU. Weights are packed at load by C packers that are byte-identical to the compiler's own layouts.
+  NPU (MoE experts fused, a token's 4 experts in one NPU call; dense layers grouped; 128k-vocab head included), and attention
+  once the context passes 2048 tokens (`G6NPU_ATTN=1`); norms, the KV cache and short-context attention stay on the CPU. Weights are packed at load by C packers that are byte-identical to the compiler's own layouts.
   - Needle-in-a-haystack, SELinux **enforcing**, inference server **without root**, thermal-gated, same model as stock CPU
     llama.cpp (upstream fd27b20, Q4_0, repack on), every answer correct:
 
@@ -35,6 +35,11 @@ templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://hug
   - Looped expert program (2026-12-08, `kernels/exprot_m16_loop`): a 152-byte loop patched into the expert program's DIVE
     control code runs several experts per call from one per-layer weight buffer: 88 → 22 expert calls per token, MoE time
     −13 to −16 % in decode and −13 to −36 % in prefill, output bit-identical, greedy text identical.
+  - Attention on the NPU (2026-12-09, `backends/ggml/ggml-g6npu-attn.inc`): the backend keeps an int8-K / uint4-V copy of
+    llama.cpp's KV cache in NPU buffers (synced by comparing cells, so prompt-cache reuse needs no hooks) and runs chunk
+    programs over 4096-cell segments, merged on the CPU. 16k-token prompt vs CPU attention: prefill 87 s vs 232 s (2.65×),
+    decode 66 vs 90 ms/token, needle found; against exact attention over the same cache rows the worst row is 0.991.
+    Server test: 5k needle (284 t/s prefill), cached follow-up turn, a 16k chat sharing a prefix, new chats — all correct.
   - Google Camera photo + video while our server generated, NNAPI `google-edgetpu` still working during and after,
     0 NPU errors in dmesg.
 - **Bonsai-27B (1-bit) end to end on the NPU** (`models/bonsai27`; programs:
@@ -70,6 +75,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | 2026-11-19 | `libnpu_g4`: fully raw Tensor G4 runtime, outputs 12/12 and descriptors 30/30 byte-identical to the vendor library | `g4/` |
 | 2026-11-20 | LFM2.5-8B-A1B all-NPU on the G4 incl. attention; sustained 4,000 tokens 2.5× CPU-only (2026-11-21) | `g4/` |
 | 2026-12-05 | public release (G6 runtime, LFM backend, Bonsai-27B engine, G4 runtime) | |
+| 2026-12-09 | LFM2.5 attention on the NPU from 2048 tokens (int8-K/uint4-V KV copy, 4096-cell chunk programs): 16k prefill 2.65× | `backends/ggml/ggml-g6npu-attn.inc` |
 | 2026-12-08 | LFM2.5 MoE: a token's 4 experts in one NPU call (looped expert program, 88 → 22 expert calls per token); compiled models published on Hugging Face | `kernels/exprot_m16_loop/`, [Hugging Face](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6) |
 
 
@@ -102,13 +108,16 @@ programs and weights for the two models above are on Hugging Face:
 - Library path first: `LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:$PREFIX/lib`.
 - Env: `G6_MPS=6 G6_WL_TPU=6 G6_WL_MEM=6` (memory power state + wake lock: removes the clock ramp per request).
   Every process takes `/data/local/tmp/.npu_lock` (flock) in `g6_open` (`G6_NOLOCK=1` opts out).
-- LLM: `G6NPU_EXPERTS=rot G6NPU_KERNELS=<dir>/Tensor_G6_kernels llama-server -m LFM2.5-8B-A1B-Tensor_G6.gguf -t 4 -tb 6
-  --no-repack` (the GGUF is the recipe built by `tools/g6gguf_recipe`; `G6NPU_EXLOOP=0` = one NPU call per expert).
+- LLM: `G6NPU_EXPERTS=rot G6NPU_ATTN=1 G6NPU_KERNELS=<dir>/Tensor_G6_kernels llama-server -m LFM2.5-8B-A1B-Tensor_G6.gguf
+  -t 4 -tb 4 -C 0x3c --cpu-strict 1 -fa on -ctk turbo3 -ctv turbo3 --no-repack` (the GGUF is the recipe built by
+  `tools/g6gguf_recipe`; `G6NPU_EXLOOP=0` = one NPU call per expert; `G6NPU_ATTN=0` = CPU attention). Short-context decode
+  with 4 threads: `GGML_CPU_TASKS_SMALL=2 OMP_WAIT_POLICY=passive` (needs `llama/patches/cpu-split-thread-cap.patch`;
+  NPU attention needs `sched-fa-offload.patch`; `llama/wire_g6npu.sh` applies both). Full launcher: `llama/openclaw-llm.example`.
 - Bonsai-27B: `bonsai_npu <dir>/Bonsai-27B-Q1_0.gguf <dir>/Bonsai-27B-Tensor_G6 --chat -p "..."` (root).
 - Device access: root, or an app uid on the EdgeTPU allowlist (see above).
 
 Status: research-grade. Not solved yet: fewer NPU calls per token beyond the experts (each call costs ~0.4 ms CPU),
-attention/KV on the NPU for long context, other framework adapters (ONNX Runtime, ExecuTorch, MNN) on the same C ABI.
+prefill attention chunks looped inside one NPU call, other framework adapters (ONNX Runtime, ExecuTorch, MNN) on the same C ABI.
 
 ## License
 MIT (see `LICENSE`), Copyright (c) 2026 xThr45hx. `NOTICE` lists what the license does not cover (compiled NPU
