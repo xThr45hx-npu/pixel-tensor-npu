@@ -24,7 +24,11 @@ The idea: give Google's compiler the easiest possible input, a **full-precision 
 4. **Quantize ourselves** (LLMs, sub-byte weights):
    - Quantizers: llm-compressor / GPTQ / rotation (`tools/quant/`).
    - Pack p1 in the compiler's exact layout: `core/src/npu_g6_pack.c` (int8 per-channel FC + rotated-expert layouts, byte-identical); decoders in `tools/p1_decode_i8.py`.
-   - Template programs per shape: `tools/build_fc_templates.py`, `kernels/manifest.txt`.
+   - Template programs per shape: `tools/build_fc_templates.py <outdir> [R,...] [NxK,...]` (random valid weights: p1 is
+     replaced at load), `kernels/manifest.txt`. The Python builders (`build_fc_templates.py`, `p1_decode_i8.py`, `rot_graph.py`)
+     use `tools/tflb.py` and need `pip install ai-edge-litert flatbuffers` (TFLite schema classes), the same Python that runs
+     the compiler. `p1_decode_i8.py check <tflite> <p1.bin>` compares the packer layout with a compiled program (byte-identical
+     on 2048x2048 and 1024x1024, 2026-12-09).
    - At run time only **p1** swaps (`g6_bind_buf` / `g6_set_param` = SetExternalParameter idx 1). desc/p0/p2 fix the shape, so you work from a menu of shapes.
 5. **Run directly** with libnpu_g6. Root; `LD_LIBRARY_PATH=/system/lib64:/vendor/lib64` (system **before** vendor).
    - Calls: `g6_open` → `g6_load(dir)` → `g6_bind` → `g6_submit` / `g6_wait`.

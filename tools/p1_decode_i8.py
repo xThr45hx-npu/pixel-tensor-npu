@@ -7,11 +7,11 @@
 # Scales: s[n] = 2^-12 * (1 + n / 65536) (distinct, exact in fp32); searched for in p1 as fp32 (also x input scale 1/127).
 import sys, os, json, numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
-import nvfp4_moe as NV, tools_schema as S
+from tflb import G, S                                   # tflb.py: builder + TFLite schema (ai-edge-litert)
 OP, BO, T = S.BuiltinOperator, S.BuiltinOptions, S.TensorType
 def qp(s, n=1): q = S.QuantizationParametersT(); q.scale = np.asarray(s, np.float32).reshape(-1); q.zeroPoint = np.zeros(n, np.int64); q.quantizedDimension = 0; return q
 def build(q, s, path, R):
-    N, K = q.shape; g = NV.G(); x = g.t("x", [1, R, K], T.INT8, q=qp(1 / 127)); w = g.t("w", [N, K], T.INT8, q.astype(np.int8), qp(s, N))
+    N, K = q.shape; g = G(); x = g.t("x", [1, R, K], T.INT8, q=qp(1 / 127)); w = g.t("w", [N, K], T.INT8, q.astype(np.int8), qp(s, N))
     y = g.t("y", [1, R, N]); o = S.FullyConnectedOptionsT(); o.keepNumDims = True; g.op(OP.FULLY_CONNECTED, [x, w, -1], [y], BO.FullyConnectedOptions, o); g.save([x], [y], path)
 def scales(N): return (2.0 ** -12 * (1 + np.arange(N) / 65536)).astype(np.float32)
 if sys.argv[1] == "build":
@@ -44,14 +44,19 @@ elif sys.argv[1] == "map":
         hit = np.isin(f32, val.astype(np.float32)); print(name, "fp32 word hits", int(hit.sum()), "first at word", int(np.argmax(hit)) if hit.any() else -1)
     np.savez(os.path.join(d, "map.npz"), pos=pos, idx=idx, w=w, L=L)
     nonw = np.nonzero(~w)[0]; print("non-weight bytes", len(nonw), "first runs:", nonw[:16], "...")
-# ---- generator (reference for the C packer): p1 = for each 64-column chunk: [f32 s_w[n]*f32(1/127) for n<N] then
-# 16 groups of 4 columns: for n<N: 4 bytes (q[n, 4g..4g+3] + 128)
-def gen(q, s, s_x=np.float32(1 / 127)):
-    N, K = q.shape; assert K % 64 == 0; out = np.zeros(N * K * 17 // 16, np.uint8)
-    sc = (s.astype(np.float32) * np.float32(s_x)).astype(np.float32).view(np.uint8); qq = (q.astype(np.int16) + 128).astype(np.uint8)
-    for c in range(K // 64):
-        b = c * 17 * 4 * N; out[b:b + 4 * N] = sc
-        out[b + 4 * N:b + 17 * 4 * N] = qq[:, c * 64:(c + 1) * 64].reshape(N, 16, 4).transpose(1, 0, 2).reshape(-1)
+# ---- generator (reference for the C packer core/src/npu_g6_pack.c g6_pack_i8, C = 64-column chunks): rows go in units of
+# 512 (U = ceil(N/512)); row n -> 32-row block b = n/32, unit u = b % U, local row l = (b / U)*32 + n%32. Per unit, per chunk:
+# [f32 s_w[n]*s_x for the unit's 512 local rows] then C/4 groups of [512 local rows x 4 bytes (q + 128)].
+def gen(q, s, s_x=np.float32(1 / 127), C=64):
+    N, K = q.shape; assert K % C == 0; U = (N + 511) // 512; nch = K // C; cb = 512 * (4 + C)
+    out = np.zeros(U * nch * cb, np.uint8); sc = (s.astype(np.float32) * np.float32(s_x)).astype(np.float32)
+    qq = (q.astype(np.int16) + 128).astype(np.uint8); n = np.arange(N); b = n // 32; u = b % U; l = (b // U) * 32 + n % 32
+    for c in range(nch):
+        base = u * (nch * cb) + c * cb
+        for i in range(N):
+            o = base[i]; out[o + 4 * l[i]:o + 4 * l[i] + 4] = sc[i:i + 1].view(np.uint8)
+            w = qq[i, c * C:(c + 1) * C].reshape(C // 4, 4); idx = o + 512 * 4 + (np.arange(C // 4) * 512 + l[i]) * 4
+            for j in range(4): out[idx + j] = w[:, j]
     return out
 if sys.argv[1] == "check":                       # check <tflite> <p1.bin>: regenerate from the tflite's (q, s), compare
     m = S.ModelT.InitFromObj(S.Model.GetRootAs(open(sys.argv[2], "rb").read(), 0)); sg = m.subgraphs[0]
