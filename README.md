@@ -1,6 +1,7 @@
-# Tensor G6 NPU Runtime — direct, native inference on the Pixel 11 NPU
+# pixel-tensor-npu — llama.cpp NPU backend + C runtime for Pixel 11 (Tensor G6) and Pixel 9 (Tensor G4)
 
-An independent C runtime for the Google Tensor G6 NPU (Pixel 11, `santafe_a0`), plus a llama.cpp backend on top of it.
+An independent C runtime for the Google Tensor G6 NPU (Pixel 11, `santafe_a0`) and the Tensor G4 NPU (Pixel 9, `g4/`), plus
+a llama.cpp (GGUF) backend on top of it.
 It loads NPU programs, packs weights into the NPU's own layouts at load time, and submits work through the NPU
 userspace library that ships on the device (`/vendor/lib64/libedgetpu_util.so`, its DarwinnApi2 C API: device, dma-buf
 import, graph registration, submit) — no LiteRT, NNAPI or AICore on the inference path. No Google code is included in
