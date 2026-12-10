@@ -19,7 +19,10 @@ size_t g6_in_size(void *graph, int i);
 size_t g6_out_size(void *graph, int i);
 int g6_num_outputs(void *graph);                        // probes indices until GetOutputTensor fails
 void *g6_submit(g6_dev *d, void *graph, g6_buf **in, int nin, g6_buf **out, int nout);   // non-blocking; NULL on error
-int g6_wait(void *req);                                 // 0 ok; frees the request
+int g6_wait(void *req);                                 // 0 ok; frees the request (G6_SPIN=1: poll for completion first)
+void *g6_prepare(g6_dev *d, void *graph, g6_buf **in, int nin, g6_buf **out, int nout);   // build a request, not submitted (single-use)
+int g6_start(g6_dev *d, void *req);                     // submit a prepared request; 0 ok (then g6_wait)
+void g6_discard(void *req);                             // free a prepared request that will not be submitted
 double g6_now_ms(void);
 g6_buf *g6_import_fd(g6_dev *d, int fd, size_t size, int map_host);   // wrap an existing dma-buf fd (e.g. udmabuf); owns fd
 void g6_buf_free(g6_buf *b);                            // Buffer_Free + unmap + close
@@ -31,6 +34,10 @@ int g6_wake(g6_dev *d, int on);                         // re-acquire (1) / rele
 size_t g6_pack_i8_size(int N, int K, int C);                       // int8 per-channel FC template (C = column chunk: 64 for K=2048, 112 for K=7168)
 int g6_pack_i8(void *dst, const int8_t *q, const float *s, int N, int K, int C, float sx);   // sx = template input scale (1/127)
 void g6_quant_i8_rows(const float *w, int N, int K, int8_t *q, float *s);                // per-row int8: s = max|w|/127
+typedef struct g6_i4map g6_i4map;                                  // int4 FC tile layout (tools/p1_decode_i4.py export, .g6i4)
+g6_i4map *g6_i4map_load(const char *path);                         // NULL on error
+size_t g6_i4map_p1_size(const g6_i4map *m); int g6_i4map_N(const g6_i4map *m); int g6_i4map_K(const g6_i4map *m);
+int g6_pack_i4(void *dst, const g6_i4map *m, const int8_t *q, const float *s);   // q [N][K] in [-8,7] (row-major), s [N] row scales
 typedef struct g6_rotmap g6_rotmap;                                // rotated LFM2-MoE expert program layout (kernels/*.g6map)
 g6_rotmap *g6_rotmap_load(const char *path);
 size_t g6_rotmap_p1_size(const g6_rotmap *r);

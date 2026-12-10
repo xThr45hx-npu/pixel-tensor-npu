@@ -95,3 +95,56 @@ int g6_pack_rot_expert_q40(void *dst, const g6_rotmap *r, const void *gate, cons
   if (put_q40(o, r, 0, 0, gate, nff, K13) || put_q40(o, r, 0, nff, up, nff, K13) || put_q40(o, r, 1, 0, down, N2, K2)) return -1;
   return 0;
 }
+
+// ---- int4 FC tile (tools/p1_decode_i4.py): nibble position(n, k) = P00 + B[n] + S[k] (low nibble first), nibble = q + 8;
+// row scale = f32 max(s, FLT_MIN) at word scale_word[n]; constant template runs copied first.
+struct g6_i4map { uint32_t p1, N, K; int64_t P00; int32_t *B, *S, *sw; uint32_t nruns; uint32_t *ro, *rl; uint8_t **rb;
+                  int64_t *Bb; int32_t *Sb; };   // byte mode (set at load when k = 2j, 2j+1 share a byte and every position fits): byte = Bb[n] + Sb[j]
+static void i4map_bytemode(g6_i4map *m) {
+  if ((m->K & 1) || (m->P00 & 1)) return;
+  int64_t bmin = INT64_MAX, bmax = INT64_MIN, smin = INT64_MAX, smax = INT64_MIN;
+  for (uint32_t n = 0; n < m->N; ++n) { if (m->B[n] & 1) return; if (m->B[n] < bmin) bmin = m->B[n]; if (m->B[n] > bmax) bmax = m->B[n]; }
+  for (uint32_t k = 0; k < m->K; k += 2) { if ((m->S[k] & 1) || m->S[k + 1] != m->S[k] + 1) return; if (m->S[k] < smin) smin = m->S[k]; if (m->S[k] > smax) smax = m->S[k]; }
+  if (m->P00 + bmin + smin < 0 || ((m->P00 + bmax + smax) >> 1) >= (int64_t)m->p1) return;
+  for (uint32_t n = 0; n < m->N; ++n) if (m->sw[n] < 0 || 4 * (int64_t)m->sw[n] + 4 > (int64_t)m->p1) return;
+  m->Bb = malloc(8 * (size_t)m->N); m->Sb = malloc(4 * (size_t)(m->K / 2));
+  for (uint32_t n = 0; n < m->N; ++n) m->Bb[n] = (m->P00 + m->B[n]) >> 1;
+  for (uint32_t j = 0; j < m->K / 2; ++j) m->Sb[j] = m->S[2 * j] >> 1;
+}
+g6_i4map *g6_i4map_load(const char *path) {
+  FILE *f = fopen(path, "rb"); if (!f) return NULL; char mg[8]; g6_i4map *m = calloc(1, sizeof *m); int ok = 1;
+  ok &= fread(mg, 1, 8, f) == 8 && !memcmp(mg, "G6I4MAP1", 8);
+  ok &= ok && fread(&m->p1, 4, 1, f) == 1 && fread(&m->N, 4, 1, f) == 1 && fread(&m->K, 4, 1, f) == 1 && fread(&m->P00, 8, 1, f) == 1;
+  if (ok) { m->B = malloc(4 * (size_t)m->N); m->S = malloc(4 * (size_t)m->K); m->sw = malloc(4 * (size_t)m->N);
+    ok &= fread(m->B, 4, m->N, f) == m->N && fread(m->S, 4, m->K, f) == m->K && fread(m->sw, 4, m->N, f) == m->N && fread(&m->nruns, 4, 1, f) == 1; }
+  if (ok) { m->ro = calloc(m->nruns + 1, 4); m->rl = calloc(m->nruns + 1, 4); m->rb = calloc(m->nruns + 1, sizeof(void *));
+    for (uint32_t i = 0; ok && i < m->nruns; ++i) { ok &= fread(&m->ro[i], 4, 1, f) == 1 && fread(&m->rl[i], 4, 1, f) == 1;
+      if (ok) { m->rb[i] = malloc(m->rl[i]); ok &= fread(m->rb[i], 1, m->rl[i], f) == m->rl[i]; } } }
+  fclose(f); if (!ok) { free(m); return NULL; } i4map_bytemode(m); return m;
+}
+size_t g6_i4map_p1_size(const g6_i4map *m) { return m->p1; }
+int g6_i4map_N(const g6_i4map *m) { return (int)m->N; }
+int g6_i4map_K(const g6_i4map *m) { return (int)m->K; }
+int g6_pack_i4(void *dst_, const g6_i4map *m, const int8_t *q, const float *s) {
+  uint8_t *dst = (uint8_t *)dst_; memset(dst, 0, m->p1);
+  for (uint32_t i = 0; i < m->nruns; ++i) memcpy(dst + m->ro[i], m->rb[i], m->rl[i]);
+  if (m->Bb) {                                             // byte mode: positions checked at load, one store per pair
+    const uint32_t J = m->K / 2;
+    for (uint32_t n = 0; n < m->N; ++n) {
+      uint8_t *o = dst + m->Bb[n]; const int8_t *qr = q + (size_t)n * m->K;
+      for (uint32_t j = 0; j < J; ++j) o[m->Sb[j]] |= (uint8_t)((uint8_t)(qr[2 * j] + 8) | (uint8_t)(qr[2 * j + 1] + 8) << 4);
+      const float sc = s[n] > 0 ? s[n] : 1.17549435e-38f; memcpy(dst + 4 * (size_t)m->sw[n], &sc, 4);
+    }
+    return 0;
+  }
+  for (uint32_t n = 0; n < m->N; ++n) {
+    const int64_t bn = m->P00 + m->B[n]; const int8_t *qr = q + (size_t)n * m->K;
+    for (uint32_t k = 0; k < m->K; ++k) {
+      const int64_t pos = bn + m->S[k]; const uint8_t v = (uint8_t)(qr[k] + 8);
+      if (pos < 0 || (pos >> 1) >= (int64_t)m->p1) return -1;
+      if (pos & 1) dst[pos >> 1] |= (uint8_t)(v << 4); else dst[pos >> 1] |= v;
+    }
+    const float sc = s[n] > 0 ? s[n] : 1.17549435e-38f; memcpy(dst + 4 * (size_t)m->sw[n], &sc, 4);
+  }
+  return 0;
+}

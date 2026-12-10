@@ -13,6 +13,13 @@
 //                buffer (expert e at e × p1 bytes) and a loop in the program's DIVE image runs n passes per call, reading
 //                idx[k], n and the input/output strides from the input: a decode token runs its n_used experts in ONE
 //                NPU call; batches run up to G6NPU_LOOP_N (8, max 16) (expert, ≤16 tokens) chunks per call.
+//   MUL_MAT tiles   any other [N, K] weight (manifest "tile <rows> <dir>", G6NPU_TILES=0 disables): zero-padded to multiples of
+//                1024 and run as a Q x P grid of 1024x1024 int8 tiles in ONE call of a looped template (kernels/tile1024_loop/
+//                tile_cave.s: control block Q, P, strides at input+0); each 1024-wide input slice gets its own hi/lo scale and
+//                the CPU sums the P partials. 0-30 % more NPU time than a shape-specific template, no compiler per model.
+//   MUL_MAT int4   with manifest "tile4 <tokens> <dir> <map.g6i4>" (preferred over int8 tiles; G6NPU_TILE_BITS=8 = int8): 1024xTK
+//                int4 tiles (TK = 1024/2048/3072 per map, chosen per weight), each row slice Hadamard-rotated (fixed signs) + per-row int4 scale (MSE clip); the program is
+//                y = FC(x, w) + acc and the tile loop (kernels/tile4_loop/tile4_cave.s) accumulates the K slices on the NPU.
 //   FLASH_ATTN_EXT  G6NPU_ATTN=1: attention over an int8 mirror of the KV cache on the NPU (ggml-g6npu-attn.inc).
 // Everything else (norms, conv1d, router, KV cache, short-context attention) stays on llama.cpp's CPU backend.
 // Env: G6NPU_KERNELS (template dir), G6NPU_EXPERTS=rot, G6NPU_DISABLE=1, G6NPU_VERBOSE=1, G6NPU_MAX_SLICES (4), G6NPU_IDLE_MS (wake-lock
@@ -36,6 +43,10 @@
 #include <vector>
 
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <fcntl.h>
+#include <sched.h>
 #include <arm_neon.h>
 #include <unistd.h>
 
@@ -46,11 +57,14 @@ bool verbose() { static int v = getenv("G6NPU_VERBOSE") ? 1 : 0; return v; }
 #define G6LOG(...) do { if (verbose()) { fprintf(stderr, "[g6npu] " __VA_ARGS__); } } while (0)
 
 struct tpl_fc { int N, K, rows, chunk; std::string dir; g6_prog * prog = nullptr; };
+struct tpl_tile { int rows; std::string dir; g6_prog * prog = nullptr; };   // looped 1024x1024 tile template
+struct tpl_tile4 { int M; std::string dir, map; g6_prog * prog = nullptr; g6_i4map * i4 = nullptr; int tk = 0; uint64_t mh = 0; };   // looped int4 1024 x tk FMA tile (M tokens); mh = map file hash
 struct tpl_ex { int M; std::string map, dir, loop_dir; g6_prog * prog = nullptr, * loop = nullptr; g6_rotmap * rmap = nullptr; };
 
 struct fc_graph { int rows; void * g; g6_buf * in; g6_buf * out; };
 struct packed_fc {                       // one weight tensor (sliced along N when N = slices × template N)
     int N, K, slices, nt;               // nt = template N
+    bool tiled = false; int Q = 0, P = 0, bits = 8, tk = 1024; size_t tws = 0;   // tiled: Q x P 1024 x tk tiles, all in p1[0] (tile t at t * tws)
     std::vector<g6_buf *> p1;           // per slice
     std::vector<std::vector<fc_graph>> graphs;   // [slice][bucket]
 };
@@ -73,6 +87,12 @@ struct state {
     bool ok = false, experts = false;
     g6_dev * dev = nullptr;
     std::vector<tpl_fc> fcs;
+    std::vector<tpl_tile> tiles; g6_buf * tin = nullptr, * tout = nullptr;   // tile programs; shared scratch (grown on demand)
+    std::vector<tpl_tile4> tiles4; g6_buf * t4in0 = nullptr, * t4in1 = nullptr, * t4out = nullptr; float d1[2048];
+    size_t t4zb = 0; double t4[2][3] = {}; long t4n[2] = {};   // zero block bytes in t4in0; prof [decode, batch][host in, NPU, host out], calls
+    int pc_hit = 0, pc_miss = 0; double pc_read_mb = 0, pc_write_ms = 0;   // packed-tile disk cache: hits, misses, MB read, ms writing
+    void * t4prep = nullptr, * t4prep_g = nullptr, * t4last = nullptr; g6_buf * t4prep_b[3] = {};   // next tile4 request built ahead
+    std::unordered_map<void *, void *> t4succ; long t4prep_hit = 0, t4prep_miss = 0;                 // graph -> graph that followed it
     tpl_ex ex;
     void * ex_graph = nullptr;
     bool ex_loop = false; int loop_n = 8;         // looped program on; chunks per batch call
@@ -95,7 +115,7 @@ struct state {
     long n_calls = 0, n_moe[2] = {0, 0}, n_moe_calls[2] = {0, 0};
 };
 state & S() { static state s; return s; }
-std::string & attn_dir() { static std::string d; return d; }   // manifest `attn <dir>` (ggml-g6npu-attn.inc)
+std::vector<std::string> & attn_dirs() { static std::vector<std::string> d; return d; }   // manifest `attn <dir>` lines (ggml-g6npu-attn.inc)
 
 const tpl_fc * find_fc(int N, int K, int rows) {      // exact N, else the largest template N that divides N (slices)
     const tpl_fc * best = nullptr;
@@ -110,12 +130,56 @@ const tpl_fc * find_fc(int N, int K, int rows) {      // exact N, else the large
 // has a limited number of registered graphs (binds started failing around 700 for LFM3-Omni's 15-slice FFN), so cap it.
 bool fc_supported(int N, int K) {
     static const int max_slices = getenv("G6NPU_MAX_SLICES") ? atoi(getenv("G6NPU_MAX_SLICES")) : 4;
-    const tpl_fc * t = find_fc(N, K, 16); return t && N / t->N <= max_slices;
+    const tpl_fc * t = find_fc(N, K, 16); if (t && N / t->N <= max_slices) return true;
+    return (!S().tiles.empty() || !S().tiles4.empty()) && N >= 256 && K >= 512;   // tiles (padding waste stays small; tiny matmuls stay on CPU)
 }
 
 std::string kernels_dir() {
     if (const char * e = getenv("G6NPU_KERNELS")) return e;
-    return "/data/data/com.termux/files/home/agents/claude/workspace/Tensor_G6_runtime/kernels";
+    return "kernels";                                       // relative to the working directory; set G6NPU_KERNELS
+}
+
+// ---------------------------------------------------------------- packed int4 tile cache (disk)
+// Packing is ~10 ms of CPU per 1024x2048 tile (dequantize, rotate, MSE int4, layout) and depends only on the source weights, the
+// tile width, the map and the recipe, so each packed weight is kept as <dir>/<key>.g6t4 (header + the tile bytes) and later loads
+// read it back with parallel pread instead of re-quantizing. key = FNV-1a 64 over names, shapes, types, byte sizes and 16 sampled
+// 4 KB blocks of every source tensor, TK, the map file hash, the rotation signs and PACK_RECIPE (bump when the quantizer changes).
+// G6NPU_PACK_CACHE=<dir> (default $HOME/.cache/g6npu, else /data/local/tmp/g6npu_cache); G6NPU_PACK_CACHE=0 disables it.
+// Run as root, new files are handed to the owner of the cache dir's parent so the user can delete them.
+constexpr uint32_t PACK_RECIPE = 1;
+uint64_t fnv(uint64_t h, const void * p, size_t n) {
+    const uint8_t * b = (const uint8_t *) p; for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 0x100000001b3ULL; } return h;
+}
+uint64_t file_hash(const std::string & path) {
+    uint64_t h = 0xcbf29ce484222325ULL; FILE * f = fopen(path.c_str(), "rb"); if (!f) return 0;
+    char buf[65536]; size_t n; while ((n = fread(buf, 1, sizeof buf, f)) > 0) h = fnv(h, buf, n);
+    fclose(f); return h;
+}
+struct pack_cache_cfg { std::string dir; uid_t uid = (uid_t) -1; gid_t gid = (gid_t) -1; };
+const pack_cache_cfg & pack_cache() {
+    static const pack_cache_cfg c = [] {
+        pack_cache_cfg r; const char * e = getenv("G6NPU_PACK_CACHE");
+        if (e && (!strcmp(e, "0") || !strcmp(e, "off"))) return r;
+        const char * home = getenv("HOME");
+        const bool hok = home && *home && strcmp(home, "/") != 0;       // su may leave HOME=/ (root's "/.cache" is not writable)
+        std::string d = e && *e ? e : hok ? std::string(home) + "/.cache/g6npu" : std::string("/data/local/tmp/g6npu_cache");
+        for (size_t i = 1; i <= d.size(); ++i) if (i == d.size() || d[i] == '/') mkdir(d.substr(0, i).c_str(), 0700);
+        if (access(d.c_str(), W_OK | X_OK) != 0) { GGML_LOG_WARN("g6npu: pack cache %s not writable — off\n", d.c_str()); return r; }
+        struct stat st; const std::string parent = d.substr(0, d.find_last_of('/'));
+        if (geteuid() == 0 && !parent.empty() && stat(parent.c_str(), &st) == 0 && st.st_uid != 0) {
+            r.uid = st.st_uid; r.gid = st.st_gid; if (chown(d.c_str(), r.uid, r.gid) != 0) { /* keep root-owned */ }
+        }
+        r.dir = d; return r;
+    }();
+    return c;
+}
+struct t4hdr { char magic[8]; uint32_t N, K, TK, Q, P, recipe; uint64_t tws, key; };
+bool rw_all(int fd, char * p, size_t n, off_t off, bool wr) {
+    while (n) {
+        const ssize_t r = wr ? pwrite(fd, p, n, off) : pread(fd, p, n, off);
+        if (r <= 0) return false; p += r; n -= (size_t) r; off += r;
+    }
+    return true;
 }
 
 bool init_state() {
@@ -132,12 +196,32 @@ bool init_state() {
         if (!strcmp(kind, "fc") && sscanf(line, "%*s %d %d %d %d %255s", &N, &K, &R, &C, a) == 5) s.fcs.push_back({N, K, R, C, kd + "/" + a});
         else if (!strcmp(kind, "expert") && sscanf(line, "%*s %d %255s %255s", &M, a, b) == 3) { s.ex.M = M; s.ex.map = kd + "/" + a; s.ex.dir = kd + "/" + b; }
         else if (!strcmp(kind, "exloop") && sscanf(line, "%*s %255s", a) == 1) s.ex.loop_dir = kd + "/" + a;
-        else if (!strcmp(kind, "attn") && sscanf(line, "%*s %255s", a) == 1) attn_dir() = kd + "/" + a;
+        else if (!strcmp(kind, "tile") && sscanf(line, "%*s %d %255s", &R, a) == 2) s.tiles.push_back({R, kd + "/" + a});
+        else if (!strcmp(kind, "tile4") && sscanf(line, "%*s %d %255s %255s", &R, a, b) == 3) s.tiles4.push_back({R, kd + "/" + a, kd + "/" + b});
+        else if (!strcmp(kind, "attn") && sscanf(line, "%*s %255s", a) == 1) attn_dirs().push_back(kd + "/" + a);
     }
     fclose(f);
     s.dev = g6_open(6);
     if (!s.dev) { GGML_LOG_WARN("g6npu: g6_open failed (root + LD_LIBRARY_PATH=/system/lib64:/vendor/lib64 needed) — backend disabled\n"); return false; }
     for (auto & t : s.fcs) { t.prog = g6_load(s.dev, t.dir.c_str()); if (!t.prog) { GGML_LOG_WARN("g6npu: cannot load %s\n", t.dir.c_str()); return false; } }
+    { const char * e = getenv("G6NPU_TILES"); if (e && !strcmp(e, "0")) s.tiles.clear(); }
+    for (auto & t : s.tiles) { t.prog = g6_load(s.dev, t.dir.c_str()); if (!t.prog) { GGML_LOG_WARN("g6npu: cannot load tile program %s — tiles off\n", t.dir.c_str()); s.tiles.clear(); break; } }
+    { const char * e = getenv("G6NPU_TILE_BITS"); if ((e && !strcmp(e, "8")) || (getenv("G6NPU_TILES") && !strcmp(getenv("G6NPU_TILES"), "0"))) s.tiles4.clear(); }
+    {   // int4 tiles: 1024 x 1024, 2048 and/or 3072 (the map gives the width); programs of one width share one map/layout
+        std::map<std::string, g6_i4map *> maps; std::vector<tpl_tile4> ok;
+        for (auto & t : s.tiles4) {
+            t.prog = g6_load(s.dev, t.dir.c_str()); auto it = maps.find(t.map);
+            t.i4 = it != maps.end() ? it->second : (maps[t.map] = g6_i4map_load(t.map.c_str()));
+            t.tk = t.i4 ? g6_i4map_K(t.i4) : 0; t.mh = file_hash(t.map);
+            if (!t.prog || !t.i4 || g6_i4map_N(t.i4) != 1024 || (t.tk != 1024 && t.tk != 2048 && t.tk != 3072)) { GGML_LOG_WARN("g6npu: int4 tile %s / map %s unusable — skipped\n", t.dir.c_str(), t.map.c_str()); continue; }
+            bool clash = false;                    // one packed buffer per weight serves every program of its width: layouts must match
+            for (const auto & o : ok) if (o.tk == t.tk && o.mh != t.mh) clash = true;
+            if (clash) { GGML_LOG_WARN("g6npu: int4 tile %s uses a different 1024x%d layout (%s) than an earlier tile4 line — skipped\n", t.dir.c_str(), t.tk, t.map.c_str()); continue; }
+            ok.push_back(t);
+        }
+        s.tiles4 = ok;
+    }
+    { unsigned st = 0x7e57a11u; for (int i = 0; i < 2048; ++i) { st = st * 1664525u + 1013904223u; s.d1[i] = (st >> 31) ? -1.0f : 1.0f; } }
     const char * ex = getenv("G6NPU_EXPERTS");
     if (ex && !strcmp(ex, "rot") && !s.ex.dir.empty()) {
         s.ex.rmap = g6_rotmap_load(s.ex.map.c_str()); s.ex.prog = g6_load(s.dev, s.ex.dir.c_str());
@@ -163,7 +247,11 @@ bool init_state() {
     if (getenv("G6NPU_PROF")) atexit([] { state & st = S();
         for (int b = 0; b < 2; ++b) fprintf(stderr, "[g6npu] prof %s: moe %.1f ms (wait %.1f) %ld nodes %ld calls\n", b ? "batch " : "decode",
                                             st.t_moe[b], st.t_wait[b], st.n_moe[b], st.n_moe_calls[b]);
-        fprintf(stderr, "[g6npu] prof: mul_mat %.1f ms, all calls %ld, pack %.0f ms\n", st.t_mm, st.n_calls, st.t_pack); });
+        for (int b = 0; b < 2; ++b) if (st.t4n[b]) fprintf(stderr, "[g6npu] prof tile4 %s: %ld calls, host-in %.1f ms, npu %.1f ms, host-out %.1f ms\n",
+                                                          b ? "batch " : "decode", st.t4n[b], st.t4[b][0], st.t4[b][1], st.t4[b][2]);
+        fprintf(stderr, "[g6npu] prof: mul_mat %.1f ms, all calls %ld, pack %.0f ms\n", st.t_mm, st.n_calls, st.t_pack);
+        if (st.t4prep_hit || st.t4prep_miss) fprintf(stderr, "[g6npu] prof tile4 prepared requests: %ld used, %ld discarded\n", st.t4prep_hit, st.t4prep_miss);
+        if (st.pc_hit || st.pc_miss) fprintf(stderr, "[g6npu] prof pack cache: %d hits (%.0f MB read), %d misses (%.0f ms writing)\n", st.pc_hit, st.pc_read_mb, st.pc_miss, st.pc_write_ms); });
     GGML_LOG_INFO("g6npu: Tensor G6 NPU ready: %zu FC templates, experts %s (%s)\n", s.fcs.size(),
                   s.experts ? (s.ex_loop ? "on (rotated, looped)" : "on (rotated)") : "off", kd.c_str());
     return true;
@@ -199,11 +287,201 @@ void group_rows_to_float(const std::vector<const ggml_tensor *> & ws, int64_t r0
         base += n;
     }
 }
+// Tiled packing: rows [q*1024, +1024) x columns [p*1024, +1024) of the (row-concatenated) weight -> tile t = q*P + p, zero padded.
+// Per-row int8 scale over the whole row (shared by the row's tiles). One buffer, bound once per tile bucket.
+packed_fc * pack_tiled(const std::vector<const ggml_tensor *> & ws, int N, int K) {
+    state & s = S(); double a = now_ms(); constexpr int T = 1024;
+    auto * p = new packed_fc; p->N = N; p->K = K; p->slices = 1; p->nt = N; p->tiled = true;
+    p->Q = (N + T - 1) / T; p->P = (K + T - 1) / T; p->tws = g6_pack_i8_size(T, T, 64);
+    g6_buf * all = g6_alloc(s.dev, p->tws * p->Q * p->P); GGML_ASSERT(all && "g6npu: tile weight buffer");
+    std::vector<float> fw((size_t) T * K); std::vector<int8_t> q((size_t) T * K), tq((size_t) T * T); std::vector<float> sc(T);
+    for (int qi = 0; qi < p->Q; ++qi) {
+        const int r0 = qi * T, nr = std::min(T, N - r0);
+        group_rows_to_float(ws, r0, nr, fw.data());
+        g6_quant_i8_rows(fw.data(), nr, K, q.data(), sc.data());
+        for (int r = nr; r < T; ++r) sc[r] = 1.0f;
+        for (int pi = 0; pi < p->P; ++pi) {
+            const int c0 = pi * T, nc = std::min(T, K - c0); std::fill(tq.begin(), tq.end(), 0);
+            for (int r = 0; r < nr; ++r) memcpy(tq.data() + (size_t) r * T, q.data() + (size_t) r * K + c0, nc);
+            g6_pack_i8((char *) all->host + (size_t) (qi * p->P + pi) * p->tws, tq.data(), sc.data(), T, T, 64, 1.0f / 127.0f);
+        }
+    }
+    g6_flush(all); p->p1.push_back(all); std::vector<fc_graph> gs;
+    for (auto & t : s.tiles) {
+        void * g = g6_bind_buf(s.dev, t.prog, all);
+        if (!g) GGML_ABORT("g6npu: bind %s failed for %s (too many NPU graphs registered?)", t.dir.c_str(), ws[0]->name);
+        gs.push_back({t.rows, g, nullptr, nullptr});
+    }
+    p->graphs.push_back(gs);
+    for (const ggml_tensor * t : ws) release_src(t);
+    s.t_pack += now_ms() - a; if (ws.size() == 1) s.fc_cache[ws[0]->data] = p;
+    G6LOG("packed %s%s [%d x %d] as %d x %d tiles in %.0f ms\n", ws[0]->name, ws.size() > 1 ? " +group" : "", N, K, p->Q, p->P, now_ms() - a);
+    return p;
+}
+// 2048-point Walsh-Hadamard, NEON, register-blocked (stages 1-8 in 16-float blocks, then radix-4 pairs, then 1024).
+// Same butterflies in the same order as the scalar loop, so results are bit-identical to it.
+inline void bf4(float32x4_t & a, float32x4_t & b) { const float32x4_t u = vaddq_f32(a, b), v = vsubq_f32(a, b); a = u; b = v; }
+inline float32x4_t wht4(float32x4_t t) {                    // stages h = 1, 2 inside one vector: s + v * (+-1) is exact
+    static const float32x4_t m1 = { 1, -1, 1, -1 }, m2 = { 1, 1, -1, -1 };
+    t = vfmaq_f32(vrev64q_f32(t), t, m1); return vfmaq_f32(vextq_f32(t, t, 2), t, m2);
+}
+// y = H_n (d ⊙ x) * r for n = 1024 or 2048 (d = nullptr: no sign flip; x may equal y)
+void fwht(const float * x, const float * d, float r, float * y, int n = 2048) {
+    for (int i = 0; i < n; i += 16) {
+        float32x4_t v[4];
+        for (int k = 0; k < 4; ++k) { float32x4_t t = vld1q_f32(x + i + 4 * k); if (d) t = vmulq_f32(t, vld1q_f32(d + i + 4 * k)); v[k] = wht4(t); }
+        bf4(v[0], v[1]); bf4(v[2], v[3]); bf4(v[0], v[2]); bf4(v[1], v[3]);
+        for (int k = 0; k < 4; ++k) vst1q_f32(y + i + 4 * k, v[k]);
+    }
+    int h = 16;
+    for (; 4 * h <= n; h <<= 2)
+        for (int i = 0; i < n; i += 4 * h)
+            for (int j = i; j < i + h; j += 4) {
+                float32x4_t a = vld1q_f32(y + j), b = vld1q_f32(y + j + h), c = vld1q_f32(y + j + 2 * h), e = vld1q_f32(y + j + 3 * h);
+                bf4(a, b); bf4(c, e); bf4(a, c); bf4(b, e);
+                vst1q_f32(y + j, a); vst1q_f32(y + j + h, b); vst1q_f32(y + j + 2 * h, c); vst1q_f32(y + j + 3 * h, e);
+            }
+    const float32x4_t vr = vdupq_n_f32(r);
+    if (h < n) { for (int j = 0; j < h; j += 4) { const float32x4_t a = vld1q_f32(y + j), b = vld1q_f32(y + j + h);   // last stage (h = n/2) + scale
+                     vst1q_f32(y + j, vmulq_f32(vaddq_f32(a, b), vr)); vst1q_f32(y + j + h, vmulq_f32(vsubq_f32(a, b), vr)); } }
+    else for (int j = 0; j < n; j += 4) vst1q_f32(y + j, vmulq_f32(vld1q_f32(y + j), vr));
+}
+// x' = H (d1 * x) for one tk-wide K slice (zero padded past n): tk = 2048 one 2048-point Hadamard / sqrt(2048); tk = 1024 or 3072
+// 1024-point blocks / 32 with signs d1[0..1023], d1[1024..2047], d1[0..1023] (any fixed orthogonal map works: weights and
+// activations get the same one)
+void rot_slice(const float * x, int n, int tk, float * y) {
+    if (n < tk) { memcpy(y, x, (size_t) n * 4); memset(y + n, 0, (size_t) (tk - n) * 4); x = y; }
+    if (tk == 2048) { fwht(x, S().d1, 0.022097087f, y, 2048); return; }
+    for (int b = 0; b < tk; b += 1024) fwht(x + b, S().d1 + (b & 1024), 0.03125f, y + b, 1024);
+}
+void q4row_mse(const float * x, int n, int8_t * q, float * s) {    // symmetric int4, scale from {1,.9,.8,.7,.6} x max/7 by MSE; n % 16 == 0
+    float32x4_t am = vdupq_n_f32(0); for (int k = 0; k < n; k += 4) am = vmaxq_f32(am, vabsq_f32(vld1q_f32(x + k)));
+    const float amax = vmaxvq_f32(am);
+    static const float F[5] = { 1.0f, 0.9f, 0.8f, 0.7f, 0.6f }; float best = INFINITY, bs = 0;
+    const float32x4_t lo = vdupq_n_f32(-8.0f), hi = vdupq_n_f32(7.0f);
+    for (int f = 0; f < 5 && amax > 0; ++f) {
+        const float sc = amax * F[f] / 7; const float32x4_t vs = vdupq_n_f32(sc), vi = vdupq_n_f32(1 / sc); float32x4_t e0 = vdupq_n_f32(0), e1 = e0;
+        for (int k = 0; k < n; k += 8) {
+            const float32x4_t x0 = vld1q_f32(x + k), x1 = vld1q_f32(x + k + 4);
+            const float32x4_t c0 = vminq_f32(hi, vmaxq_f32(lo, vrndnq_f32(vmulq_f32(x0, vi)))), c1 = vminq_f32(hi, vmaxq_f32(lo, vrndnq_f32(vmulq_f32(x1, vi))));
+            const float32x4_t d0 = vfmsq_f32(x0, c0, vs), d1 = vfmsq_f32(x1, c1, vs); e0 = vfmaq_f32(e0, d0, d0); e1 = vfmaq_f32(e1, d1, d1);
+        }
+        const float ef = vaddvq_f32(vaddq_f32(e0, e1)); if (ef < best) { best = ef; bs = sc; }
+    }
+    const float32x4_t vi = vdupq_n_f32(bs > 0 ? 1 / bs : 0);
+    for (int k = 0; k < n; k += 16) {
+        int32x4_t c[4]; for (int i = 0; i < 4; ++i) c[i] = vcvtq_s32_f32(vminq_f32(hi, vmaxq_f32(lo, vrndnq_f32(vmulq_f32(vld1q_f32(x + k + 4 * i), vi)))));
+        const int16x8_t a = vcombine_s16(vmovn_s32(c[0]), vmovn_s32(c[1])), b = vcombine_s16(vmovn_s32(c[2]), vmovn_s32(c[3]));
+        vst1q_s8(q + k, vcombine_s8(vmovn_s16(a), vmovn_s16(b)));
+    }
+    *s = bs > 0 ? bs : 1.0f;
+}
+// row r, columns [c0, c0+nc) of the row-concatenation of ws, as f32 (c0 is a multiple of every block size: 2048-aligned)
+void group_row_cols(const std::vector<const ggml_tensor *> & ws, int64_t r, int64_t c0, int64_t nc, float * out) {
+    for (const ggml_tensor * w : ws) {
+        if (r >= w->ne[1]) { r -= w->ne[1]; continue; }
+        const char * row = (const char *) w->data + r * w->nb[1] + ggml_row_size(w->type, c0);
+        if (w->type == GGML_TYPE_F32) memcpy(out, row, (size_t) nc * 4); else ggml_get_type_traits(w->type)->to_float(row, out, nc);
+        return;
+    }
+}
+// Run f(i) for i in [0, n) on worker threads. The threads first widen their CPU affinity (a --cpu-strict caller is pinned to
+// one core and new threads inherit that); the kernel clips the mask to the process cpuset. G6NPU_PACK_THREADS (default 6).
+template <class F> void par_for(int n, F f) {
+    static const int nth = [] { const char * e = getenv("G6NPU_PACK_THREADS"); const int h = (int) std::thread::hardware_concurrency();
+                                return std::max(1, e ? atoi(e) : std::min(6, h > 0 ? h : 4)); }();
+    std::atomic<int> next{0}; auto work = [&] {
+        cpu_set_t cs; CPU_ZERO(&cs); for (int c = 0; c < CPU_SETSIZE; ++c) CPU_SET(c, &cs); sched_setaffinity(0, sizeof cs, &cs);
+        for (int i; (i = next++) < n;) f(i);
+    };
+    std::vector<std::thread> th; for (int t = 0; t < std::min(nth, n); ++t) th.emplace_back(work);
+    for (auto & t : th) t.join();
+}
+// int4 tiles: rows [q*1024, +1024) x K slice [p*TK, +TK) -> tile t = q*P + p, each row slice rotated + int4 per-row scale.
+// Width TK (1024, 2048, 3072: whichever maps the manifest has) = the fewest estimated NPU microseconds for this K: passes x
+// (8 + 9.3 x TK/1024) (fit to tile4_run on G6, 12-10: a 1024x2048 pass ~26.6 us, 1024x3072 ~35.9 us; padding costs weight time,
+// extra passes cost pass time): K = 3072/5120/6144 -> 3072 (3072x16384 0.75 vs 1.07 ms padded), K = 2048/4096/7168/8192 -> 2048.
+// G6NPU_TILE_K forces one width.
+packed_fc * pack_tiled4(const std::vector<const ggml_tensor *> & ws, int N, int K) {
+    state & s = S(); double a = now_ms(); constexpr int T = 1024;
+    static const int force = getenv("G6NPU_TILE_K") ? atoi(getenv("G6NPU_TILE_K")) : 0;
+    int TK = 0, mbig = 0; double best = 1e30;                  // only widths that have the largest batch bucket (else prefill loops)
+    for (const auto & t : s.tiles4) mbig = std::max(mbig, t.M);
+    for (const auto & t : s.tiles4) {
+        bool big = false; for (const auto & u : s.tiles4) big |= u.tk == t.tk && u.M == mbig;
+        if (!big) continue;
+        const double c = (double) ((K + t.tk - 1) / t.tk) * (8.0 + 9.3 * t.tk / 1024);
+        if (c < best - 1e-6 || (c < best + 1e-6 && t.tk > TK)) { best = c; TK = t.tk; }
+    }
+    for (const auto & t : s.tiles4) if (t.tk == force) TK = force;
+    const g6_i4map * i4 = nullptr; uint64_t mh = 0; for (const auto & t : s.tiles4) if (t.tk == TK) { i4 = t.i4; mh = t.mh; break; }
+    auto * p = new packed_fc; p->N = N; p->K = K; p->slices = 1; p->nt = N; p->tiled = true; p->bits = 4; p->tk = TK;
+    p->Q = (N + T - 1) / T; p->P = (K + TK - 1) / TK; p->tws = g6_i4map_p1_size(i4);
+    const size_t bytes = p->tws * p->Q * p->P;
+    g6_buf * all = g6_alloc(s.dev, bytes); GGML_ASSERT(all && "g6npu: int4 tile weight buffer");
+    // disk cache: key over the sources + recipe; hit = parallel pread of the tile bytes, miss = pack then write
+    const pack_cache_cfg & pc = pack_cache(); std::string path; uint64_t key = 0xcbf29ce484222325ULL;
+    t4hdr hd = {}; memcpy(hd.magic, "G6T4C001", 8); hd.N = N; hd.K = K; hd.TK = TK; hd.Q = p->Q; hd.P = p->P; hd.recipe = PACK_RECIPE; hd.tws = p->tws;
+    if (!pc.dir.empty()) {
+        key = fnv(key, &hd, sizeof hd); key = fnv(key, &mh, sizeof mh); key = fnv(key, s.d1, sizeof s.d1);
+        for (const ggml_tensor * w : ws) {
+            const size_t nb = ggml_nbytes(w), blk = std::min<size_t>(4096, nb);
+            key = fnv(key, w->name, strlen(w->name)); key = fnv(key, w->ne, sizeof w->ne); key = fnv(key, &w->type, sizeof w->type); key = fnv(key, &nb, sizeof nb);
+            for (int i = 0; i < 16; ++i) key = fnv(key, (const char *) w->data + (size_t) ((double) (nb - blk) * i / 15), blk);
+        }
+        hd.key = key; char name[32]; snprintf(name, sizeof name, "/%016llx.g6t4", (unsigned long long) key); path = pc.dir + name;
+    }
+    bool hit = false;
+    if (!path.empty()) {
+        const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC); struct stat st; t4hdr fh;
+        if (fd >= 0 && fstat(fd, &st) == 0 && (size_t) st.st_size == sizeof fh + bytes && rw_all(fd, (char *) &fh, sizeof fh, 0, false) && !memcmp(&fh, &hd, sizeof fh)) {
+            std::atomic<bool> good{true};
+            par_for(p->Q * p->P, [&](int t) { if (!rw_all(fd, (char *) all->host + (size_t) t * p->tws, p->tws, (off_t) (sizeof fh + (size_t) t * p->tws), false)) good = false; });
+            hit = good; posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            if (hit) { s.pc_hit++; s.pc_read_mb += bytes / 1048576.0; }
+        }
+        if (fd >= 0) close(fd);
+    }
+    if (!hit) {
+        par_for(p->Q * p->P, [&](int t) {                       // one tile per work item
+            const int qi = t / p->P, pi = t % p->P, r0 = qi * T, nr = std::min(T, N - r0), c0 = pi * TK, nc = std::min(TK, K - c0);
+            std::vector<float> xr(TK), y(TK); std::vector<int8_t> q((size_t) T * TK); std::vector<float> sc(T);
+            for (int r = 0; r < T; ++r) {
+                if (r >= nr) { memset(q.data() + (size_t) r * TK, 0, TK); sc[r] = 1.0f; continue; }
+                group_row_cols(ws, r0 + r, c0, nc, xr.data()); rot_slice(xr.data(), nc, TK, y.data()); q4row_mse(y.data(), TK, q.data() + (size_t) r * TK, &sc[r]);
+            }
+            g6_pack_i4((char *) all->host + (size_t) t * p->tws, i4, q.data(), sc.data());
+        });
+        if (!path.empty()) {                                       // write <key>.g6t4 via a temp file; skip when the disk is nearly full
+            const double w0 = now_ms(); struct statvfs vf; static bool warned = false;
+            const bool room = statvfs(pc.dir.c_str(), &vf) == 0 && (double) vf.f_bavail * vf.f_frsize > bytes + 4.0e9;
+            const std::string tmp = path + ".tmp" + std::to_string(getpid());
+            const int fd = room ? open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
+            bool ok = fd >= 0 && rw_all(fd, (char *) &hd, sizeof hd, 0, true) && rw_all(fd, (char *) all->host, bytes, sizeof hd, true);
+            if (fd >= 0) { posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); ok = close(fd) == 0 && ok; }
+            if (ok && rename(tmp.c_str(), path.c_str()) == 0) { if (pc.uid != (uid_t) -1 && chown(path.c_str(), pc.uid, pc.gid) != 0) { /* stays root-owned */ } }
+            else { if (fd >= 0) unlink(tmp.c_str()); if (!warned) { warned = true; GGML_LOG_WARN("g6npu: pack cache write to %s failed (%s) — packing each load\n", pc.dir.c_str(), room ? "I/O" : "disk nearly full"); } }
+            s.pc_miss++; s.pc_write_ms += now_ms() - w0;
+        }
+    }
+    g6_flush(all); p->p1.push_back(all); std::vector<fc_graph> gs;
+    for (auto & t : s.tiles4) {
+        if (t.tk != TK) continue;
+        void * g = g6_bind_buf(s.dev, t.prog, all);
+        if (!g) GGML_ABORT("g6npu: bind %s failed for %s (too many NPU graphs registered?)", t.dir.c_str(), ws[0]->name);
+        gs.push_back({2 * t.M, g, nullptr, nullptr});              // rows in hi/lo units like the int8 buckets (2 per token)
+    }
+    p->graphs.push_back(gs);
+    for (const ggml_tensor * t : ws) release_src(t);
+    s.t_pack += now_ms() - a; if (ws.size() == 1) s.fc_cache[ws[0]->data] = p;
+    G6LOG("packed %s%s [%d x %d] as %d x %d int4 1024x%d tiles in %.0f ms%s\n", ws[0]->name, ws.size() > 1 ? " +group" : "", N, K, p->Q, p->P, TK, now_ms() - a, hit ? " (cache)" : "");
+    return p;
+}
 packed_fc * pack_fc_multi(const std::vector<const ggml_tensor *> & ws) {
     state & s = S(); const ggml_tensor * w = ws[0]; auto it = s.fc_cache.find(w->data); if (it != s.fc_cache.end() && ws.size() == 1) return it->second;
     int N = 0; const int K = (int) w->ne[0]; for (auto * t : ws) { if ((int) t->ne[0] != K) return nullptr; N += (int) t->ne[1]; }
     const tpl_fc * t16 = find_fc(N, K, 16), * t128 = find_fc(N, K, 128);
-    if (!t16 || (ws.size() > 1 && t16->N != N)) return nullptr;            // groups need an exact template
+    if (!t16 || (ws.size() > 1 && t16->N != N)) return !s.tiles4.empty() ? pack_tiled4(ws, N, K) : s.tiles.empty() ? nullptr : pack_tiled(ws, N, K);   // groups need an exact template
     double a = now_ms(); auto * p = new packed_fc; p->N = N; p->K = K; p->nt = t16->N; p->slices = N / t16->N;
     std::vector<float> fw((size_t) p->nt * K); std::vector<int8_t> q((size_t) p->nt * K); std::vector<float> sc(p->nt);
     for (int sl = 0; sl < p->slices; ++sl) {
@@ -239,7 +517,144 @@ void hilo_row(const float * x, int K, int8_t * hi, int8_t * lo, float * m_out) {
     *m_out = m;
 }
 // Y[t] (row stride ys bytes) = W X[t] (row stride xs bytes) for t < M, W = the packed (possibly grouped) weight [N, K]
+g6_buf * grow(g6_buf *& b, size_t n) {                        // shared scratch, reallocated when a larger one is needed
+    if (!b || b->size < n) { if (b) g6_buf_free(b); b = g6_alloc(S().dev, n); GGML_ASSERT(b && "g6npu: tile scratch"); g6_flush(b); }   // no dirty CPU lines left
+    return b;
+}
+// Tiled: per bucket call, x blocks [rows][1024] per K slice (token t -> rows 2t hi, 2t+1 lo, own scale per slice) after a
+// 4 KB control block; outputs Q*P blocks; y[t][q*1024 + j] = sum_p m[t][p] * (hi + lo / 128).
+void fc_compute_tiled(packed_fc * p, const float * X, size_t xs_, int64_t M, float * Y, size_t ys) {
+    state & s = S(); constexpr int T = 1024; const int K = p->K, N = p->N, Q = p->Q, P = p->P; const auto & gs = p->graphs[0];
+    std::vector<float> m; std::vector<float> xr(T);
+    for (int64_t t0 = 0; t0 < M;) {
+        const int64_t rem = M - t0; int gi = -1, gmax = 0;
+        for (size_t i = 0; i < gs.size(); ++i) {
+            if (gs[i].rows > gs[gmax].rows) gmax = (int) i;
+            if (gs[i].rows >= rem * 2 && (gi < 0 || gs[i].rows < gs[gi].rows)) gi = (int) i;
+        }
+        if (gi < 0) gi = gmax;
+        const int rows = gs[gi].rows; const int64_t nt = std::min<int64_t>(rem, rows / 2);
+        const size_t bx = ((size_t) rows * T + 4095) & ~(size_t) 4095, bo = ((size_t) rows * T * 4 + 4095) & ~(size_t) 4095;
+        g6_buf * in = grow(s.tin, 0x1000 + bx * P), * out = grow(s.tout, bo * Q * P);
+        uint32_t * cb = (uint32_t *) in->host; cb[0] = Q; cb[1] = P; cb[2] = (uint32_t) p->tws; cb[3] = (uint32_t) bx; cb[4] = (uint32_t) bo;
+        m.assign((size_t) nt * P, 0.0f);
+        for (int pi = 0; pi < P; ++pi) {
+            int8_t * blk = (int8_t *) in->host + 0x1000 + (size_t) pi * bx; const int c0 = pi * T, nc = std::min(T, K - c0);
+            for (int64_t t = 0; t < nt; ++t) {
+                const float * xr0 = (const float *) ((const char *) X + (t0 + t) * xs_) + c0;
+                if (nc < T) { memcpy(xr.data(), xr0, nc * 4); std::fill(xr.begin() + nc, xr.end(), 0.0f); xr0 = xr.data(); }
+                hilo_row(xr0, T, blk + (2 * t) * T, blk + (2 * t + 1) * T, &m[(size_t) t * P + pi]);
+            }
+        }
+        g6_flush(in);
+        void * rq = g6_submit(s.dev, gs[gi].g, &in, 1, &out, 1); GGML_ASSERT(rq); s.n_calls++;
+        GGML_ASSERT(g6_wait(rq) == 0); g6_invalidate(out);
+        for (int64_t t = 0; t < nt; ++t) {
+            float * y = (float *) ((char *) Y + (t0 + t) * ys);
+            for (int qi = 0; qi < Q; ++qi) {
+                const int n0 = qi * T, nn = std::min(T, N - n0); float * yq = y + n0;
+                for (int j = 0; j < nn; ++j) yq[j] = 0.0f;
+                for (int pi = 0; pi < P; ++pi) {
+                    const float * o = (const float *) ((const char *) out->host + (size_t) (qi * P + pi) * bo); const float mm = m[(size_t) t * P + pi];
+                    const float * a = o + (2 * t) * T, * b = a + T;
+                    for (int j = 0; j < nn; ++j) yq[j] += mm * (a[j] + b[j] * (1.f / 128.f));
+                }
+            }
+        }
+        t0 += nt;
+    }
+}
+// CPU cache maintenance by address for NPU-shared buffers (EL0 may issue dc cvac / dc civac: SCTLR_EL1.UCI). The buffer-wide
+// dma-buf sync walks the whole buffer: 0.33 ms for a 33 MB output and 0.04 ms for a 2 MB input, on every call.
+void cache_clean(const void * p, size_t n) {                 // CPU writes -> visible to the NPU
+    uintptr_t a = (uintptr_t) p & ~(uintptr_t) 63, e = (uintptr_t) p + n;
+    for (; a < e; a += 64) __asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
+}
+void cache_inval(const void * p, size_t n) {                 // drop CPU lines before reading NPU writes (CPU never writes these)
+    uintptr_t a = (uintptr_t) p & ~(uintptr_t) 63, e = (uintptr_t) p + n;
+    for (; a < e; a += 64) __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+}
+inline void cache_dsb() { __asm__ volatile("dsb sy" ::: "memory"); }
+// int4 tiles: per bucket call, x blocks [M][TK] f32 (rotated) after a 4 KB control block, a zero block, Q output blocks + 2
+// ping-pong blocks; the NPU accumulates the P slices (y = FC + acc), the CPU only copies the Q blocks out.
+// The zero block sits at the end of the x buffer, sized for the largest bucket, and is zeroed once per allocation. Only the
+// control block and the x rows written are cleaned, and only the output rows read are invalidated (G6NPU_T4_SYNC=1: whole
+// buffer dma-buf sync, the old path).
+void fc_compute_tiled4(packed_fc * p, const float * X, size_t xs_, int64_t M, float * Y, size_t ys) {
+    state & s = S(); constexpr int T = 1024; const int TK = p->tk, K = p->K, N = p->N, Q = p->Q, P = p->P; const auto & gs = p->graphs[0];
+    static const bool full_sync = getenv("G6NPU_T4_SYNC") && atoi(getenv("G6NPU_T4_SYNC")) == 1;
+    int mmax = 0; for (const auto & g : gs) mmax = std::max(mmax, g.rows / 2);
+    const size_t zb = ((size_t) mmax * T * 4 + 4095) & ~(size_t) 4095;
+    for (int64_t t0 = 0; t0 < M;) {
+        const double h0 = now_ms();
+        const int64_t rem = M - t0; int gi = -1, gmax = 0;
+        for (size_t i = 0; i < gs.size(); ++i) {
+            if (gs[i].rows > gs[gmax].rows) gmax = (int) i;
+            if (gs[i].rows >= rem * 2 && (gi < 0 || gs[i].rows < gs[gi].rows)) gi = (int) i;
+        }
+        if (gi < 0) gi = gmax;
+        const int Mb = gs[gi].rows / 2; const int64_t nt = std::min<int64_t>(rem, Mb);
+        const size_t bx = ((size_t) Mb * TK * 4 + 4095) & ~(size_t) 4095, bo = ((size_t) Mb * T * 4 + 4095) & ~(size_t) 4095;
+        const bool realloc0 = !s.t4in0 || s.t4in0->size < 0x1000 + bx * P + zb || s.t4zb < zb;
+        if (s.t4prep && (realloc0 || !s.t4in1 || s.t4in1->size < bo || !s.t4out || s.t4out->size < bo * (Q + 2))) {
+            g6_discard(s.t4prep); s.t4prep = nullptr;                   // never let a prepared request outlive its buffers
+        }
+        if (realloc0) {
+            if (s.t4in0) g6_buf_free(s.t4in0);
+            s.t4in0 = g6_alloc(s.dev, 0x1000 + bx * P + zb); GGML_ASSERT(s.t4in0 && "g6npu: tile scratch");
+            char * z = (char *) s.t4in0->host + s.t4in0->size - zb; memset(z, 0, zb); cache_clean(z, zb); s.t4zb = zb;
+        }
+        g6_buf * in0 = s.t4in0, * in1 = grow(s.t4in1, bo), * out = grow(s.t4out, bo * (Q + 2));
+        const size_t zoff = in0->size - zb;
+        uint32_t * cb = (uint32_t *) in0->host; cb[0] = Q; cb[1] = P; cb[2] = (uint32_t) p->tws; cb[3] = (uint32_t) bx; cb[4] = (uint32_t) bo;
+        cb[5] = (uint32_t) zoff; cb[6] = (uint32_t) (bo * Q); cache_clean(cb, 32);
+        for (int pi = 0; pi < P; ++pi) {
+            const int c0 = pi * TK, nc = std::min(TK, K - c0); float * blk = (float *) ((char *) in0->host + 0x1000 + (size_t) pi * bx);
+            for (int64_t t = 0; t < nt; ++t) rot_slice((const float *) ((const char *) X + (t0 + t) * xs_) + c0, nc, TK, blk + (size_t) t * TK);
+            cache_clean(blk, (size_t) nt * TK * 4);
+        }
+        if (full_sync) g6_flush(in0);
+        cache_dsb();
+        g6_buf * ins[2] = { in0, in1 };
+        const double h1 = now_ms();
+        // requests are single-use: the one for this call may have been built while the NPU ran the previous call (prepare-ahead
+        // along the graph sequence seen so far; decode repeats it every token). Opt-in, G6NPU_PREP=1: 7120 of 7125 decode requests
+        // prepared ahead, same text, but no gain above run-to-run noise on Llama-3.2-3B (12-10: 78-91 ms/token either way).
+        static const bool prep = getenv("G6NPU_PREP") && atoi(getenv("G6NPU_PREP")) != 0;
+        void * const g = gs[gi].g; void * rq = nullptr;
+        if (s.t4prep) {
+            if (s.t4prep_g == g && s.t4prep_b[0] == in0 && s.t4prep_b[1] == in1 && s.t4prep_b[2] == out) { rq = s.t4prep; s.t4prep_hit++; }
+            else { g6_discard(s.t4prep); s.t4prep_miss++; }
+            s.t4prep = nullptr;
+        }
+        if (rq) { GGML_ASSERT(g6_start(s.dev, rq) == 0); }            // braces: GGML_ASSERT is a bare if (a dangling else bound to it)
+        else { rq = g6_submit(s.dev, g, ins, 2, &out, 1); GGML_ASSERT(rq); }
+        s.n_calls++;
+        if (prep) {
+            if (s.t4last) s.t4succ[s.t4last] = g;
+            s.t4last = g;
+            auto it = s.t4succ.find(g);
+            if (it != s.t4succ.end()) {
+                s.t4prep = g6_prepare(s.dev, it->second, ins, 2, &out, 1); s.t4prep_g = it->second;
+                s.t4prep_b[0] = in0; s.t4prep_b[1] = in1; s.t4prep_b[2] = out;
+            }
+        }
+        GGML_ASSERT(g6_wait(rq) == 0);
+        const double h2 = now_ms();
+        if (full_sync) g6_invalidate(out);
+        else { for (int qi = 0; qi < Q; ++qi) cache_inval((const char *) out->host + (size_t) qi * bo, (size_t) nt * T * 4); cache_dsb(); }
+        for (int64_t t = 0; t < nt; ++t) {
+            float * y = (float *) ((char *) Y + (t0 + t) * ys);
+            for (int qi = 0; qi < Q; ++qi) { const int n0 = qi * T, nn = std::min(T, N - n0);
+                memcpy(y + n0, (const float *) ((const char *) out->host + (size_t) qi * bo) + (size_t) t * T, (size_t) nn * 4); }
+        }
+        const double h3 = now_ms(); const int b = M > 1; s.t4[b][0] += h1 - h0; s.t4[b][1] += h2 - h1; s.t4[b][2] += h3 - h2; s.t4n[b]++;
+        t0 += nt;
+    }
+}
 void fc_compute(packed_fc * p, const float * X, size_t xs, int64_t M, float * Y, size_t ys) {
+    if (p->tiled && p->bits == 4) { fc_compute_tiled4(p, X, xs, M, Y, ys); return; }
+    if (p->tiled) { fc_compute_tiled(p, X, xs, M, Y, ys); return; }
     state & s = S(); const int K = p->K, N = p->N;
     for (int64_t t0 = 0; t0 < M;) {
         const int64_t rem = M - t0;
@@ -283,6 +698,30 @@ bool group_of(const ggml_tensor * w, std::string & key, int & idx) {
     for (int i = 0; i < 2; ++i) if (!strcmp(role, ffn[i])) { key = std::to_string(L) + ".ffn"; idx = i; return true; }
     return false;
 }
+// Record w in its q|k|v or gate|up group. Called from supports_op too: the scheduler asks about every node before any graph
+// runs, and Llama's q sits in a different split than k/v (RoPE on q runs on the CPU in between), so the graph pre-scan alone
+// saw an incomplete group at q's first call and packed q by itself (later freed).
+void note_group_member(const ggml_tensor * w) {
+    static const bool off = getenv("G6NPU_NOGROUP") != nullptr; std::string key; int idx;
+    if (off || !w || !group_of(w, key, idx)) return;
+    auto & g = S().groups[key]; const int nmem = key.find(".attn") != std::string::npos ? 3 : 2;
+    if ((int) g.w.size() < nmem) g.w.resize(nmem, nullptr);
+    if (!g.w[idx]) g.w[idx] = w;
+}
+// A group member computed alone before the group was complete (its siblings sat in another split) keeps a packed copy that
+// the group makes redundant once the group serves every batch size the single would: free it (graphs, buffers, cache entry).
+void free_single_if_covered(const packed_fc * grp, const ggml_tensor * w) {
+    state & s = S(); auto it = s.fc_cache.find(w->data); if (it == s.fc_cache.end()) return;
+    int gmax = 0; for (auto & gg : grp->graphs[0]) gmax = std::max(gmax, gg.rows);
+    const int mrows = find_fc((int) w->ne[1], (int) w->ne[0], 128) || !s.tiles.empty() || !s.tiles4.empty() ? 128 : 16;
+    if (gmax < mrows) return;                                      // the single still serves large batches
+    packed_fc * p = it->second;
+    if (s.t4prep) { g6_discard(s.t4prep); s.t4prep = nullptr; }      // prepared request / graph sequence may name a graph unbound here
+    s.t4succ.clear(); s.t4last = nullptr;
+    for (auto & sl : p->graphs) for (auto & gg : sl) { g6_unbind(s.dev, gg.g); if (gg.in) g6_buf_free(gg.in); if (gg.out) g6_buf_free(gg.out); }
+    for (g6_buf * b : p->p1) g6_buf_free(b);
+    s.fc_cache.erase(it); G6LOG("freed the single copy of %s (group covers it)\n", w->name); delete p;
+}
 void run_mul_mat(ggml_tensor * dst) {
     state & s = S(); const ggml_tensor * w = dst->src[0], * x = dst->src[1]; const int64_t M = ggml_nrows(x);
     std::string key; int idx = -1;
@@ -294,6 +733,7 @@ void run_mul_mat(ggml_tensor * dst) {
         if (all && !g.p && !g.tried) {
             g.tried = true; g.p = pack_fc_multi(g.w);
             if (g.p) { g.off.assign(nmem, 0); g.ntot = 0; for (int i = 0; i < nmem; ++i) { g.off[i] = g.ntot; g.ntot += (int) g.w[i]->ne[1]; } }
+            if (g.p) for (const ggml_tensor * m : g.w) free_single_if_covered(g.p, m);   // a member packed before its group completed
         }
         // group if its largest bucket is not smaller than the member's own (else large prefill batches loop more)
         auto max_rows = [](const packed_fc * q) { int r = 0; for (auto & gg : q->graphs[0]) r = std::max(r, gg.rows); return r; };
@@ -342,8 +782,7 @@ packed_moe * pack_moe(const ggml_tensor * gate, const ggml_tensor * up, const gg
 }
 void fwht_rot(const float * x, const int8_t * d1, float * v) {        // R1 x = H2048 (d1 ⊙ x) / sqrt(2048)
     const int D = 2048; for (int i = 0; i < D; ++i) v[i] = x[i] * d1[i];
-    for (int h = 1; h < D; h <<= 1) for (int b = 0; b < D; b += 2 * h) for (int j = b; j < b + h; ++j) { float a = v[j], c = v[j + h]; v[j] = a + c; v[j + h] = a - c; }
-    const float k = 1.0f / std::sqrt((float) D); for (int i = 0; i < D; ++i) v[i] *= k;
+    fwht(v, nullptr, 1.0f / std::sqrt((float) D), v);
 }
 void run_moe(ggml_tensor * dst) {
     state & s = S(); const ggml_tensor * down = dst->src[0], * glu = dst->src[1], * ids = dst->src[2];
@@ -454,6 +893,8 @@ const char * be_get_name(ggml_backend_t) { return "G6NPU"; }
 void be_free(ggml_backend_t backend) { delete backend; }
 ggml_status be_graph_compute(ggml_backend_t, ggml_cgraph * cgraph) {
     state & s = S(); std::lock_guard<std::mutex> lk(s.mu); wake();
+    for (int i = 0; i < cgraph->n_nodes; ++i)          // register every group member up front, so the first member already sees
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT) note_group_member(cgraph->nodes[i]->src[0]);   // a complete group
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_tensor * node = cgraph->nodes[i];
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
@@ -511,7 +952,7 @@ bool dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
     if (!ready()) return false;
     switch (op->op) {
         case GGML_OP_NONE: case GGML_OP_RESHAPE: case GGML_OP_VIEW: case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE: return true;
-        case GGML_OP_MUL_MAT: return supports_mul_mat(op);
+        case GGML_OP_MUL_MAT: { const bool ok = supports_mul_mat(op); if (ok) note_group_member(op->src[0]); return ok; }
         case GGML_OP_MUL_MAT_ID: case GGML_OP_GLU: return supports_moe_node(op);
         case GGML_OP_FLASH_ATTN_EXT: return att::supports(op);
         default: return false;

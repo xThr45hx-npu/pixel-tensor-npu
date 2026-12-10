@@ -27,7 +27,14 @@ fc 3072 2048 16 64 fc3072x2048_r16
 fc 3072 2048 128 64 fc3072x2048_r128
 fc 14336 2048 2 64 fc14336x2048_r2
 fc 14336 2048 16 64 fc14336x2048_r16
+# tile4 <M> <dir> <map.g6i4>: looped int4 FMA tile (y = FC(x, w) + acc, w = 1024 x TK int4 with per-row f32 scales, TK = the map's K:
+# 2048 or 3072), M tokens per call (8 = decode, 64 = prefill); kernels/tile4_loop/tile4_cave.s walks the tile grid in one call.
+# Programs of one width must share a map (one packed buffer serves all of them). Used for any weight without an fc template
+# (the general-model kernel set on Hugging Face, xThr45hx/Tensor_G6-NPU-kernels):
+#   tile4 8 t4fma_m8_loop t4m8_1024x2048.g6i4 / tile4 64 t4fma_m64_loop t4m8_1024x2048.g6i4
+#   tile4 8 t4k3_m8_loop t4m8_1024x3072.g6i4  / tile4 64 t4k3_m64_loop t4m8_1024x3072.g6i4
 # attn <dir>: attention chunk programs (G6NPU_ATTN=1, backends/ggml/ggml-g6npu-attn.inc): <dir>/C1_B<b> (one token) and
-# <dir>/C64_B<b> (64 tokens), b = 1024..16384; q f32 [8, rows, 64], per kv head K int8 [b, 64] + V uint4 [b, 64] + f32 row
-# scales, mask f32 [rows, b] -> unnormalized o [8, rows, 64] + (row max, row sum) [8, rows, 2]. Programs on Hugging Face.
+# <dir>/C64_B<b> (64 tokens), b = 1024..16384; q f32 [8, rows, hd], per kv lane K int8 [b, hd] + V uint4 [b, hd] + f32 row
+# scales, mask f32 [rows, b] -> unnormalized o [8, rows, hd] + (row max, row sum) [8, rows, 2]; hd = 64 or 128 (read from the
+# programs; one `attn` line per head dim). Programs on Hugging Face.
 attn attn

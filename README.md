@@ -43,6 +43,28 @@ templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://hug
     Server test: 5k needle (284 t/s prefill), cached follow-up turn, a 16k chat sharing a prefix, new chats — all correct.
   - Google Camera photo + video while our server generated, NNAPI `google-edgetpu` still working during and after,
     0 NPU errors in dmesg.
+- **Any GGUF through int4 tiles** (2026-12-10, manifest `tile4`): weight matmuls with no shape-specific program run as a grid of
+  1024×2048 or 1024×3072 int4 tiles in **one NPU call per matmul** — a 212-byte loop in the tile program's DIVE control code
+  walks the grid and the NPU accumulates the K slices itself (y = FC + acc). Each row slice is Hadamard-rotated with an MSE-clipped
+  int4 scale; the width per weight is picked by estimated NPU time (no compiler per model). Packed tiles are cached on disk
+  (`G6NPU_PACK_CACHE`): first load packs + writes (~20 s for a 3B model), later loads ~3 s. Attention on the NPU for 128-dim
+  heads and grouped-query layouts (kv heads mapped onto the program's 8 lanes). Programs:
+  [`xThr45hx/Tensor_G6-NPU-kernels`](https://huggingface.co/xThr45hx/Tensor_G6-NPU-kernels).
+  - Llama-3.2-3B-Instruct (Q8_0 GGUF in, int4 tiles on the NPU) vs stock CPU llama.cpp Q4_0, one continuous run each (822-token
+    needle prompt + 1,536 generated tokens, both on the charger, same starting temperature):
+
+    | | NPU | CPU Q4_0 |
+    |---|---|---|
+    | prompt | **149 t/s** | 75 t/s |
+    | generation, tokens 1–128 | 10.8 t/s | **12.4 t/s** |
+    | generation, tokens 129–1,536 | **6.5–8.7 t/s** | 4.3–6.6 t/s |
+    | generation, average | **8.1 t/s** | 5.3 t/s |
+    | whole run | **199 s** | 307 s |
+    | CPU busy (average) | **40 %** | 68 % |
+
+    Cool 64-token bursts: CPU Q4_0 18.0 t/s, NPU 12.5–13.2 t/s, prompt 184 vs 97 t/s. Needle found in every run. ~5k-token needle
+    with attention on the NPU vs CPU attention: prompt 69.7 vs 25.8 t/s, generation 5.6 vs 2.9 t/s. Decode is bound by a fixed
+    ~0.3 ms per NPU call (113 calls per token); fewer calls per token is the next step.
 - **Bonsai-27B (1-bit) end to end on the NPU** (`models/bonsai27`; programs:
   [`xThr45hx/Bonsai-27B-Tensor_G6`](https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6)): 3.76 GB of weights at ~1.17
   bits/weight (132 per-layer programs on 2026-11-04; the published set uses the later fused layout, 69 programs + 65 T=4
@@ -77,6 +99,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | 2026-11-20 | LFM2.5-8B-A1B all-NPU on the G4 incl. attention; sustained 4,000 tokens 2.5× CPU-only (2026-11-21) | `g4/` |
 | 2026-12-05 | public release (G6 runtime, LFM backend, Bonsai-27B engine, G4 runtime) | |
 | 2026-12-09 | LFM2.5 attention on the NPU from 2048 tokens (int8-K/uint4-V KV copy, 4096-cell chunk programs): 16k prefill 2.65× | `backends/ggml/ggml-g6npu-attn.inc` |
+| 2026-12-10 | any GGUF through int4 tiles (1024×2048 / 1024×3072, one NPU call per matmul, packed-tile cache); NPU attention for 128-dim heads + GQA; Llama-3.2-3B sustained 1.5× CPU Q4_0 generation, 2× prompt | `backends/ggml/`, `kernels/tile4_loop/`, [Hugging Face](https://huggingface.co/xThr45hx/Tensor_G6-NPU-kernels) |
 | 2026-12-08 | LFM2.5 MoE: a token's 4 experts in one NPU call (looped expert program, 88 → 22 expert calls per token); compiled models published on Hugging Face | `kernels/exprot_m16_loop/`, [Hugging Face](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6) |
 
 
@@ -84,7 +107,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | dir | what | language |
 |---|---|---|
 | `core/` | `libnpu_g6.so`: device open, memory power state + wake lock, cross-process NPU lock, dma-buf buffers, program load/bind, weight swap, submit/wait ring, weight packers. Stable C header `include/npu_g6.h`, functions `g6_*`. | C |
-| `kernels/` | manifest + layout maps for the NPU program templates (per op × shape × batch bucket; weights are packed at load). The compiled templates are in [`xThr45hx/LFM2.5-8B-A1B-Tensor_G6`](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6) (`Tensor_G6_kernels/`) | data |
+| `kernels/` | manifest + layout maps for the NPU program templates (per op × shape × batch bucket; weights are packed at load). The compiled templates are in [`xThr45hx/LFM2.5-8B-A1B-Tensor_G6`](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6) (`Tensor_G6_kernels/`) and, for any other model, [`xThr45hx/Tensor_G6-NPU-kernels`](https://huggingface.co/xThr45hx/Tensor_G6-NPU-kernels) | data |
 | `backends/ggml/` | llama.cpp backend (`GGML_G6NPU`): claims the weight matmuls, fuses known patterns into single programs | C++ |
 | `backends/litert_plugin/` | LiteRT compiler plugin serving precompiled programs to unchanged LiteRT apps | C |
 | `llama/` | llama.cpp build/wiring scripts (CPU + Vulkan PowerVR + OpenCL + G6NPU), turbo3 KV CPU fast path patch | scripts |
@@ -114,10 +137,15 @@ programs and weights for the two models above are on Hugging Face:
   `tools/g6gguf_recipe`; `G6NPU_EXLOOP=0` = one NPU call per expert; `G6NPU_ATTN=0` = CPU attention). Short-context decode
   with 4 threads: `GGML_CPU_TASKS_SMALL=2 OMP_WAIT_POLICY=passive` (needs `llama/patches/cpu-split-thread-cap.patch`;
   NPU attention needs `sched-fa-offload.patch`; `llama/wire_g6npu.sh` applies both). Full launcher: `llama/openclaw-llm.example`.
+- Any other GGUF (int4 tiles, [`xThr45hx/Tensor_G6-NPU-kernels`](https://huggingface.co/xThr45hx/Tensor_G6-NPU-kernels)):
+  `OMP_WAIT_POLICY=passive GGML_CPU_TASKS_SMALL=2 G6NPU_ATTN=1 G6NPU_KERNELS=<dir>/Tensor_G6-NPU-kernels llama-server -m <model>.gguf
+  -t 4 -tb 4 -C 0x3c --cpu-strict 1 -fa on --no-repack`. The source GGUF can be any type with a dequantizer (Q8_0/F16 give
+  the best int4); `OMP_WAIT_POLICY=passive` matters: without it the idle CPU threads spin through every NPU call and the phone heats
+  as if the CPU did the work. Packed tiles go to `$HOME/.cache/g6npu` (`G6NPU_PACK_CACHE=<dir>`, `=0` off).
 - Bonsai-27B: `bonsai_npu <dir>/Bonsai-27B-Q1_0.gguf <dir>/Bonsai-27B-Tensor_G6 --chat -p "..."` (root).
 - Device access: root, or an app uid on the EdgeTPU allowlist (see above).
 
-Status: research-grade. Not solved yet: fewer NPU calls per token beyond the experts (each call costs ~0.4 ms CPU),
+Status: research-grade. Not solved yet: fewer NPU calls per token (each call costs ~0.3 ms of fixed host + firmware + driver time),
 prefill attention chunks looped inside one NPU call, other framework adapters (ONNX Runtime, ExecuTorch, MNN) on the same C ABI.
 
 ## License

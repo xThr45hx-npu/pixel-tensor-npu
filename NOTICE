@@ -6,8 +6,10 @@ backends, tools, apps, models/*/ code, docs). It does not cover:
 - Compiled NPU programs (kernels/*/desc.bin, p0.bin, p2.bin and other DGC0 output) are produced with Google's Tensor
   SDK / compiler. They are shared separately (like the AOT-compiled models published on Hugging Face and packaged in
   apps as Google's own docs describe), not under this MIT license: https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6
-  and https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6, each under its model's license. The Tensor SDK / compiler itself is never
-  redistributed by this project.
+  and https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6, each under its model's license, and the model-agnostic int4 tile and
+  attention programs at https://huggingface.co/xThr45hx/Tensor_G6-NPU-kernels (no weights; see that card). The Tensor SDK /
+  compiler itself is never redistributed by this project. The .g6i4 / .g6map files in kernels/ are layout tables (where each
+  weight nibble/byte goes in a program's parameter blob), worked out from compiler output by this project's probe tools.
 - Google vendor libraries (/vendor/lib64/libedgetpu_util.so, libedgetpu_litert.so, libedgetpu_tflite_compiler.so,
   ...). They are not included; the runtime loads the copies already on the device.
 - models/lfm2/chat_template/*.jinja: derived from LiquidAI's LFM2.5-8B-A1B chat template (see the model repository

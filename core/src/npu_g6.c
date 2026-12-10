@@ -30,6 +30,7 @@ static St (*VirtualDevice_CreateInferenceRequest)(void *, void *, void **);
 static St (*InferenceRequest_AddInput)(void *, int, void *), (*InferenceRequest_AddOutput)(void *, int, void *);
 static St (*InferenceRequest_SetPowerState)(void *, int), (*InferenceRequest_SetMemoryPowerState)(void *, int);
 static St (*VirtualDevice_Submit)(void *, void *), (*Request_Wait)(void *);
+static int (*Request_IsCompleted)(void *);   // bool in w0 (libedgetpu_util disassembly, 12-10); optional
 static void (*Request_Free)(void *);
 static St (*VirtualDevice_CreateTpuAndMemoryWakeLock)(void *, int, int, void **);
 static St (*Graph_SetExternalParameter)(void *, int, void *), (*VirtualDevice_UnregisterGraph)(void *, void *);
@@ -72,6 +73,7 @@ g6_dev *g6_open(int ps) {
   LOAD(Buffer_MapToDevice); LOAD(Buffer_FlushCache); LOAD(Buffer_InvalidateCache);
   LOAD(VirtualDevice_CreateInferenceRequest); LOAD(InferenceRequest_AddInput); LOAD(InferenceRequest_AddOutput);
   LOAD(InferenceRequest_SetPowerState); LOAD(InferenceRequest_SetMemoryPowerState); LOAD(VirtualDevice_Submit); LOAD(Request_Wait); LOAD(Request_Free);
+  *(void **)&Request_IsCompleted = dlsym(L, "DarwinnApi2_Request_IsCompleted");   // optional (G6_SPIN)
   LOAD(VirtualDevice_CreateTpuAndMemoryWakeLock); LOAD(VirtualDevice_CreateAcquireWakeLockRequest); LOAD(VirtualDevice_CreateReleaseWakeLockRequest);
   LOAD(Graph_SetExternalParameter); LOAD(VirtualDevice_UnregisterGraph); LOAD(Buffer_Free);
   int fam = 0, dt = 0, cnt = 0, fl = 0; uint8_t ht = 0; const char *sp = NULL; void *edev = NULL, *wl = NULL, *wr = NULL;
@@ -133,17 +135,31 @@ void *g6_bind_buf(g6_dev *d, g6_prog *p, g6_buf *p1) {
 size_t g6_in_size(void *g, int i) { void *t = NULL; return bad(Graph_GetInputTensor(g, i, &t), "GetInputTensor") ? 0 : TensorInfo_SizeBytes(t); }
 size_t g6_out_size(void *g, int i) { void *t = NULL; return bad(Graph_GetOutputTensor(g, i, &t), "GetOutputTensor") ? 0 : TensorInfo_SizeBytes(t); }
 int g6_num_outputs(void *g) { int n = 0; void *t = NULL; while (n < 64 && !Graph_GetOutputTensor(g, n, &t).code) ++n; return n; }
-void *g6_submit(g6_dev *d, void *g, g6_buf **in, int nin, g6_buf **out, int nout) {
+// A request is single-use (resubmitting a completed one fails: "ValidateState failed. current state_: 3, expected state: 0"),
+// so g6_prepare builds the next one ahead (e.g. while the NPU runs the current call: ~60-85 us of host work off the critical path)
+// and g6_start submits it. g6_submit = both.
+void *g6_prepare(g6_dev *d, void *g, g6_buf **in, int nin, g6_buf **out, int nout) {
   void *r = NULL;
   if (bad(VirtualDevice_CreateInferenceRequest(d->vdev, g, &r), "CreateInferenceRequest")) return NULL;
-  if (d->ps >= 0 && bad(InferenceRequest_SetPowerState(r, d->ps), "SetPowerState")) return NULL;
-  if (d->mps >= 0 && bad(InferenceRequest_SetMemoryPowerState(r, d->mps), "SetMemoryPowerState")) return NULL;
-  for (int i = 0; i < nin; ++i) if (bad(InferenceRequest_AddInput(r, i, in[i]->dev), "AddInput")) return NULL;
-  for (int i = 0; i < nout; ++i) if (bad(InferenceRequest_AddOutput(r, i, out[i]->dev), "AddOutput")) return NULL;
-  if (bad(VirtualDevice_Submit(d->vdev, r), "Submit")) return NULL;
+  if ((d->ps >= 0 && bad(InferenceRequest_SetPowerState(r, d->ps), "SetPowerState")) ||
+      (d->mps >= 0 && bad(InferenceRequest_SetMemoryPowerState(r, d->mps), "SetMemoryPowerState"))) { Request_Free(r); return NULL; }
+  for (int i = 0; i < nin; ++i) if (bad(InferenceRequest_AddInput(r, i, in[i]->dev), "AddInput")) { Request_Free(r); return NULL; }
+  for (int i = 0; i < nout; ++i) if (bad(InferenceRequest_AddOutput(r, i, out[i]->dev), "AddOutput")) { Request_Free(r); return NULL; }
   return r;
 }
-int g6_wait(void *r) { int e = bad(Request_Wait(r), "Wait"); Request_Free(r); return e; }
+int g6_start(g6_dev *d, void *r) { return bad(VirtualDevice_Submit(d->vdev, r), "Submit"); }
+void g6_discard(void *r) { if (r) Request_Free(r); }
+void *g6_submit(g6_dev *d, void *g, g6_buf **in, int nin, g6_buf **out, int nout) {
+  void *r = g6_prepare(d, g, in, nin, out, nout); if (!r) return NULL;
+  if (g6_start(d, r)) { Request_Free(r); return NULL; }
+  return r;
+}
+// G6_SPIN=1: poll Request_IsCompleted before the blocking wait (skips the sleeping thread's wake-up; keeps one core busy)
+int g6_wait(void *r) {
+  static int spin = -1; if (spin < 0) { const char *e = getenv("G6_SPIN"); spin = e && *e == '1' && Request_IsCompleted; }
+  if (spin) while (!(Request_IsCompleted(r) & 1)) { __asm__ volatile("yield"); }
+  int e = bad(Request_Wait(r), "Wait"); Request_Free(r); return e;
+}
 g6_buf *g6_import_fd(g6_dev *d, int fd, size_t size, int map_host) {
   g6_buf *b = calloc(1, sizeof *b); b->size = size; b->fd = fd; b->host = NULL;
   if (map_host && (b->host = mmap(NULL, (size + 4095) & ~(size_t)4095, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) == MAP_FAILED) return NULL;
