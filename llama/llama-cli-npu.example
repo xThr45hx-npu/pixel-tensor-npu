@@ -18,8 +18,8 @@ SV=/data/data/com.termux/files/usr/var/service/openclaw-llm
 sv down "$SV" >/dev/null 2>&1; trap 'sv up "$SV" >/dev/null 2>&1; echo "[openclaw-llm restarted]"' EXIT
 for i in $(seq 1 30); do su 0 -c 'ps -eo args' | grep -q "[l]lama-server-g6npu" || break; sleep 1; done
 su 0 -c "G6NPU_EXPERTS=rot G6NPU_KERNELS=$H/agents/G6_NPU_Models/g6npu_kernels LLAMA_MMAP_NO_PREFETCH=1 \
-  G6NPU_ATTN=1 G6NPU_ATTN_MIN=2048 G6NPU_ATTN_SEG=4096 GGML_CPU_TASKS_SMALL=2 GGML_CPU_FA_STEPS=3072:2 OMP_WAIT_POLICY=passive \
+  G6NPU_ATTN=1 G6NPU_ATTN_MIN=1024 G6NPU_ATTN_SEG=4096 GGML_CPU_TASKS_SMALL=2 GGML_CPU_FA_STEPS=3072:2 OMP_WAIT_POLICY=passive \
   LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:/data/data/com.termux/files/usr/lib \
   $BIN -m $H/agents/llama_turbo/models/LFM2.5-8B-A1B-npu-recipe.gguf --chat-template-file $TMPL ${SYS[*]} \
-  -t 4 -tb 4 -C 0x3c --cpu-strict 1 --no-repack -c 128000 -b 512 -ub 512 -fa on -ctk turbo3 -ctv turbo3 --jinja -rea off \
+  -t 1 -tb 4 -C 0x3c --cpu-strict 1 --no-repack -c 128000 -b 512 -ub 512 -fa on -ctk turbo3 -ctv turbo3 --jinja -rea off \
   --temp 0.2 --top-k 80 --repeat-penalty 1.05 $*"

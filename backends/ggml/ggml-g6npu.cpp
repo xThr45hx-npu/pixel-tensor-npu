@@ -22,7 +22,7 @@
 //                y = FC(x, w) + acc and the tile loop (kernels/tile4_loop/tile4_cave.s) accumulates the K slices on the NPU.
 //   FLASH_ATTN_EXT  G6NPU_ATTN=1: attention over an int8 mirror of the KV cache on the NPU (ggml-g6npu-attn.inc).
 // Everything else (norms, conv1d, router, KV cache, short-context attention) stays on llama.cpp's CPU backend.
-// Env: G6NPU_KERNELS (template dir), G6NPU_EXPERTS=rot, G6NPU_DISABLE=1, G6NPU_VERBOSE=1, G6NPU_MAX_SLICES (4), G6NPU_IDLE_MS (wake-lock
+// Env: G6NPU_KERNELS (template dir), G6NPU_EXPERTS=rot, G6NPU_DISABLE=1, G6NPU_VERBOSE=1, G6NPU_UCLAMP_MIN (850; 0 = off), G6NPU_MAX_SLICES (4), G6NPU_IDLE_MS (wake-lock
 // release after idle, default 500). Needs root (NPU device) and LD_LIBRARY_PATH=/system/lib64:/vendor/lib64 first.
 #include "ggml-g6npu.h"
 #include "ggml-backend-impl.h"
@@ -47,6 +47,7 @@
 #include <sys/statvfs.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <sys/syscall.h>
 #include <arm_neon.h>
 #include <unistd.h>
 
@@ -203,6 +204,15 @@ bool init_state() {
     fclose(f);
     s.dev = g6_open(6);
     if (!s.dev) { GGML_LOG_WARN("g6npu: g6_open failed (root + LD_LIBRARY_PATH=/system/lib64:/vendor/lib64 needed) — backend disabled\n"); return false; }
+    {   // G6NPU_UCLAMP_MIN (0..1024, default 850; 0 = off): uclamp.min on this thread (the one that loads the model and, in llama.cpp's
+        // tools, decodes), inherited by every thread created after it. Decode sleeps in NPU waits for most of each token, so without a
+        // floor schedutil drops cpu2-5 to ~0.5 GHz and the CPU work between NPU calls runs ~3x slower at -t 1 (LFM2.5: 12.4 vs 15.3-17.3
+        // t/s); at -t 4 an idle OpenMP worker spins through the waits instead (~2 W). Needs root (CAP_SYS_NICE); EPERM is ignored.
+        const char * e = getenv("G6NPU_UCLAMP_MIN"); const int um = e ? atoi(e) : 850;
+        struct { uint32_t size, policy; uint64_t flags; int32_t nice; uint32_t prio; uint64_t rt, dl, per; uint32_t umin, umax; } sa = {};
+        sa.size = sizeof sa; sa.flags = 0x08 | 0x10 | 0x20; sa.umin = (uint32_t) std::min(std::max(um, 0), 1024);   // KEEP_POLICY|KEEP_PARAMS|UTIL_CLAMP_MIN
+        if (um > 0 && syscall(__NR_sched_setattr, 0, &sa, 0) == 0) GGML_LOG_INFO("g6npu: uclamp.min %u on the decode thread\n", sa.umin);
+    }
     for (auto & t : s.fcs) { t.prog = g6_load(s.dev, t.dir.c_str()); if (!t.prog) { GGML_LOG_WARN("g6npu: cannot load %s\n", t.dir.c_str()); return false; } }
     { const char * e = getenv("G6NPU_TILES"); if (e && !strcmp(e, "0")) s.tiles.clear(); }
     for (auto & t : s.tiles) { t.prog = g6_load(s.dev, t.dir.c_str()); if (!t.prog) { GGML_LOG_WARN("g6npu: cannot load tile program %s — tiles off\n", t.dir.c_str()); s.tiles.clear(); break; } }

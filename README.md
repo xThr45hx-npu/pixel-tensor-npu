@@ -16,7 +16,7 @@ templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://hug
 ## What works (measured on a Pixel 11 Pro XL)
 - **LLM on the NPU through llama.cpp.** `backends/ggml` (`GGML_G6NPU`) runs every weight matmul of LFM2.5-8B-A1B on the
   NPU (MoE experts fused, a token's 4 experts in one NPU call; dense layers grouped; 128k-vocab head included), and attention
-  once the context passes 2048 tokens (`G6NPU_ATTN=1`); norms, the KV cache and short-context attention stay on the CPU. Weights are packed at load by C packers that are byte-identical to the compiler's own layouts.
+  from 1,024 cached tokens (`G6NPU_ATTN=1`); norms, the KV cache and short-context attention stay on the CPU. Weights are packed at load by C packers that are byte-identical to the compiler's own layouts.
   - Needle-in-a-haystack, SELinux **enforcing**, inference server **without root**, thermal-gated, same model as stock CPU
     llama.cpp (upstream fd27b20, Q4_0, repack on), every answer correct:
 
@@ -71,8 +71,9 @@ templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://hug
     with `OMP_WAIT_POLICY=passive` (measured: 6.2 W vs 3.9 W for the whole phone, CPU cores 1.9 W vs 0.18 W, for 8 %
     more speed). Cool 64-token bursts: CPU Q4_0 18.0 t/s, NPU 12.5–13.2 t/s (`-t 4`), prompt 184 vs 97 t/s. Needle found in every
     run. ~5k-token needle with attention on the NPU (`-t 1`) vs CPU attention (`-t 4`): prompt 130 vs 61 t/s, generation
-    6.4 vs 4.9 t/s, 349 vs 476 J for the whole run. Decode is bound by a fixed ~0.3 ms per NPU call (113 calls per token);
-    fewer calls per token is the next step.
+    6.4 vs 4.9 t/s, 349 vs 476 J for the whole run. These runs predate the CPU-frequency floor below; with it, `-t 1` decode
+    is ~25 % faster (short runs, alternating: 10.0–10.4 vs 7.7–8.4 t/s). Decode is bound by a fixed ~0.3 ms per NPU call
+    (113 calls per token); fewer calls per token is the next step.
 - **Bonsai-27B (1-bit) end to end on the NPU** (`models/bonsai27`; programs:
   [`xThr45hx/Bonsai-27B-Tensor_G6`](https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6)): 3.76 GB of weights at ~1.17
   bits/weight (132 per-layer programs on 2026-11-04; the published set uses the later fused layout, 69 programs + 65 T=4
@@ -108,6 +109,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | 2026-12-05 | public release (G6 runtime, LFM backend, Bonsai-27B engine, G4 runtime) | |
 | 2026-12-09 | LFM2.5 attention on the NPU from 2048 tokens (int8-K/uint4-V KV copy, 4096-cell chunk programs): 16k prefill 2.65× | `backends/ggml/ggml-g6npu-attn.inc` |
 | 2026-12-10 | any GGUF through int4 tiles (1024×2048 / 1024×3072, one NPU call per matmul, packed-tile cache); NPU attention for 128-dim heads + GQA; Llama-3.2-3B vs CPU Q4_0 over 1,536 tokens: 2× prompt, steady generation (the CPU starts faster, then throttles), ~10 °C cooler, less energy per token | `backends/ggml/`, `kernels/tile4_loop/`, [Hugging Face](https://huggingface.co/xThr45hx/Tensor_G6-NPU-kernels) |
+| 2026-12-10 | decode on one CPU thread with a CPU-frequency floor set by the backend (`G6NPU_UCLAMP_MIN`, uclamp.min 850, root): LFM2.5 15.3–18.2 t/s at a median 0.45 W of CPU vs 14–15 t/s at 1.4–2.1 W with `-t 4` (warm phone); Llama-3.2-3B `-t 1` 10.0–10.4 vs 7.7–8.4 t/s without the floor; NPU attention from 1,024 tokens by default | `backends/ggml/ggml-g6npu.cpp`, `ggml-g6npu-attn.inc` |
 | 2026-12-08 | LFM2.5 MoE: a token's 4 experts in one NPU call (looped expert program, 88 → 22 expert calls per token); compiled models published on Hugging Face | `kernels/exprot_m16_loop/`, [Hugging Face](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6) |
 
 
@@ -141,10 +143,15 @@ programs and weights for the two models above are on Hugging Face:
 - Env: `G6_MPS=6 G6_WL_TPU=6 G6_WL_MEM=6` (memory power state + wake lock: removes the clock ramp per request).
   Every process takes `/data/local/tmp/.npu_lock` (flock) in `g6_open` (`G6_NOLOCK=1` opts out).
 - LLM: `G6NPU_EXPERTS=rot G6NPU_ATTN=1 G6NPU_KERNELS=<dir>/Tensor_G6_kernels llama-server -m LFM2.5-8B-A1B-Tensor_G6.gguf
-  -t 4 -tb 4 -C 0x3c --cpu-strict 1 -fa on -ctk turbo3 -ctv turbo3 --no-repack` (the GGUF is the recipe built by
-  `tools/g6gguf_recipe`; `G6NPU_EXLOOP=0` = one NPU call per expert; `G6NPU_ATTN=0` = CPU attention). Short-context decode
-  with 4 threads: `GGML_CPU_TASKS_SMALL=2 OMP_WAIT_POLICY=passive` (needs `llama/patches/cpu-split-thread-cap.patch`;
-  NPU attention needs `sched-fa-offload.patch`; `llama/wire_g6npu.sh` applies both). Full launcher: `llama/openclaw-llm.example`.
+  -t 1 -tb 4 -C 0x3c --cpu-strict 1 -fa on -ctk turbo3 -ctv turbo3 --no-repack` (the GGUF is the recipe built by
+  `tools/g6gguf_recipe`; `G6NPU_EXLOOP=0` = one NPU call per expert; `G6NPU_ATTN=0` = CPU attention; NPU attention needs
+  `llama/patches/sched-fa-offload.patch`, which `llama/wire_g6npu.sh` applies). Full launcher: `llama/openclaw-llm.example`.
+- Decode threads: `-t 1`. Run as root, the backend sets a CPU-frequency floor (uclamp.min 850) on the decoding thread
+  (`G6NPU_UCLAMP_MIN`, `0` = off; skipped without root). The thread sleeps in NPU waits for most of each token, and without
+  the floor the mid cores drop to ~0.5 GHz, so the CPU work between NPU calls runs ~3× slower; with `-t 4` an idle OpenMP
+  worker spins through the waits instead (~2 W; llama.cpp sets `KMP_BLOCKTIME=200`, so `OMP_WAIT_POLICY=passive` does not
+  stop it). LFM2.5 on a warm phone, alternating runs: `-t 1` + floor 15.3–18.2 t/s at 0.35–1.7 W of CPU (median 0.45 W), `-t 4` 14–15 t/s at
+  1.4–2.1 W (from cold, `-t 4` starts near 19 t/s and throttles); `-t 1` without the floor 12.4 t/s.
 - Any other GGUF (int4 tiles, [`xThr45hx/Tensor_G6-NPU-kernels`](https://huggingface.co/xThr45hx/Tensor_G6-NPU-kernels)):
   `OMP_WAIT_POLICY=passive GGML_CPU_TASKS_SMALL=2 G6NPU_ATTN=1 G6NPU_KERNELS=<dir>/Tensor_G6-NPU-kernels llama-server -m <model>.gguf
   -t 1 -tb 4 -C 0x3c --cpu-strict 1 -fa on --no-repack`. The source GGUF can be any type with a dequantizer (Q8_0/F16 give

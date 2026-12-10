@@ -27,7 +27,7 @@
 // 4096 cells (on-chip memory), hence 4096-cell segments.
 // Mirror sync: every call compares each cell's K row prefix (kv head 0, 16 bytes) with a saved copy and re-quantizes the cells that changed,
 // so new tokens, prompt-cache restores and anything else the server does to the cache need no hooks.
-// Env: G6NPU_ATTN=1, G6NPU_ATTN_MIN (n_kv below which the CPU keeps the op, default 2048), G6NPU_ATTN_MAX (default 131072),
+// Env: G6NPU_ATTN=1, G6NPU_ATTN_MIN (n_kv below which the CPU keeps the op, default 1024), G6NPU_ATTN_MAX (default 131072),
 // G6NPU_ATTN_SEG (segment cells, one of 1024..16384, default 4096), G6NPU_ATTN_CHECK=n (compare the first n nodes with exact
 // f32 attention over the cache rows, prints cosines), G6NPU_PROF=1 (time split at exit).
 namespace att {
@@ -64,7 +64,7 @@ struct pset {                                                // one program set 
     g6_buf * q[2] = {}, * o[2] = {}, * ml[2] = {};
 };
 struct st {
-    bool on = false, tried = false; int turbo64 = -1; int64_t min_kv = 2048, max_kv = 131072;   // turbo64: 128-wide turbo rows hold a 64-dim head
+    bool on = false, tried = false; int turbo64 = -1; int64_t min_kv = 1024, max_kv = 131072;   // turbo64: 128-wide turbo rows hold a 64-dim head
     pset ps[NSET];
     g6_buf * mask[2][NBK] = {}, * zero[2][NBK] = {};        // [R, B] masks (R = T * PG rows), shared by the sets
     std::vector<int32_t> mrow[2][NBK];                       // per mask row: visible prefix currently written (-1 = irregular)
