@@ -56,7 +56,9 @@ void tw128_out(const float * y, float * o) {                 // == tw_fwd([h_inv
 }
 struct seg { g6_buf * a[4][PL] = {}; g6_buf * v[NBK][4][PL] = {}; };   // per model kv head: a = kc, ks, vc, vs (full); v = prefix views
                                                              // per bucket (made on first use: only the last, partly filled segment needs them)
-struct layer { int set = 0, hd = 64, kvh = 8; std::vector<seg *> segs; std::vector<uint8_t> fp; };
+struct layer { int set = 0, hd = 64, kvh = 8; std::vector<seg *> segs; std::vector<uint8_t> fp;
+                int64_t wm = 0; bool wrote = false, ovf = false; std::vector<int64_t> pend; };   // sync fast path: cells synced up to wm; cells written by
+                                                                                     // claimed SET_ROWS since the last sync (wrote = any)
 int SEG = 4096, BSEG = 2;   // segment cells (G6NPU_ATTN_SEG = any bucket; 4096 avoids the T=64 cliff), its bucket
 struct pset {                                                // one program set (head dim hd)
     bool on = false; int hd = 0, kb = 0; std::string dir;   // kb: K bytes per row (hd / 2 uint4, hd int8)
@@ -71,7 +73,7 @@ struct st {
     double t_mask = 0; long n_skip = 0;
     std::unordered_map<const void *, layer> layers;          // key: the K cache view's data pointer
     std::vector<float> M, L, O, row;
-    double t_sync = 0, t_npu = 0, t_all = 0; long n_nodes = 0, n_calls = 0, n_cells = 0;
+    double t_sync = 0, t_npu = 0, t_all = 0; long n_nodes = 0, n_calls = 0, n_cells = 0, n_fast = 0, n_full = 0, n_sentinel = 0;
 };
 st & A() { static st a; return a; }
 
@@ -129,7 +131,8 @@ bool init() {                                                // programs + I/O b
     GGML_LOG_INFO("g6npu: attention on the NPU for n_kv %lld..%lld, segments %d\n", (long long) a.min_kv, (long long) a.max_kv, SEG);
     if (getenv("G6NPU_PROF")) atexit([] { st & x = A();
         fprintf(stderr, "[g6npu] prof attention: %ld nodes, %ld calls (%ld skipped), %ld cells synced; total %.1f ms (sync %.1f, mask %.1f, npu %.1f)\n",
-                x.n_nodes, x.n_calls, x.n_skip, x.n_cells, x.t_all, x.t_sync, x.t_mask, x.t_npu); });
+                x.n_nodes, x.n_calls, x.n_skip, x.n_cells, x.t_all, x.t_sync, x.t_mask, x.t_npu);
+        fprintf(stderr, "[g6npu] prof attention sync: %ld fast, %ld full (%ld after a sentinel mismatch)\n", x.n_fast, x.n_full, x.n_sentinel); });
     return true;
 }
 g6_buf * mask_buf(int tv, int b, bool zero) {                // [R, B] f32; zero = every position visible (allocated once)
@@ -181,16 +184,21 @@ void row_mirror(const ggml_tensor * t, const char * p, int hd, float * y) {   //
     if (is_turbo(t->type)) tw_inv(x, DP);
     memcpy(y, x, hd * 4); h_fwd(y, hd);
 }
-void sync(layer & L, const ggml_tensor * k, const ggml_tensor * v, int64_t n_kv) {   // bring cells [0, n_kv) of the mirror up to date
-    // fingerprint = the first 16 bytes of the head-0 K row (8 f16 / 4 f32 values; K rows of different contexts never share them):
-    // one cache line per cell instead of the whole strided row (Llama-3.2-3B, 28 layers x ~1.5k cells: sync was 6.2 ms/token)
+// Bring cells [0, n_kv) of the mirror up to date. A cell is re-quantized when the fingerprint of its K row (the first 16 bytes of the
+// head-0 row: 8 f16 / 4 f32 values; K rows of different contexts never share them) differs from the saved one.
+// Full scan: every cell (one strided 16-byte compare each, O(n_kv) per layer per token: 3.3 ms/token at ~1.6k on Llama-3.2-3B).
+// Fast path (one-token graphs whose KV write went through set_rows() below): only the cells that write recorded, the last 256
+// cells below the watermark and anything new above it, plus sentinels (every 64th cell). Anything written outside a graph (state
+// restore) or in place on the CPU (K-shift) changes a run of cells: a sentinel or the tail window misses -> full scan.
+// G6NPU_ATTN_SYNC=full disables the fast path.
+void sync(layer & L, const ggml_tensor * k, const ggml_tensor * v, int64_t n_kv, int64_t n_tok) {
     st & a = A(); const pset & p = a.ps[L.set]; const size_t rs = std::min<size_t>(16, ggml_row_size(k->type, k->ne[0]));
     while ((int64_t) L.segs.size() * SEG < n_kv) L.segs.push_back(seg_new(L));
     if (L.fp.size() < (size_t) n_kv * rs) L.fp.resize((size_t) n_kv * rs, 0xA5);   // never matches a real row by accident (0xA5 run)
     const int hd = L.hd, kb = p.kb; float x[HDM];
-    for (int64_t c = 0; c < n_kv; ++c) {
+    auto cell = [&](int64_t c) {
         const char * k0 = (const char *) k->data + c * k->nb[1];
-        if (!memcmp(k0, L.fp.data() + c * rs, rs)) continue;
+        if (!memcmp(k0, L.fp.data() + c * rs, rs)) return;
         memcpy(L.fp.data() + c * rs, k0, rs); ++a.n_cells;
         seg * s = L.segs[c / SEG]; const int64_t r = c % SEG;
         for (int h = 0; h < L.kvh; ++h) {
@@ -200,7 +208,49 @@ void sync(layer & L, const ggml_tensor * k, const ggml_tensor * v, int64_t n_kv)
             row_mirror(v, (const char *) v->data + c * v->nb[1] + h * v->nb[2], hd, x); quant_row(x, hd, vc, vs);
             dcclean(kc, kb); dcclean(ks, 4); dcclean(vc, hd / 2); dcclean(vs, 4);
         }
+    };
+    static const bool fast_off = getenv("G6NPU_ATTN_SYNC") && !strcmp(getenv("G6NPU_ATTN_SYNC"), "full");
+    bool full = fast_off || n_tok != 1 || !L.wrote || L.ovf || L.wm <= 0;
+    if (!full) {
+        const int64_t tail0 = std::max<int64_t>(0, std::min(L.wm, n_kv) - 256);
+        for (int64_t c = 0; c < tail0; c += 64)
+            if (memcmp((const char *) k->data + c * k->nb[1], L.fp.data() + c * rs, rs)) { full = true; ++a.n_sentinel; break; }
+        if (!full) {
+            for (int64_t c : L.pend) if (c >= 0 && c < n_kv) cell(c);
+            for (int64_t c = tail0; c < n_kv; ++c) cell(c);
+            ++a.n_fast;
+        }
     }
+    if (full) { for (int64_t c = 0; c < n_kv; ++c) cell(c); ++a.n_full; }
+    L.pend.clear(); L.wrote = false; L.ovf = false; L.wm = n_kv;
+}
+// KV-cache writes the scheduler offers here (claimed only for caches the mirror tracks, F16/F32, one stream): do the row write,
+// then record the cells for sync()'s fast path. Other SET_ROWS stay on the CPU backend.
+layer * setrows_layer(const ggml_tensor * op) {
+    const ggml_tensor * base = op->view_src ? op->view_src : op;
+    auto it = A().layers.find(base->data); return it == A().layers.end() ? nullptr : &it->second;
+}
+bool kcache_name(const ggml_tensor * t) { return !strncmp(t->name, "cache_", 6) && strstr(t->name, "k_l"); }   // llama.cpp "cache_%sk_l%d"
+bool setrows_ok(const ggml_tensor * op) {
+    if (!A().on || op->op != GGML_OP_SET_ROWS) return false;
+    const ggml_tensor * src = op->src[0], * idx = op->src[1], * base = op->view_src ? op->view_src : op;
+    if (!src || !idx || src->type != GGML_TYPE_F32 || (idx->type != GGML_TYPE_I64 && idx->type != GGML_TYPE_I32)) return false;
+    if ((op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32) || op->nb[0] != ggml_type_size(op->type) || base->ne[2] != 1 || base->ne[3] != 1) return false;
+    if (src->ne[2] != 1 || src->ne[3] != 1 || src->ne[0] != op->ne[0] || idx->ne[0] != src->ne[1] || !ggml_is_contiguous(idx) || src->nb[0] != 4) return false;
+    return setrows_layer(op) != nullptr || kcache_name(base);   // by name too: a graph planned before the first attention call
+}
+void set_rows(ggml_tensor * op) {
+    const ggml_tensor * src = op->src[0], * idx = op->src[1]; const int64_t n = src->ne[0], rows = src->ne[1];
+    const ggml_tensor * base = op->view_src ? op->view_src : op;
+    layer * L = &A().layers[base->data];                       // created here if attention has not run yet (run() fills it in)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t c = idx->type == GGML_TYPE_I64 ? ((const int64_t *) idx->data)[r] : ((const int32_t *) idx->data)[r];
+        GGML_ASSERT(c >= 0 && c < op->ne[1]);
+        const float * x = (const float *) ((const char *) src->data + r * src->nb[1]); char * d = (char *) op->data + c * op->nb[1];
+        if (op->type == GGML_TYPE_F16) ggml_fp32_to_fp16_row(x, (ggml_fp16_t *) d, n); else memcpy(d, x, (size_t) n * 4);
+        if (L->pend.size() < 65536) L->pend.push_back(c); else L->ovf = true;   // attention not on the NPU for a while: full scan next
+    }
+    L->wrote = true;
 }
 // head dim in the mirror for this node (-1: no program set); turbo 128-wide rows hold a 64-dim head unless q says otherwise
 int node_hd(const ggml_tensor * k) {
@@ -285,7 +335,7 @@ void run(ggml_tensor * dst) {
     if (L.segs.empty()) { L.hd = hd; L.set = hd == 64 ? 0 : 1; L.kvh = (int) k->ne[2]; }
     GGML_ASSERT(L.hd == hd && L.kvh == k->ne[2]);
     pset & ps = a.ps[L.set];
-    { const double t = now_ms(); sync(L, k, v, n_kv); a.t_sync += now_ms() - t; }
+    { const double t = now_ms(); sync(L, k, v, n_kv, n_tok); a.t_sync += now_ms() - t; }
     const int kvh = L.kvh, lpk = PL / kvh, mg = (int) (q->ne[2] / kvh);   // lanes per kv head, q heads per kv head
     const int tv = n_tok > 1, T = tv ? TB : 1, R = T * PG, nseg = (int) ((n_kv + SEG - 1) / SEG);
     const bool collapse = turbo && DP == 128 && hd == 64;
