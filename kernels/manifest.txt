@@ -42,4 +42,6 @@ fc 14336 2048 16 64 fc14336x2048_r16
 # <dir>/C64_B<b> (64 tokens), b = 1024..16384; q f32 [8, rows, hd], per kv lane K int8 [b, hd] + V uint4 [b, hd] + f32 row
 # scales, mask f32 [rows, b] -> unnormalized o [8, rows, hd] + (row max, row sum) [8, rows, 2]; hd = 64 or 128 (read from the
 # programs; one `attn` line per head dim). Programs on Hugging Face.
+# Optional <dir>/L1_B<b> (b below the 4096-cell segment): lanes programs, 6 inputs = whole head-major segments, used for
+# one-token calls of models with 8 KV heads (G6NPU_ATTN_NOLANES=1 = off).
 attn attn

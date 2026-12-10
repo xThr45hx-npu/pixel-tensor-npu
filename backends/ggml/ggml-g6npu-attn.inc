@@ -25,6 +25,8 @@
 // unnormalized output + row max + row sum (exp offset against fp16 flush-to-zero), merged on the CPU (log-sum-exp).
 // Full-softmax programs lose the tail to fp16 flush-to-zero past ~1k cells; the 64-token programs slow down sharply above
 // 4096 cells (on-chip memory), hence 4096-cell segments.
+// Optional lanes programs <dir>/L1_B<b> (one token, b below the segment size): 6 inputs (q, the four head-major segment arrays,
+// mask) and batched ops instead of 34 inputs and per-head ops: the fixed cost per call drops (~0.62 -> 0.37 ms at 1024 cells).
 // Mirror sync: every call compares each cell's K row prefix (kv head 0, 16 bytes) with a saved copy and re-quantizes the cells that changed,
 // so new tokens, prompt-cache restores and anything else the server does to the cache need no hooks.
 // Env: G6NPU_ATTN=1, G6NPU_ATTN_MIN (n_kv below which the CPU keeps the op, default 1024), G6NPU_ATTN_MAX (default 131072),
@@ -54,8 +56,10 @@ void tw128_out(const float * y, float * o) {                 // == tw_fwd([h_inv
     for (int i = 0; i < 64; i += 4) { const float32x4_t v = vmulq_f32(vld1q_f32(y + i), r);
         vst1q_f32(o + i, vmulq_f32(vld1q_f32(TW_S2 + i), v)); vst1q_f32(o + 64 + i, vmulq_f32(vld1q_f32(TW_S2 + 64 + i), v)); }
 }
-struct seg { g6_buf * a[4][PL] = {}; g6_buf * v[NBK][4][PL] = {}; };   // per model kv head: a = kc, ks, vc, vs (full); v = prefix views
-                                                             // per bucket (made on first use: only the last, partly filled segment needs them)
+struct seg { g6_buf * hm[4] = {}; g6_buf * a[4][PL] = {}; g6_buf * v[NBK][4][PL] = {}; };   // hm = kc, ks, vc, vs of all kv heads, head-major
+                                                             // (head stride = the segment's array size); a = per-head windows of hm (full segment),
+                                                             // v = per-head prefix windows per bucket (made on first use: only the last, partly filled
+                                                             // segment needs them). Per-head programs take a / v, lanes programs take hm whole.
 struct layer { int set = 0, hd = 64, kvh = 8; std::vector<seg *> segs; std::vector<uint8_t> fp;
                 int64_t wm = 0; bool wrote = false, ovf = false; std::vector<int64_t> pend; };   // sync fast path: cells synced up to wm; cells written by
                                                                                      // claimed SET_ROWS since the last sync (wrote = any)
@@ -63,6 +67,7 @@ int SEG = 4096, BSEG = 2;   // segment cells (G6NPU_ATTN_SEG = any bucket; 4096 
 struct pset {                                                // one program set (head dim hd)
     bool on = false; int hd = 0, kb = 0; std::string dir;   // kb: K bytes per row (hd / 2 uint4, hd int8)
     void * g[2][NBK] = {};                                   // [one token, 64 tokens][bucket]
+    void * l[NBK] = {};                                      // lanes programs (one token, bucket < segment): 6 inputs, whole head-major segments
     g6_buf * q[2] = {}, * o[2] = {}, * ml[2] = {};
 };
 struct st {
@@ -73,7 +78,8 @@ struct st {
     double t_mask = 0; long n_skip = 0;
     std::unordered_map<const void *, layer> layers;          // key: the K cache view's data pointer
     std::vector<float> M, L, O, row;
-    double t_sync = 0, t_npu = 0, t_all = 0; long n_nodes = 0, n_calls = 0, n_cells = 0, n_fast = 0, n_full = 0, n_sentinel = 0;
+    double t_sync = 0, t_npu = 0, t_all = 0; long n_nodes = 0, n_calls = 0, n_cells = 0, n_fast = 0, n_full = 0, n_sentinel = 0, n_lanes = 0;
+    struct bprof { long n = 0, nv = 0; double wall = 0, sub = 0, dev = 0, fw = 0, tpu = 0; } bp[NSET][2][NBK];   // G6NPU_PROF: per set/tokens/bucket
 };
 st & A() { static st a; return a; }
 
@@ -82,9 +88,6 @@ void dcclean(const void * p, size_t n) {                     // clean CPU cache 
     for (; a < e; a += 64) __asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
 }
 void dsb() { __asm__ volatile("dsb sy" ::: "memory"); }     // once before each submit (covers mirror, q and mask writes)
-g6_buf * view(g6_buf * b, size_t n) {                        // first n bytes of b as its own device buffer (same memory)
-    int fd = dup(b->fd); GGML_ASSERT(fd >= 0); g6_buf * v = g6_import_fd(S().dev, fd, n, 0); GGML_ASSERT(v); v->host = b->host; return v;
-}
 size_t arr_bytes(int which, int b, const pset & p) {        // K codes / V uint4 / f32 scales
     return which == 0 ? (size_t) BK[b] * p.kb : which == 2 ? (size_t) BK[b] * p.hd / 2 : (size_t) BK[b] * 4;
 }
@@ -116,7 +119,23 @@ bool load_set(const std::string & dir) {                     // probe one progra
         s.q[tv] = g6_alloc(S().dev, (size_t) PL * R * hd * 4); s.o[tv] = g6_alloc(S().dev, (size_t) PL * R * hd * 4);
         s.ml[tv] = g6_alloc(S().dev, (size_t) PL * R * 2 * 4); GGML_ASSERT(s.q[tv] && s.o[tv] && s.ml[tv]);
     }
-    GGML_LOG_INFO("g6npu: attention head dim %d on the NPU (%s K + int4 V mirror, %s)\n", hd, kb == hd ? "int8" : "int4", dir.c_str());
+    // lanes programs L1_B<b> (optional, b < segment): q, kc/ks/vc/vs as whole head-major segments [8 heads, SEG cells, ...] (the
+    // program slices the first b cells: free), mask. ~0.37 / 0.45 ms per call vs ~0.62 / 0.71 per-head at b = 1024 / 2048 (hd 128);
+    // per-head stays faster at 4096 and for 64 tokens. Used for models with 8 kv heads (lane = head); built for one segment size.
+    int nl = 0;
+    for (int b = 0; b < BSEG && !getenv("G6NPU_ATTN_NOLANES"); ++b) {
+        char d[1024]; snprintf(d, sizeof d, "%s/L1_B%d", dir.c_str(), BK[b]);
+        if (access((std::string(d) + "/p1.bin").c_str(), R_OK)) continue;
+        g6_prog * p = g6_load(S().dev, d); void * gg = p ? g6_bind(S().dev, p, nullptr) : nullptr; if (!gg) continue;
+        const size_t Sg = (size_t) PL * SEG;
+        if (g6_in_size(gg, 0) != (size_t) PL * PG * hd * 4 || g6_in_size(gg, 1) != Sg * kb || g6_in_size(gg, 2) != Sg * 4 || g6_in_size(gg, 3) != Sg * hd / 2 ||
+            g6_in_size(gg, 4) != Sg * 4 || g6_in_size(gg, 5) != (size_t) PG * BK[b] * 4 || g6_out_size(gg, 1) != (size_t) PL * PG * 2 * 4) {
+            GGML_LOG_WARN("g6npu: %s: not a lanes program for %d-cell segments — skipped\n", d, SEG); g6_unbind(S().dev, gg); continue;
+        }
+        s.l[b] = gg; ++nl;
+    }
+    GGML_LOG_INFO("g6npu: attention head dim %d on the NPU (%s K + int4 V mirror, %s%s)\n", hd, kb == hd ? "int8" : "int4", dir.c_str(),
+                  nl ? ", lanes programs for short segments" : "");
     return true;
 }
 bool init() {                                                // programs + I/O buffers; once
@@ -132,7 +151,10 @@ bool init() {                                                // programs + I/O b
     if (getenv("G6NPU_PROF")) atexit([] { st & x = A();
         fprintf(stderr, "[g6npu] prof attention: %ld nodes, %ld calls (%ld skipped), %ld cells synced; total %.1f ms (sync %.1f, mask %.1f, npu %.1f)\n",
                 x.n_nodes, x.n_calls, x.n_skip, x.n_cells, x.t_all, x.t_sync, x.t_mask, x.t_npu);
-        fprintf(stderr, "[g6npu] prof attention sync: %ld fast, %ld full (%ld after a sentinel mismatch)\n", x.n_fast, x.n_full, x.n_sentinel); });
+        fprintf(stderr, "[g6npu] prof attention sync: %ld fast, %ld full (%ld after a sentinel mismatch); %ld lanes-program calls\n", x.n_fast, x.n_full, x.n_sentinel, x.n_lanes);
+        for (int si = 0; si < NSET; ++si) for (int t = 0; t < 2; ++t) for (int b = 0; b < NBK; ++b) { const auto & p = x.bp[si][t][b]; if (!p.n) continue;
+            fprintf(stderr, "[g6npu] prof attention hd %d %s B%d: %ld calls, per call wall %.3f ms (submit %.3f), device %.3f, firmware %.3f, tpu work %.3f ms\n",
+                    x.ps[si].hd, t ? "64-token" : "1-token", BK[b], p.n, p.wall / p.n, p.sub / p.n, p.nv ? p.dev / p.nv : -1.0, p.nv ? p.fw / p.nv : -1.0, p.nv ? p.tpu / p.nv : -1.0); } });
     return true;
 }
 g6_buf * mask_buf(int tv, int b, bool zero) {                // [R, B] f32; zero = every position visible (allocated once)
@@ -143,10 +165,12 @@ g6_buf * mask_buf(int tv, int b, bool zero) {                // [R, B] f32; zero
 }
 seg * seg_new(const layer & L) {
     const pset & p = A().ps[L.set]; seg * s = new seg();
-    for (int w = 0; w < 4; ++w) for (int h = 0; h < L.kvh; ++h) {
-        s->a[w][h] = g6_alloc(S().dev, arr_bytes(w, BSEG, p)); GGML_ASSERT(s->a[w][h] && "g6npu: KV mirror allocation failed");
-        memset(s->a[w][h]->host, 0, s->a[w][h]->size); g6_flush(s->a[w][h]);
-        s->v[BSEG][w][h] = s->a[w][h];
+    for (int w = 0; w < 4; ++w) {
+        const size_t hs = arr_bytes(w, BSEG, p);             // head stride (page multiple: BK * 4 bytes at least)
+        s->hm[w] = g6_alloc(S().dev, hs * L.kvh); GGML_ASSERT(s->hm[w] && "g6npu: KV mirror allocation failed");
+        memset(s->hm[w]->host, 0, s->hm[w]->size); g6_flush(s->hm[w]);
+        for (int h = 0; h < L.kvh; ++h) { s->a[w][h] = g6_view(S().dev, s->hm[w], h * hs, hs); GGML_ASSERT(s->a[w][h] && "g6npu: KV mirror view failed");
+                                          s->v[BSEG][w][h] = s->a[w][h]; }
     }
     return s;
 }
@@ -389,13 +413,23 @@ void run(ggml_tensor * dst) {
             }
             a.t_mask += now_ms() - tm;
             seg * s = L.segs[si];
-            if (!s->v[b][0][0]) for (int w = 0; w < 4; ++w) for (int h = 0; h < kvh; ++h) s->v[b][w][h] = view(s->a[w][h], arr_bytes(w, b, ps));
-            g6_buf * in[2 + 4 * PL]; int ni = 0; in[ni++] = ps.q[tv];
-            for (int w = 0; w < 4; ++w) for (int l = 0; l < PL; ++l) in[ni++] = s->v[b][w][l / lpk];   // a kv head's buffers feed each of its lanes
+            void * gp = ps.g[tv][b]; g6_buf * in[2 + 4 * PL]; int ni = 0; in[ni++] = ps.q[tv];
+            if (!tv && ps.l[b] && kvh == PL) {               // lanes program: the whole head-major segments, lane = kv head
+                gp = ps.l[b]; for (int w = 0; w < 4; ++w) in[ni++] = s->hm[w]; ++a.n_lanes;
+            } else {
+                if (!s->v[b][0][0]) for (int w = 0; w < 4; ++w) for (int h = 0; h < kvh; ++h) {
+                    s->v[b][w][h] = g6_view(S().dev, s->hm[w], h * arr_bytes(w, BSEG, ps), arr_bytes(w, b, ps)); GGML_ASSERT(s->v[b][w][h]); }
+                for (int w = 0; w < 4; ++w) for (int l = 0; l < PL; ++l) in[ni++] = s->v[b][w][l / lpk];   // a kv head's buffers feed each of its lanes
+            }
             in[ni++] = mb; g6_buf * out[2] = { ps.o[tv], ps.ml[tv] };
             const double tn = now_ms();
-            dsb(); void * rq = g6_submit(S().dev, ps.g[tv][b], in, ni, out, 2); GGML_ASSERT(rq && "g6npu: attention submit");
-            GGML_ASSERT(g6_wait(rq) == 0 && "g6npu: attention call failed");
+            dsb(); const double ts0 = now_ms(); void * rq = g6_submit(S().dev, gp, in, ni, out, 2); GGML_ASSERT(rq && "g6npu: attention submit");
+            static const bool bprof = getenv("G6NPU_PROF") != nullptr;
+            if (bprof) {                                         // per bucket: wall, submit, vendor submitted->completed / firmware / TPU work
+                const double ts1 = now_ms(); double vt[3]; GGML_ASSERT(g6_wait_timing(rq, vt) == 0 && "g6npu: attention call failed");
+                auto & bp = a.bp[L.set][tv][b]; bp.n++; bp.wall += now_ms() - ts0; bp.sub += ts1 - ts0;
+                if (vt[0] >= 0) { bp.dev += vt[0]; bp.fw += vt[1]; bp.tpu += vt[2]; bp.nv++; }
+            } else GGML_ASSERT(g6_wait(rq) == 0 && "g6npu: attention call failed");
             a.t_npu += now_ms() - tn; ++a.n_calls; ++S().n_calls;
             g6_invalidate(ps.o[tv]); g6_invalidate(ps.ml[tv]);
             const float * os = (const float *) ps.o[tv]->host, * ms = (const float *) ps.ml[tv]->host;

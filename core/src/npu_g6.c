@@ -32,6 +32,7 @@ static St (*InferenceRequest_SetPowerState)(void *, int), (*InferenceRequest_Set
 static St (*VirtualDevice_Submit)(void *, void *), (*Request_Wait)(void *);
 static int (*Request_IsCompleted)(void *);   // bool in w0 (libedgetpu_util disassembly, 12-10); optional
 static void (*Request_Free)(void *);
+static St (*Request_GetTiming)(void *, void **); static void (*TimingInfo_Free)(void *);   // optional (g6_wait_timing)
 static St (*VirtualDevice_CreateTpuAndMemoryWakeLock)(void *, int, int, void **);
 static St (*Graph_SetExternalParameter)(void *, int, void *), (*VirtualDevice_UnregisterGraph)(void *, void *);
 static void (*Buffer_Free)(void *);
@@ -73,7 +74,8 @@ g6_dev *g6_open(int ps) {
   LOAD(Buffer_MapToDevice); LOAD(Buffer_FlushCache); LOAD(Buffer_InvalidateCache);
   LOAD(VirtualDevice_CreateInferenceRequest); LOAD(InferenceRequest_AddInput); LOAD(InferenceRequest_AddOutput);
   LOAD(InferenceRequest_SetPowerState); LOAD(InferenceRequest_SetMemoryPowerState); LOAD(VirtualDevice_Submit); LOAD(Request_Wait); LOAD(Request_Free);
-  *(void **)&Request_IsCompleted = dlsym(L, "DarwinnApi2_Request_IsCompleted");   // optional (G6_SPIN)
+  *(void **)&Request_IsCompleted = dlsym(L, "DarwinnApi2_Request_IsCompleted");
+  *(void **)&Request_GetTiming = dlsym(L, "DarwinnApi2_Request_GetTiming"); *(void **)&TimingInfo_Free = dlsym(L, "DarwinnApi2_Request_TimingInfo_Free");   // optional (G6_SPIN)
   LOAD(VirtualDevice_CreateTpuAndMemoryWakeLock); LOAD(VirtualDevice_CreateAcquireWakeLockRequest); LOAD(VirtualDevice_CreateReleaseWakeLockRequest);
   LOAD(Graph_SetExternalParameter); LOAD(VirtualDevice_UnregisterGraph); LOAD(Buffer_Free);
   int fam = 0, dt = 0, cnt = 0, fl = 0; uint8_t ht = 0; const char *sp = NULL; void *edev = NULL, *wl = NULL, *wr = NULL;
@@ -160,6 +162,18 @@ int g6_wait(void *r) {
   if (spin) while (!(Request_IsCompleted(r) & 1)) { __asm__ volatile("yield"); }
   int e = bad(Request_Wait(r), "Wait"); Request_Free(r); return e;
 }
+// g6_wait + the vendor's TimingInfo (int64 fields: created, timeout_start, enqueued, submitted, completed, tpu_work ns, total fw ns):
+// t[0] = submitted -> completed, t[1] = firmware total, t[2] = TPU work, ms; all -1 when the library has no GetTiming
+int g6_wait_timing(void *r, double t[3]) {
+  t[0] = t[1] = t[2] = -1;
+  int e = bad(Request_Wait(r), "Wait");
+  void *ti = NULL;
+  if (!e && Request_GetTiming && !Request_GetTiming(r, &ti).code && ti) {
+    const int64_t *f = (const int64_t *)ti; t[0] = (f[4] - f[3]) / 1e6; t[1] = f[6] / 1e6; t[2] = f[5] / 1e6;
+    if (TimingInfo_Free) TimingInfo_Free(ti);
+  }
+  Request_Free(r); return e;
+}
 g6_buf *g6_import_fd(g6_dev *d, int fd, size_t size, int map_host) {
   g6_buf *b = calloc(1, sizeof *b); b->size = size; b->fd = fd; b->host = NULL;
   if (map_host && (b->host = mmap(NULL, (size + 4095) & ~(size_t)4095, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) == MAP_FAILED) return NULL;
@@ -167,6 +181,14 @@ g6_buf *g6_import_fd(g6_dev *d, int fd, size_t size, int map_host) {
   if (bad(Buffer_MapToDevice(b->dev), "MapToDevice")) return NULL;
   return b;
 }
+g6_buf *g6_view(g6_dev *d, g6_buf *b, size_t off, size_t size) {   // [off, off+size) of b as its own device buffer (same memory)
+  int fd = dup(b->fd); if (fd < 0) return NULL;
+  g6_buf *v = calloc(1, sizeof *v); v->size = size; v->fd = fd; v->host = b->host ? (char *)b->host + off : NULL;
+  if (bad(BufferFactory_ImportBufferByFd(d->fac, d->mem, 0, fd, size, off, &v->dev), "ImportBufferByFd(view)")) { close(fd); free(v); return NULL; }
+  if (bad(Buffer_MapToDevice(v->dev), "MapToDevice(view)")) { close(fd); free(v); return NULL; }
+  return v;
+}
+void g6_view_free(g6_buf *v) { Buffer_Free(v->dev); close(v->fd); free(v); }   // the parent keeps the host mapping
 void g6_buf_free(g6_buf *b) {
   Buffer_Free(b->dev); if (b->host) munmap(b->host, (b->size + 4095) & ~(size_t)4095); close(b->fd); free(b);
 }

@@ -20,11 +20,14 @@ size_t g6_out_size(void *graph, int i);
 int g6_num_outputs(void *graph);                        // probes indices until GetOutputTensor fails
 void *g6_submit(g6_dev *d, void *graph, g6_buf **in, int nin, g6_buf **out, int nout);   // non-blocking; NULL on error
 int g6_wait(void *req);                                 // 0 ok; frees the request (G6_SPIN=1: poll for completion first)
+int g6_wait_timing(void *req, double t[3]);             // g6_wait + vendor timing, ms: [submitted->completed, firmware, TPU work]
 void *g6_prepare(g6_dev *d, void *graph, g6_buf **in, int nin, g6_buf **out, int nout);   // build a request, not submitted (single-use)
 int g6_start(g6_dev *d, void *req);                     // submit a prepared request; 0 ok (then g6_wait)
 void g6_discard(void *req);                             // free a prepared request that will not be submitted
 double g6_now_ms(void);
 g6_buf *g6_import_fd(g6_dev *d, int fd, size_t size, int map_host);   // wrap an existing dma-buf fd (e.g. udmabuf); owns fd
+g6_buf *g6_view(g6_dev *d, g6_buf *b, size_t off, size_t size);  // window [off, off+size) of b (dup'd fd, same memory; host = b->host + off). Free with g6_view_free
+void g6_view_free(g6_buf *v);
 void g6_buf_free(g6_buf *b);                            // Buffer_Free + unmap + close
 int g6_set_param(void *graph, int idx, g6_buf *b);      // DarwinnApi2_Graph_SetExternalParameter (idx 1 = weights)
 int g6_unbind(g6_dev *d, void *graph);                  // DarwinnApi2_VirtualDevice_UnregisterGraph

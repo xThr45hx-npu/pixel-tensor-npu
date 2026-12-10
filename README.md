@@ -107,6 +107,13 @@ templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://hug
     prompt-cache load, partial-prefix reuse, a context shift and a ~5k prompt; 0.63 ms/token less at ~1k context, and the saving
     grows with context (the full scan is O(cells)). `G6NPU_ATTN_SYNC=full` = old scan. Not yet tested: llama-server `--cache-ram` /
     several slots in one process.
+  - Lanes attention programs (2026-12-10): one-token attention below the segment size in a program with 6 inputs (q, the four
+    head-major KV mirror arrays of a 4096-cell segment, the mask) and batched ops instead of 34 inputs and per-head ops; the KV mirror
+    is now one buffer per array per segment and the per-head programs read it through offset windows (`g6_view`). Models with 8 KV
+    heads use them (Llama-3.x, LFM2.5); others keep the per-head programs. Per call at 1,024 / 2,048 cells: 0.37 / 0.45 vs 0.62 / 0.71
+    ms (head dim 128), 0.33 / 0.37 vs 0.57 / 0.69 ms (head dim 64). Llama-3.2-3B, ~0.8k-token prompt + 300 tokens: same text as the
+    per-head programs, NPU attention time 9.3 ms/token lower (12.8 vs 11.0 t/s, on battery). LFM2.5 has 6 attention layers: about
+    1.5 ms/token. `G6NPU_ATTN_NOLANES=1` = per-head programs only.
 - **Bonsai-27B (1-bit) end to end on the NPU** (`models/bonsai27`; programs:
   [`xThr45hx/Bonsai-27B-Tensor_G6`](https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6)): 3.76 GB of weights at ~1.17
   bits/weight (132 per-layer programs on 2026-11-04; the published set uses the later fused layout, 69 programs + 65 T=4
@@ -144,6 +151,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | 2026-12-10 | any GGUF through int4 tiles (1024×2048 / 1024×3072, one NPU call per matmul, packed-tile cache); NPU attention for 128-dim heads + GQA; Llama-3.2-3B vs CPU Q4_0 over 1,536 tokens: 2× prompt, steady generation (the CPU starts faster, then throttles), ~10 °C cooler, less energy per token | `backends/ggml/`, `kernels/tile4_loop/`, [Hugging Face](https://huggingface.co/xThr45hx/Tensor_G6-NPU-kernels) |
 | 2026-12-10 | decode on one CPU thread with a CPU-frequency floor set by the backend (`G6NPU_UCLAMP_MIN`, uclamp.min 850, root): LFM2.5 15.3–18.2 t/s at a median 0.45 W of CPU vs 14–15 t/s at 1.4–2.1 W with `-t 4` (warm phone); Llama-3.2-3B `-t 1` 10.0–10.4 vs 7.7–8.4 t/s without the floor; NPU attention from 1,024 tokens by default | `backends/ggml/ggml-g6npu.cpp`, `ggml-g6npu-attn.inc` |
 | 2026-12-10 | chaining: one NPU call per Llama layer, the RMSNorm / SwiGLU glue on the NPU control core (command list in the tile program): 113 → 32 matmul calls/token, Llama-3.2-3B decode +44 % (7.1 → 10.2 t/s alternating runs), identical text | `kernels/tile4_cmd/`, `backends/ggml/ggml-g6npu.cpp` |
+| 2026-12-10 | lanes attention programs (6 inputs, batched ops; KV mirror one buffer per array per segment, per-head programs read offset windows): 9.3 ms/token less NPU attention on Llama-3.2-3B at ~1k context | `backends/ggml/ggml-g6npu-attn.inc`, `core/src/npu_g6.c` (`g6_view`) |
 | 2026-12-10 | tail chain (last layer + final norm + vocab head in one call: 29 matmul calls/token) and the attention mirror sync fast path (KV writes recorded by the backend, sentinel fallback to the full scan; 0.63 ms/token less at ~1k context, more at long context) | `backends/ggml/ggml-g6npu.cpp`, `ggml-g6npu-attn.inc` |
 | 2026-12-08 | LFM2.5 MoE: a token's 4 experts in one NPU call (looped expert program, 88 → 22 expert calls per token); compiled models published on Hugging Face | `kernels/exprot_m16_loop/`, [Hugging Face](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6) |
 
