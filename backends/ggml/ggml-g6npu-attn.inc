@@ -25,7 +25,7 @@
 // unnormalized output + row max + row sum (exp offset against fp16 flush-to-zero), merged on the CPU (log-sum-exp).
 // Full-softmax programs lose the tail to fp16 flush-to-zero past ~1k cells; the 64-token programs slow down sharply above
 // 4096 cells (on-chip memory), hence 4096-cell segments.
-// Mirror sync: every call compares each cell's K row (kv head 0) with a saved copy and re-quantizes the cells that changed,
+// Mirror sync: every call compares each cell's K row prefix (kv head 0, 16 bytes) with a saved copy and re-quantizes the cells that changed,
 // so new tokens, prompt-cache restores and anything else the server does to the cache need no hooks.
 // Env: G6NPU_ATTN=1, G6NPU_ATTN_MIN (n_kv below which the CPU keeps the op, default 2048), G6NPU_ATTN_MAX (default 131072),
 // G6NPU_ATTN_SEG (segment cells, one of 1024..16384, default 4096), G6NPU_ATTN_CHECK=n (compare the first n nodes with exact
@@ -182,7 +182,9 @@ void row_mirror(const ggml_tensor * t, const char * p, int hd, float * y) {   //
     memcpy(y, x, hd * 4); h_fwd(y, hd);
 }
 void sync(layer & L, const ggml_tensor * k, const ggml_tensor * v, int64_t n_kv) {   // bring cells [0, n_kv) of the mirror up to date
-    st & a = A(); const pset & p = a.ps[L.set]; const size_t rs = ggml_row_size(k->type, k->ne[0]);   // fingerprint = the whole head-0 K row
+    // fingerprint = the first 16 bytes of the head-0 K row (8 f16 / 4 f32 values; K rows of different contexts never share them):
+    // one cache line per cell instead of the whole strided row (Llama-3.2-3B, 28 layers x ~1.5k cells: sync was 6.2 ms/token)
+    st & a = A(); const pset & p = a.ps[L.set]; const size_t rs = std::min<size_t>(16, ggml_row_size(k->type, k->ne[0]));
     while ((int64_t) L.segs.size() * SEG < n_kv) L.segs.push_back(seg_new(L));
     if (L.fp.size() < (size_t) n_kv * rs) L.fp.resize((size_t) n_kv * rs, 0xA5);   // never matches a real row by accident (0xA5 run)
     const int hd = L.hd, kb = p.kb; float x[HDM];
