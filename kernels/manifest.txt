@@ -33,6 +33,11 @@ fc 14336 2048 16 64 fc14336x2048_r16
 # (the general-model kernel set on Hugging Face, xThr45hx/Tensor_G6-NPU-kernels):
 #   tile4 8 t4fma_m8_loop t4m8_1024x2048.g6i4 / tile4 64 t4fma_m64_loop t4m8_1024x2048.g6i4
 #   tile4 8 t4k3_m8_loop t4m8_1024x3072.g6i4  / tile4 64 t4k3_m64_loop t4m8_1024x3072.g6i4
+# tile4cmd <M> <dir> <map.g6i4>: the 1024x3072 int4 tile program patched with kernels/tile4_cmd (tools/patch_tile4cmd.py): a command
+# list of tile grids + glue ops (RMSNorm, SwiGLU, rotations) run on the NPU control core. With M=8 and M=64 lines, Llama-style layers
+# (hidden 3072) are chained: per layer c one weight buffer [o_c | gate|up_c | down_c | q|k|v_{c+1}] and, in decode, ONE call per layer
+# (o + residual, RMSNorm, gate|up, SwiGLU, down + residual, RMSNorm, q|k|v). G6NPU_CHAIN=0 turns it off. Programs on Hugging Face:
+#   tile4cmd 8 t4cmd_m8 t4m8_1024x3072.g6i4 / tile4cmd 64 t4cmd_m64 t4m8_1024x3072.g6i4
 # attn <dir>: attention chunk programs (G6NPU_ATTN=1, backends/ggml/ggml-g6npu-attn.inc): <dir>/C1_B<b> (one token) and
 # <dir>/C64_B<b> (64 tokens), b = 1024..16384; q f32 [8, rows, hd], per kv lane K int8 [b, hd] + V uint4 [b, hd] + f32 row
 # scales, mask f32 [rows, b] -> unnormalized o [8, rows, hd] + (row max, row sum) [8, rows, 2]; hd = 64 or 128 (read from the

@@ -59,7 +59,7 @@ bool verbose() { static int v = getenv("G6NPU_VERBOSE") ? 1 : 0; return v; }
 
 struct tpl_fc { int N, K, rows, chunk; std::string dir; g6_prog * prog = nullptr; };
 struct tpl_tile { int rows; std::string dir; g6_prog * prog = nullptr; };   // looped 1024x1024 tile template
-struct tpl_tile4 { int M; std::string dir, map; g6_prog * prog = nullptr; g6_i4map * i4 = nullptr; int tk = 0; uint64_t mh = 0; };   // looped int4 1024 x tk FMA tile (M tokens); mh = map file hash
+struct tpl_tile4 { int M; std::string dir, map; g6_prog * prog = nullptr; g6_i4map * i4 = nullptr; int tk = 0; uint64_t mh = 0; bool cmd = false; };   // looped int4 1024 x tk FMA tile (M tokens); mh = map file hash
 struct tpl_ex { int M; std::string map, dir, loop_dir; g6_prog * prog = nullptr, * loop = nullptr; g6_rotmap * rmap = nullptr; };
 
 struct fc_graph { int rows; void * g; g6_buf * in; g6_buf * out; };
@@ -68,6 +68,7 @@ struct packed_fc {                       // one weight tensor (sliced along N wh
     bool tiled = false; int Q = 0, P = 0, bits = 8, tk = 1024; size_t tws = 0;   // tiled: Q x P 1024 x tk tiles, all in p1[0] (tile t at t * tws)
     std::vector<g6_buf *> p1;           // per slice
     std::vector<std::vector<fc_graph>> graphs;   // [slice][bucket]
+    size_t base = 0; bool cmd = false;  // cmd: a view into a chain's merged buffer (command-list programs); tile 0 at p1[0] + base
 };
 struct packed_moe { std::vector<g6_buf *> p1; g6_buf * all = nullptr; };   // per expert, or all experts in one buffer (loop)
 // looped expert program (kernels/exprot_m16_loop/loop_cave.s): control block at input + LOOP_CTL = int32 idx[16], n, xs, os;
@@ -107,6 +108,15 @@ struct state {
     std::map<std::string, group> groups;                      // "L.attn" / "L.ffn"
     std::unordered_map<const void *, packed_moe *> moe_cache; // key: down_exps data pointer
     std::vector<float> scratch;
+    // chaining (manifest `tile4cmd`): per layer c one merged weight buffer [o_c | gate|up_c | down_c | q|k|v_{c+1}] on 1024x3072 tiles,
+    // run in decode as ONE command list with the glue (RMSNorm, SwiGLU, rotations) on the NPU control core (kernels/tile4_cmd)
+    std::vector<tpl_tile4> cmds;
+    struct chain_t { bool tried = false, ok = false; g6_buf * buf = nullptr; packed_fc * part[4] = {}; const ggml_tensor * w[7] = {};
+                     int H = 0, Kd = 0, Pd = 0, Qgu = 0, Qqkv = 0, Nqkv = 0; };
+    std::map<int, chain_t> chains;
+    std::unordered_map<std::string, const ggml_tensor *> wnames;    // weight name -> tensor (seen by supports_op)
+    g6_buf * ch_in0 = nullptr, * ch_in1 = nullptr, * ch_out = nullptr; int ch_H = 0; size_t ch_o[16] = {};
+    long n_chain = 0; double t_chain[3] = {0, 0, 0};
     std::atomic<double> last_use{0};
     bool awake = true;
     std::thread idle;
@@ -199,6 +209,7 @@ bool init_state() {
         else if (!strcmp(kind, "exloop") && sscanf(line, "%*s %255s", a) == 1) s.ex.loop_dir = kd + "/" + a;
         else if (!strcmp(kind, "tile") && sscanf(line, "%*s %d %255s", &R, a) == 2) s.tiles.push_back({R, kd + "/" + a});
         else if (!strcmp(kind, "tile4") && sscanf(line, "%*s %d %255s %255s", &R, a, b) == 3) s.tiles4.push_back({R, kd + "/" + a, kd + "/" + b});
+        else if (!strcmp(kind, "tile4cmd") && sscanf(line, "%*s %d %255s %255s", &R, a, b) == 3) { tpl_tile4 t{R, kd + "/" + a, kd + "/" + b}; t.cmd = true; s.cmds.push_back(t); }
         else if (!strcmp(kind, "attn") && sscanf(line, "%*s %255s", a) == 1) attn_dirs().push_back(kd + "/" + a);
     }
     fclose(f);
@@ -230,6 +241,17 @@ bool init_state() {
             ok.push_back(t);
         }
         s.tiles4 = ok;
+        std::vector<tpl_tile4> okc;                // command-list programs (chaining): 1024x3072, the same layout as the 3072 tile4 lines
+        for (auto & t : s.cmds) {
+            t.prog = g6_load(s.dev, t.dir.c_str()); auto it = maps.find(t.map);
+            t.i4 = it != maps.end() ? it->second : (maps[t.map] = g6_i4map_load(t.map.c_str()));
+            t.tk = t.i4 ? g6_i4map_K(t.i4) : 0; t.mh = file_hash(t.map);
+            bool clash = false; for (const auto & o : s.tiles4) if (o.tk == t.tk && o.mh != t.mh) clash = true;
+            if (!t.prog || !t.i4 || t.tk != 3072 || clash) { GGML_LOG_WARN("g6npu: command-list tile %s unusable — chaining off\n", t.dir.c_str()); okc.clear(); break; }
+            okc.push_back(t);
+        }
+        bool m8 = false; for (const auto & t : okc) m8 |= t.M == 8;
+        s.cmds = m8 ? okc : std::vector<tpl_tile4>();
     }
     { unsigned st = 0x7e57a11u; for (int i = 0; i < 2048; ++i) { st = st * 1664525u + 1013904223u; s.d1[i] = (st >> 31) ? -1.0f : 1.0f; } }
     const char * ex = getenv("G6NPU_EXPERTS");
@@ -260,6 +282,7 @@ bool init_state() {
         for (int b = 0; b < 2; ++b) if (st.t4n[b]) fprintf(stderr, "[g6npu] prof tile4 %s: %ld calls, host-in %.1f ms, npu %.1f ms, host-out %.1f ms\n",
                                                           b ? "batch " : "decode", st.t4n[b], st.t4[b][0], st.t4[b][1], st.t4[b][2]);
         fprintf(stderr, "[g6npu] prof: mul_mat %.1f ms, all calls %ld, pack %.0f ms\n", st.t_mm, st.n_calls, st.t_pack);
+        if (st.n_chain) fprintf(stderr, "[g6npu] prof chain: %ld command lists, host-in %.1f ms, npu %.1f ms, host-out %.1f ms\n", st.n_chain, st.t_chain[0], st.t_chain[1], st.t_chain[2]);
         if (st.t4prep_hit || st.t4prep_miss) fprintf(stderr, "[g6npu] prof tile4 prepared requests: %ld used, %ld discarded\n", st.t4prep_hit, st.t4prep_miss);
         if (st.pc_hit || st.pc_miss) fprintf(stderr, "[g6npu] prof pack cache: %d hits (%.0f MB read), %d misses (%.0f ms writing)\n", st.pc_hit, st.pc_read_mb, st.pc_miss, st.pc_write_ms); });
     GGML_LOG_INFO("g6npu: Tensor G6 NPU ready: %zu FC templates, experts %s (%s)\n", s.fcs.size(),
@@ -412,6 +435,57 @@ template <class F> void par_for(int n, F f) {
 // (8 + 9.3 x TK/1024) (fit to tile4_run on G6, 12-10: a 1024x2048 pass ~26.6 us, 1024x3072 ~35.9 us; padding costs weight time,
 // extra passes cost pass time): K = 3072/5120/6144 -> 3072 (3072x16384 0.75 vs 1.07 ms padded), K = 2048/4096/7168/8192 -> 2048.
 // G6NPU_TILE_K forces one width.
+// Pack ws (rows concatenated, [N, K]) as Q x P int4 1024 x TK tiles into dst (tile t = q * P + p at dst + t * tws), through the
+// <key>.g6t4 disk cache. Returns true on a cache hit.
+bool pack_t4_into(const std::vector<const ggml_tensor *> & ws, int N, int K, int TK, const g6_i4map * i4, uint64_t mh, char * dst, size_t tws, int Q, int P) {
+    state & s = S(); constexpr int T = 1024; const size_t bytes = tws * Q * P;
+    // disk cache: key over the sources + recipe; hit = parallel pread of the tile bytes, miss = pack then write
+    const pack_cache_cfg & pc = pack_cache(); std::string path; uint64_t key = 0xcbf29ce484222325ULL;
+    t4hdr hd = {}; memcpy(hd.magic, "G6T4C001", 8); hd.N = N; hd.K = K; hd.TK = TK; hd.Q = Q; hd.P = P; hd.recipe = PACK_RECIPE; hd.tws = tws;
+    if (!pc.dir.empty()) {
+        key = fnv(key, &hd, sizeof hd); key = fnv(key, &mh, sizeof mh); key = fnv(key, s.d1, sizeof s.d1);
+        for (const ggml_tensor * w : ws) {
+            const size_t nb = ggml_nbytes(w), blk = std::min<size_t>(4096, nb);
+            key = fnv(key, w->name, strlen(w->name)); key = fnv(key, w->ne, sizeof w->ne); key = fnv(key, &w->type, sizeof w->type); key = fnv(key, &nb, sizeof nb);
+            for (int i = 0; i < 16; ++i) key = fnv(key, (const char *) w->data + (size_t) ((double) (nb - blk) * i / 15), blk);
+        }
+        hd.key = key; char name[32]; snprintf(name, sizeof name, "/%016llx.g6t4", (unsigned long long) key); path = pc.dir + name;
+    }
+    bool hit = false;
+    if (!path.empty()) {
+        const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC); struct stat st; t4hdr fh;
+        if (fd >= 0 && fstat(fd, &st) == 0 && (size_t) st.st_size == sizeof fh + bytes && rw_all(fd, (char *) &fh, sizeof fh, 0, false) && !memcmp(&fh, &hd, sizeof fh)) {
+            std::atomic<bool> good{true};
+            par_for(Q * P, [&](int t) { if (!rw_all(fd, dst + (size_t) t * tws, tws, (off_t) (sizeof fh + (size_t) t * tws), false)) good = false; });
+            hit = good; posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+            if (hit) { s.pc_hit++; s.pc_read_mb += bytes / 1048576.0; }
+        }
+        if (fd >= 0) close(fd);
+    }
+    if (!hit) {
+        par_for(Q * P, [&](int t) {                       // one tile per work item
+            const int qi = t / P, pi = t % P, r0 = qi * T, nr = std::min(T, N - r0), c0 = pi * TK, nc = std::min(TK, K - c0);
+            std::vector<float> xr(TK), y(TK); std::vector<int8_t> q((size_t) T * TK); std::vector<float> sc(T);
+            for (int r = 0; r < T; ++r) {
+                if (r >= nr) { memset(q.data() + (size_t) r * TK, 0, TK); sc[r] = 1.0f; continue; }
+                group_row_cols(ws, r0 + r, c0, nc, xr.data()); rot_slice(xr.data(), nc, TK, y.data()); q4row_mse(y.data(), TK, q.data() + (size_t) r * TK, &sc[r]);
+            }
+            g6_pack_i4(dst + (size_t) t * tws, i4, q.data(), sc.data());
+        });
+        if (!path.empty()) {                                       // write <key>.g6t4 via a temp file; skip when the disk is nearly full
+            const double w0 = now_ms(); struct statvfs vf; static bool warned = false;
+            const bool room = statvfs(pc.dir.c_str(), &vf) == 0 && (double) vf.f_bavail * vf.f_frsize > bytes + 4.0e9;
+            const std::string tmp = path + ".tmp" + std::to_string(getpid());
+            const int fd = room ? open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
+            bool ok = fd >= 0 && rw_all(fd, (char *) &hd, sizeof hd, 0, true) && rw_all(fd, dst, bytes, sizeof hd, true);
+            if (fd >= 0) { posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); ok = close(fd) == 0 && ok; }
+            if (ok && rename(tmp.c_str(), path.c_str()) == 0) { if (pc.uid != (uid_t) -1 && chown(path.c_str(), pc.uid, pc.gid) != 0) { /* stays root-owned */ } }
+            else { if (fd >= 0) unlink(tmp.c_str()); if (!warned) { warned = true; GGML_LOG_WARN("g6npu: pack cache write to %s failed (%s) — packing each load\n", pc.dir.c_str(), room ? "I/O" : "disk nearly full"); } }
+            s.pc_miss++; s.pc_write_ms += now_ms() - w0;
+        }
+    }
+    return hit;
+}
 packed_fc * pack_tiled4(const std::vector<const ggml_tensor *> & ws, int N, int K) {
     state & s = S(); double a = now_ms(); constexpr int T = 1024;
     static const int force = getenv("G6NPU_TILE_K") ? atoi(getenv("G6NPU_TILE_K")) : 0;
@@ -429,51 +503,7 @@ packed_fc * pack_tiled4(const std::vector<const ggml_tensor *> & ws, int N, int 
     p->Q = (N + T - 1) / T; p->P = (K + TK - 1) / TK; p->tws = g6_i4map_p1_size(i4);
     const size_t bytes = p->tws * p->Q * p->P;
     g6_buf * all = g6_alloc(s.dev, bytes); GGML_ASSERT(all && "g6npu: int4 tile weight buffer");
-    // disk cache: key over the sources + recipe; hit = parallel pread of the tile bytes, miss = pack then write
-    const pack_cache_cfg & pc = pack_cache(); std::string path; uint64_t key = 0xcbf29ce484222325ULL;
-    t4hdr hd = {}; memcpy(hd.magic, "G6T4C001", 8); hd.N = N; hd.K = K; hd.TK = TK; hd.Q = p->Q; hd.P = p->P; hd.recipe = PACK_RECIPE; hd.tws = p->tws;
-    if (!pc.dir.empty()) {
-        key = fnv(key, &hd, sizeof hd); key = fnv(key, &mh, sizeof mh); key = fnv(key, s.d1, sizeof s.d1);
-        for (const ggml_tensor * w : ws) {
-            const size_t nb = ggml_nbytes(w), blk = std::min<size_t>(4096, nb);
-            key = fnv(key, w->name, strlen(w->name)); key = fnv(key, w->ne, sizeof w->ne); key = fnv(key, &w->type, sizeof w->type); key = fnv(key, &nb, sizeof nb);
-            for (int i = 0; i < 16; ++i) key = fnv(key, (const char *) w->data + (size_t) ((double) (nb - blk) * i / 15), blk);
-        }
-        hd.key = key; char name[32]; snprintf(name, sizeof name, "/%016llx.g6t4", (unsigned long long) key); path = pc.dir + name;
-    }
-    bool hit = false;
-    if (!path.empty()) {
-        const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC); struct stat st; t4hdr fh;
-        if (fd >= 0 && fstat(fd, &st) == 0 && (size_t) st.st_size == sizeof fh + bytes && rw_all(fd, (char *) &fh, sizeof fh, 0, false) && !memcmp(&fh, &hd, sizeof fh)) {
-            std::atomic<bool> good{true};
-            par_for(p->Q * p->P, [&](int t) { if (!rw_all(fd, (char *) all->host + (size_t) t * p->tws, p->tws, (off_t) (sizeof fh + (size_t) t * p->tws), false)) good = false; });
-            hit = good; posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-            if (hit) { s.pc_hit++; s.pc_read_mb += bytes / 1048576.0; }
-        }
-        if (fd >= 0) close(fd);
-    }
-    if (!hit) {
-        par_for(p->Q * p->P, [&](int t) {                       // one tile per work item
-            const int qi = t / p->P, pi = t % p->P, r0 = qi * T, nr = std::min(T, N - r0), c0 = pi * TK, nc = std::min(TK, K - c0);
-            std::vector<float> xr(TK), y(TK); std::vector<int8_t> q((size_t) T * TK); std::vector<float> sc(T);
-            for (int r = 0; r < T; ++r) {
-                if (r >= nr) { memset(q.data() + (size_t) r * TK, 0, TK); sc[r] = 1.0f; continue; }
-                group_row_cols(ws, r0 + r, c0, nc, xr.data()); rot_slice(xr.data(), nc, TK, y.data()); q4row_mse(y.data(), TK, q.data() + (size_t) r * TK, &sc[r]);
-            }
-            g6_pack_i4((char *) all->host + (size_t) t * p->tws, i4, q.data(), sc.data());
-        });
-        if (!path.empty()) {                                       // write <key>.g6t4 via a temp file; skip when the disk is nearly full
-            const double w0 = now_ms(); struct statvfs vf; static bool warned = false;
-            const bool room = statvfs(pc.dir.c_str(), &vf) == 0 && (double) vf.f_bavail * vf.f_frsize > bytes + 4.0e9;
-            const std::string tmp = path + ".tmp" + std::to_string(getpid());
-            const int fd = room ? open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
-            bool ok = fd >= 0 && rw_all(fd, (char *) &hd, sizeof hd, 0, true) && rw_all(fd, (char *) all->host, bytes, sizeof hd, true);
-            if (fd >= 0) { posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); ok = close(fd) == 0 && ok; }
-            if (ok && rename(tmp.c_str(), path.c_str()) == 0) { if (pc.uid != (uid_t) -1 && chown(path.c_str(), pc.uid, pc.gid) != 0) { /* stays root-owned */ } }
-            else { if (fd >= 0) unlink(tmp.c_str()); if (!warned) { warned = true; GGML_LOG_WARN("g6npu: pack cache write to %s failed (%s) — packing each load\n", pc.dir.c_str(), room ? "I/O" : "disk nearly full"); } }
-            s.pc_miss++; s.pc_write_ms += now_ms() - w0;
-        }
-    }
+    const bool hit = pack_t4_into(ws, N, K, TK, i4, mh, (char *) all->host, p->tws, p->Q, p->P);
     g6_flush(all); p->p1.push_back(all); std::vector<fc_graph> gs;
     for (auto & t : s.tiles4) {
         if (t.tk != TK) continue;
@@ -487,8 +517,71 @@ packed_fc * pack_tiled4(const std::vector<const ggml_tensor *> & ws, int N, int 
     G6LOG("packed %s%s [%d x %d] as %d x %d int4 1024x%d tiles in %.0f ms%s\n", ws[0]->name, ws.size() > 1 ? " +group" : "", N, K, p->Q, p->P, TK, now_ms() - a, hit ? " (cache)" : "");
     return p;
 }
+// ---------------------------------------------------------------- chaining (manifest `tile4cmd`)
+// Chain c = [o_c | gate|up_c | down_c | q|k|v_{c+1}] packed back to back in ONE weight buffer on 1024x3072 tiles (down's K padded to a
+// multiple of 3072). Each part is a view (base offset) used by prefill (NOP-offset record + one grid) and by the decode command list
+// (run_chain: all four grids + RMSNorm/SwiGLU glue on the NPU control core in one call). Hidden size 3072 only (the glue ops'
+// rotation is one 3072-slice); G6NPU_CHAIN=0 turns it off.
+bool chain_enabled() { static const bool off = getenv("G6NPU_CHAIN") && !strcmp(getenv("G6NPU_CHAIN"), "0"); return !off && !S().cmds.empty(); }
+const ggml_tensor * wname(int L, const char * role) {
+    auto & m = S().wnames; auto it = m.find("blk." + std::to_string(L) + "." + role + ".weight"); return it == m.end() ? nullptr : it->second;
+}
+int chain_part(const ggml_tensor * w0, int nmem, int & c) {   // which chain / part a (group's first) weight belongs to, or -1
+    int L; char role[64]; if (!w0 || sscanf(w0->name, "blk.%d.%63[^.].weight", &L, role) != 2) return -1;
+    if (!strcmp(role, "attn_output") && nmem == 1) { c = L; return 0; }
+    if (!strcmp(role, "ffn_gate") && nmem == 2) { c = L; return 1; }
+    if (!strcmp(role, "ffn_down") && nmem == 1) { c = L; return 2; }
+    if (!strcmp(role, "attn_q") && nmem == 3 && L >= 1) { c = L - 1; return 3; }
+    return -1;
+}
+bool build_chain(int c) {
+    state & s = S(); auto & ch = s.chains[c]; const double a = now_ms(); constexpr int T = 1024, TK = 3072, D = 3072;
+    const ggml_tensor * w[7] = { wname(c, "attn_output"), wname(c, "ffn_gate"), wname(c, "ffn_up"), wname(c, "ffn_down"),
+                                 wname(c + 1, "attn_q"), wname(c + 1, "attn_k"), wname(c + 1, "attn_v") };
+    for (auto * t : w) if (!t) return false;
+    const int H = (int) w[1]->ne[1];
+    if (w[0]->ne[0] != D || w[0]->ne[1] != D || w[1]->ne[0] != D || w[2]->ne[0] != D || w[2]->ne[1] != H || w[3]->ne[0] != H || w[3]->ne[1] != D ||
+        w[4]->ne[0] != D || w[5]->ne[0] != D || w[6]->ne[0] != D || H % 1024) return false;
+    const tpl_tile4 * t3 = nullptr; for (const auto & t : s.cmds) if (t.tk == TK) { t3 = &t; break; }
+    if (!t3) return false;
+    struct part { std::vector<const ggml_tensor *> ws; int N, K, Q = 0, P = 0; } pt[4] = {
+        {{w[0]}, D, D}, {{w[1], w[2]}, 2 * H, D}, {{w[3]}, D, H}, {{w[4], w[5], w[6]}, (int) (w[4]->ne[1] + w[5]->ne[1] + w[6]->ne[1]), D} };
+    const size_t tws = g6_i4map_p1_size(t3->i4); size_t tiles = 0;
+    for (auto & q : pt) { q.Q = (q.N + T - 1) / T; q.P = (q.K + TK - 1) / TK; tiles += (size_t) q.Q * q.P; }
+    g6_buf * buf = g6_alloc(s.dev, tiles * tws); if (!buf) { GGML_LOG_WARN("g6npu: chain %d: no memory for the merged weights\n", c); return false; }
+    size_t off = 0; int hits = 0;
+    for (auto & q : pt) { hits += pack_t4_into(q.ws, q.N, q.K, TK, t3->i4, t3->mh, (char *) buf->host + off, tws, q.Q, q.P); off += (size_t) q.Q * q.P * tws; }
+    g6_flush(buf); std::vector<fc_graph> gs;
+    for (const auto & t : s.cmds) {
+        void * g = g6_bind_buf(s.dev, t.prog, buf);
+        if (!g) GGML_ABORT("g6npu: bind %s failed for chain %d (too many NPU graphs registered?)", t.dir.c_str(), c);
+        gs.push_back({2 * t.M, g, nullptr, nullptr});
+    }
+    off = 0;
+    for (int i = 0; i < 4; ++i) {
+        auto * v = new packed_fc; v->N = pt[i].N; v->K = pt[i].K; v->slices = 1; v->nt = v->N; v->tiled = true; v->bits = 4; v->tk = TK;
+        v->Q = pt[i].Q; v->P = pt[i].P; v->tws = tws; v->p1.push_back(buf); v->graphs.push_back(gs); v->base = off; v->cmd = true;
+        ch.part[i] = v; off += (size_t) v->Q * v->P * tws;
+        for (const ggml_tensor * t : pt[i].ws) release_src(t);
+    }
+    s.fc_cache[w[0]->data] = ch.part[0]; s.fc_cache[w[3]->data] = ch.part[2];
+    for (int i = 0; i < 7; ++i) ch.w[i] = w[i];
+    ch.buf = buf; ch.H = H; ch.Pd = pt[2].P; ch.Kd = pt[2].P * TK; ch.Qgu = pt[1].Q; ch.Qqkv = pt[3].Q; ch.Nqkv = pt[3].N;
+    s.t_pack += now_ms() - a;
+    G6LOG("chain %d: %s .. q|k|v %d in one buffer (%zu tiles, %.0f MB, %d/4 parts from cache) in %.0f ms\n", c, w[0]->name, c + 1, tiles, tiles * tws / 1048576.0, hits, now_ms() - a);
+    return true;
+}
+packed_fc * chain_view(const std::vector<const ggml_tensor *> & ws) {
+    if (!chain_enabled()) return nullptr; int c; const int part = chain_part(ws[0], (int) ws.size(), c); if (part < 0) return nullptr;
+    auto & ch = S().chains[c]; if (!ch.tried) { ch.tried = true; ch.ok = build_chain(c); }
+    if (!ch.ok) return nullptr;
+    static const int first[4] = { 0, 1, 3, 4 };                        // ws must be exactly the part's members, in order
+    for (size_t i = 0; i < ws.size(); ++i) if (ws[i] != ch.w[first[part] + i]) return nullptr;
+    return ch.part[part];
+}
 packed_fc * pack_fc_multi(const std::vector<const ggml_tensor *> & ws) {
     state & s = S(); const ggml_tensor * w = ws[0]; auto it = s.fc_cache.find(w->data); if (it != s.fc_cache.end() && ws.size() == 1) return it->second;
+    if (packed_fc * v = chain_view(ws)) return v;
     int N = 0; const int K = (int) w->ne[0]; for (auto * t : ws) { if ((int) t->ne[0] != K) return nullptr; N += (int) t->ne[1]; }
     const tpl_fc * t16 = find_fc(N, K, 16), * t128 = find_fc(N, K, 128);
     if (!t16 || (ws.size() > 1 && t16->N != N)) return !s.tiles4.empty() ? pack_tiled4(ws, N, K) : s.tiles.empty() ? nullptr : pack_tiled(ws, N, K);   // groups need an exact template
@@ -590,6 +683,8 @@ inline void cache_dsb() { __asm__ volatile("dsb sy" ::: "memory"); }
 // The zero block sits at the end of the x buffer, sized for the largest bucket, and is zeroed once per allocation. Only the
 // control block and the x rows written are cleaned, and only the output rows read are invalidated (G6NPU_T4_SYNC=1: whole
 // buffer dma-buf sync, the old path).
+// command-list record (kernels/tile4_cmd: tile4_cmd.s + ops_v.c): at in0 + 0x40 + 0x40 * i, u32 count at in0 + 0
+struct crec { uint32_t Q, P, ws, xsel, xoff, xs, asel, aoff, aqs, ooff, os, ppoff, pps, a13, a14, type; };
 void fc_compute_tiled4(packed_fc * p, const float * X, size_t xs_, int64_t M, float * Y, size_t ys) {
     state & s = S(); constexpr int T = 1024; const int TK = p->tk, K = p->K, N = p->N, Q = p->Q, P = p->P; const auto & gs = p->graphs[0];
     static const bool full_sync = getenv("G6NPU_T4_SYNC") && atoi(getenv("G6NPU_T4_SYNC")) == 1;
@@ -616,8 +711,16 @@ void fc_compute_tiled4(packed_fc * p, const float * X, size_t xs_, int64_t M, fl
         }
         g6_buf * in0 = s.t4in0, * in1 = grow(s.t4in1, bo), * out = grow(s.t4out, bo * (Q + 2));
         const size_t zoff = in0->size - zb;
-        uint32_t * cb = (uint32_t *) in0->host; cb[0] = Q; cb[1] = P; cb[2] = (uint32_t) p->tws; cb[3] = (uint32_t) bx; cb[4] = (uint32_t) bo;
-        cb[5] = (uint32_t) zoff; cb[6] = (uint32_t) (bo * Q); cache_clean(cb, 32);
+        uint32_t * cb = (uint32_t *) in0->host;
+        if (p->cmd) {                                                   // command-list program: NOP(ws = base offset) + one grid
+            crec * r = (crec *) ((char *) cb + 0x40); memset(cb, 0, 0x40 + 2 * sizeof(crec)); cb[0] = 2;
+            r[0] = crec{ 1, 1, (uint32_t) p->base, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3 };
+            r[1] = crec{ (uint32_t) Q, (uint32_t) P, (uint32_t) p->tws, 0, 0x1000, (uint32_t) bx, 0, (uint32_t) zoff, 0, 0, (uint32_t) bo, (uint32_t) (bo * Q), (uint32_t) bo, 0, 0, 0 };
+            cache_clean(cb, 0x40 + 2 * sizeof(crec));
+        } else {
+            cb[0] = Q; cb[1] = P; cb[2] = (uint32_t) p->tws; cb[3] = (uint32_t) bx; cb[4] = (uint32_t) bo;
+            cb[5] = (uint32_t) zoff; cb[6] = (uint32_t) (bo * Q); cache_clean(cb, 32);
+        }
         for (int pi = 0; pi < P; ++pi) {
             const int c0 = pi * TK, nc = std::min(TK, K - c0); float * blk = (float *) ((char *) in0->host + 0x1000 + (size_t) pi * bx);
             for (int64_t t = 0; t < nt; ++t) rot_slice((const float *) ((const char *) X + (t0 + t) * xs_) + c0, nc, TK, blk + (size_t) t * TK);
@@ -898,6 +1001,118 @@ bool supports_moe_node(const ggml_tensor * op) {
 
 #include "ggml-g6npu-attn.inc"
 
+// ---------------------------------------------------------------- chained decode: glue ops + one command list per layer
+// One-token glue the scheduler places here when chaining is on (hidden 3072): ADD (residual), RMS_NORM, MUL by a *_norm weight,
+// dense SWIGLU. Inside a chain they run on the NPU control core; anywhere else they run here on the CPU (glue_cpu).
+bool glue_ok(const ggml_tensor * op) {
+    if (!chain_enabled() || op->type != GGML_TYPE_F32 || ggml_nrows(op) != 1 || !ggml_is_contiguous(op) || op->ne[0] % 1024) return false;
+    const ggml_tensor * a = op->src[0], * b = op->src[1];
+    if (!a || a->type != GGML_TYPE_F32 || !ggml_is_contiguous(a)) return false;
+    switch (op->op) {
+        case GGML_OP_ADD: return op->ne[0] == 3072 && b && b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) && ggml_are_same_shape(a, b) && ggml_are_same_shape(a, op);
+        case GGML_OP_RMS_NORM: return op->ne[0] == 3072 && ggml_are_same_shape(a, op);
+        case GGML_OP_MUL: return op->ne[0] == 3072 && b && is_weight(b) && b->type == GGML_TYPE_F32 && ggml_nelements(b) == op->ne[0] && strstr(b->name, "_norm") && ggml_are_same_shape(a, op);
+        case GGML_OP_GLU: return ggml_get_glu_op(op) == GGML_GLU_OP_SWIGLU && b && a->op == GGML_OP_MUL_MAT && b->op == GGML_OP_MUL_MAT &&
+                                 b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) && ggml_are_same_shape(a, b) && ggml_are_same_shape(a, op);
+        default: return false;
+    }
+}
+float op_eps(const ggml_tensor * rms) { float e; memcpy(&e, rms->op_params, sizeof e); return e; }
+void glue_cpu(ggml_tensor * op) {
+    const int64_t n = ggml_nelements(op); float * y = (float *) op->data; const float * a = (const float *) op->src[0]->data;
+    switch (op->op) {
+        case GGML_OP_ADD: { const float * b = (const float *) op->src[1]->data; for (int64_t i = 0; i < n; ++i) y[i] = a[i] + b[i]; } break;
+        case GGML_OP_RMS_NORM: { double ss = 0; for (int64_t i = 0; i < n; ++i) ss += (double) a[i] * a[i];
+            const float k = 1.0f / sqrtf((float) (ss / n) + op_eps(op)); for (int64_t i = 0; i < n; ++i) y[i] = a[i] * k; } break;
+        case GGML_OP_MUL: { const float * b = (const float *) op->src[1]->data; for (int64_t i = 0; i < n; ++i) y[i] = a[i] * b[i]; } break;
+        case GGML_OP_GLU: { const float * b = (const float *) op->src[1]->data; const bool sw = ggml_get_op_params_i32(op, 1) != 0;
+            const float * g = sw ? b : a, * u = sw ? a : b; for (int64_t i = 0; i < n; ++i) y[i] = g[i] / (1.0f + expf(-g[i])) * u[i]; } break;
+        default: GGML_ABORT("g6npu: glue_cpu %s", ggml_op_desc(op));
+    }
+}
+bool view_op(const ggml_tensor * t) { return t->op == GGML_OP_NONE || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE; }
+// Decode, one token: node i is o_c's MUL_MAT. Match (by dataflow, gate/up in either order) the rest of the chain inside this split:
+// ADD(o, res) -> RMS_NORM -> MUL(ffn_norm) -> gate, up -> SWIGLU -> down -> ADD(down, ffn_inp) -> RMS_NORM -> MUL(attn_norm_{c+1})
+// -> q_{c+1}; nothing else may compute in between. Then one NPU call: o+res, NORM_ROT, gate|up, SWIGLU_ROT, down+res, NORM_ROT, q|k|v.
+// Written back: both residuals, the c+1 norm output (CPU, from the residual) and q; k/v come from the q|k|v group cache.
+bool run_chain(ggml_cgraph * cg, int i, std::vector<char> & done) {
+    state & s = S(); ggml_tensor * o = cg->nodes[i]; int c;
+    if (!chain_enabled() || ggml_nrows(o->src[1]) != 1 || !ggml_is_contiguous(o->src[1]) || chain_part(o->src[0], 1, c) != 0) return false;
+    if (!chain_view({o->src[0]})) return false;
+    const auto & ch = s.chains[c]; const ggml_tensor * const * W = ch.w;
+    ggml_tensor * add1 = nullptr, * rms1 = nullptr, * mul1 = nullptr, * gate = nullptr, * up = nullptr, * glu = nullptr, * down = nullptr,
+                * add2 = nullptr, * rms2 = nullptr, * mul2 = nullptr, * qn = nullptr, * res = nullptr;
+    std::vector<int> used;
+    for (int j = i + 1; j < cg->n_nodes && !qn; ++j) {
+        ggml_tensor * n = cg->nodes[j]; if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || view_op(n)) continue;
+        bool ok = false;
+        if (!add1) { if (n->op == GGML_OP_ADD && (n->src[0] == o || n->src[1] == o)) { add1 = n; res = n->src[0] == o ? n->src[1] : n->src[0]; ok = true; } }
+        else if (!rms1) { ok = n->op == GGML_OP_RMS_NORM && n->src[0] == add1; if (ok) rms1 = n; }
+        else if (!mul1) { ok = n->op == GGML_OP_MUL && n->src[0] == rms1 && glue_ok(n); if (ok) mul1 = n; }
+        else if (!gate || !up) {
+            if (n->op == GGML_OP_MUL_MAT && n->src[1] == mul1) { if (n->src[0] == W[1] && !gate) { gate = n; ok = true; } else if (n->src[0] == W[2] && !up) { up = n; ok = true; } }
+        }
+        else if (!glu) { ok = n->op == GGML_OP_GLU && ggml_get_glu_op(n) == GGML_GLU_OP_SWIGLU && n->src[0] == gate && n->src[1] == up && ggml_get_op_params_i32(n, 1) == 0; if (ok) glu = n; }
+        else if (!down) { ok = n->op == GGML_OP_MUL_MAT && n->src[0] == W[3] && n->src[1] == glu; if (ok) down = n; }
+        else if (!add2) { ok = n->op == GGML_OP_ADD && ((n->src[0] == down && n->src[1] == add1) || (n->src[0] == add1 && n->src[1] == down)); if (ok) add2 = n; }
+        else if (!rms2) { ok = n->op == GGML_OP_RMS_NORM && n->src[0] == add2; if (ok) rms2 = n; }
+        else if (!mul2) { ok = n->op == GGML_OP_MUL && n->src[0] == rms2 && glue_ok(n); if (ok) mul2 = n; }
+        else { ok = n->op == GGML_OP_MUL_MAT && n->src[0] == W[4] && n->src[1] == mul2; if (ok) qn = n; }
+        if (!ok) return false;
+        used.push_back(j);
+    }
+    if (!qn || !glue_ok(add1) || !glue_ok(add2) || !glue_ok(rms1) || !glue_ok(rms2) || res->ne[0] != 3072) return false;
+    const double t0 = now_ms(); constexpr size_t KB = 1024; const int H = ch.H, Kd = ch.Kd;
+    // layouts (bytes). in0: records | X o's input (row 0 + 7 rows slack) | RES | ZB zero block | G1 | G2 | SG signs
+    const size_t X = 0x1000, RES = X + 96 * KB, ZB = RES + 40 * KB, G1 = ZB + 32 * KB, G2 = G1 + 12 * KB, SG = G2 + 12 * KB, IN0 = SG + 8 * KB;
+    // out: R1 ffn_inp | XG rot(norm) | GU gate|up | XD rot(swiglu) | R2 l_out | XQ rot(norm) | QKV | PP partial sums
+    const size_t R1 = 0, XG = R1 + 40 * KB, GU = XG + 96 * KB, XD = GU + (size_t) (ch.Qgu - 1) * 4 * KB + 32 * KB,
+                 R2 = XD + (size_t) (Kd - 3072) * 4 + 96 * KB, XQ = R2 + 40 * KB, QKV = XQ + 96 * KB, PP = QKV + (size_t) (ch.Qqkv - 1) * 4 * KB + 32 * KB, OUT = PP + 64 * KB;
+    if (!s.ch_in0) { s.ch_in0 = g6_alloc(s.dev, IN0); GGML_ASSERT(s.ch_in0); memset(s.ch_in0->host, 0, IN0); memcpy((char *) s.ch_in0->host + SG, s.d1, sizeof s.d1); g6_flush(s.ch_in0); }
+    if (!s.ch_out || s.ch_out->size < OUT || s.ch_H != H) {     // XD's pad [H, Kd) must be zero: only this chain buffer ever holds it
+        if (s.ch_out) g6_buf_free(s.ch_out); s.ch_out = g6_alloc(s.dev, OUT); GGML_ASSERT(s.ch_out); memset(s.ch_out->host, 0, OUT); g6_flush(s.ch_out); s.ch_H = H;
+    }
+    void * g8 = nullptr; for (const auto & gg : ch.part[0]->graphs[0]) if (gg.rows == 16) g8 = gg.g;
+    if (!g8) return false;
+    if (!s.ch_in1) { s.ch_in1 = g6_alloc(s.dev, (g6_in_size(g8, 1) + 4095) & ~(size_t) 4095); GGML_ASSERT(s.ch_in1); g6_flush(s.ch_in1); }
+    char * in = (char *) s.ch_in0->host; char * ob = (char *) s.ch_out->host;
+    rot_slice((const float *) o->src[1]->data, 3072, 3072, (float *) (in + X)); cache_clean(in + X, 3072 * 4);
+    memcpy(in + RES, res->data, 3072 * 4); cache_clean(in + RES, 3072 * 4);
+    memcpy(in + G1, mul1->src[1]->data, 3072 * 4); memcpy(in + G2, mul2->src[1]->data, 3072 * 4); cache_clean(in + G1, 24 * KB);
+    const float e1 = op_eps(rms1), e2 = op_eps(rms2); uint32_t e1b, e2b; memcpy(&e1b, &e1, 4); memcpy(&e2b, &e2, 4);
+    const uint32_t tws = (uint32_t) ch.part[0]->tws, L4 = 4 * KB, PS = 32 * KB, XS = 12 * KB;
+    uint32_t * cb = (uint32_t *) in; crec * r = (crec *) (in + 0x40); memset(cb, 0, 0x40 + 7 * sizeof(crec)); cb[0] = 7;
+    r[0] = crec{ 3, 1, tws, 0, (uint32_t) X, XS, 0, (uint32_t) RES, L4, (uint32_t) R1, L4, (uint32_t) PP, PS, 0, 0, 0 };                     // o + res
+    r[1] = crec{ 1, 1, 0, 1, (uint32_t) R1, 0, 1, (uint32_t) XG, (uint32_t) G1, 0, 3072, e1b, (uint32_t) SG, 0, 0, 1 };                    // NORM_ROT
+    r[2] = crec{ (uint32_t) ch.Qgu, 1, tws, 1, (uint32_t) XG, XS, 0, (uint32_t) ZB, 0, (uint32_t) GU, L4, (uint32_t) PP, PS, 0, 0, 0 };      // gate|up
+    r[3] = crec{ 1, 1, 0, 1, (uint32_t) GU, 0, 1, (uint32_t) XD, 0, (uint32_t) Kd, (uint32_t) H, 0, (uint32_t) SG, 0, 0, 2 };              // SWIGLU_ROT
+    r[4] = crec{ 3, (uint32_t) ch.Pd, tws, 1, (uint32_t) XD, XS, 1, (uint32_t) R1, L4, (uint32_t) R2, L4, (uint32_t) PP, PS, 0, 0, 0 };       // down + ffn_inp
+    r[5] = crec{ 1, 1, 0, 1, (uint32_t) R2, 0, 1, (uint32_t) XQ, (uint32_t) G2, 0, 3072, e2b, (uint32_t) SG, 0, 0, 1 };                    // NORM_ROT
+    r[6] = crec{ (uint32_t) ch.Qqkv, 1, tws, 1, (uint32_t) XQ, XS, 0, (uint32_t) ZB, 0, (uint32_t) QKV, L4, (uint32_t) PP, PS, 0, 0, 0 };    // q|k|v
+    cache_clean(cb, 0x40 + 7 * sizeof(crec)); cache_dsb();
+    g6_buf * ins[2] = { s.ch_in0, s.ch_in1 }; const double t1 = now_ms();
+    void * rq = g6_submit(s.dev, g8, ins, 2, &s.ch_out, 1); GGML_ASSERT(rq); s.n_calls++; GGML_ASSERT(g6_wait(rq) == 0);
+    const double t2 = now_ms();
+    cache_inval(ob + R1, 3072 * 4); cache_inval(ob + R2, 3072 * 4); cache_inval(ob + QKV, (size_t) ch.Nqkv * 4); cache_dsb();
+    memcpy(add1->data, ob + R1, 3072 * 4); memcpy(add2->data, ob + R2, 3072 * 4);
+    {   // the c+1 attention norm in the natural basis (k/v read it from the group cache check; rms2's value for any other reader)
+        const float * r2 = (const float *) (ob + R2); const float * g2 = (const float *) mul2->src[1]->data; double ss = 0;
+        for (int k = 0; k < 3072; ++k) ss += (double) r2[k] * r2[k];
+        const float kk = 1.0f / sqrtf((float) (ss / 3072) + e2); float * yr = (float *) rms2->data, * ym = (float *) mul2->data;
+        for (int k = 0; k < 3072; ++k) { yr[k] = r2[k] * kk; ym[k] = yr[k] * g2[k]; }
+    }
+    auto & g = s.groups[std::to_string(c + 1) + ".attn"];
+    if ((int) g.w.size() < 3) g.w.resize(3, nullptr);
+    g.w[0] = W[4]; g.w[1] = W[5]; g.w[2] = W[6];
+    if (!g.p) { g.tried = true; g.p = ch.part[3]; g.off = { 0, (int) W[4]->ne[1], (int) (W[4]->ne[1] + W[5]->ne[1]) }; g.ntot = ch.Nqkv; }
+    g.x.assign((const float *) mul2->data, (const float *) mul2->data + 3072); g.M = 1;
+    g.y.assign((const float *) (ob + QKV), (const float *) (ob + QKV) + ch.Nqkv); g.served = 1u;
+    memcpy(qn->data, g.y.data(), (size_t) W[4]->ne[1] * 4);
+    for (int j : used) done[j] = 1;
+    s.n_chain++; s.t_chain[0] += t1 - t0; s.t_chain[1] += t2 - t1; s.t_chain[2] += now_ms() - t2;
+    return true;
+}
+
 // ---------------------------------------------------------------- backend interface
 const char * be_get_name(ggml_backend_t) { return "G6NPU"; }
 void be_free(ggml_backend_t backend) { delete backend; }
@@ -905,16 +1120,18 @@ ggml_status be_graph_compute(ggml_backend_t, ggml_cgraph * cgraph) {
     state & s = S(); std::lock_guard<std::mutex> lk(s.mu); wake();
     for (int i = 0; i < cgraph->n_nodes; ++i)          // register every group member up front, so the first member already sees
         if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT) note_group_member(cgraph->nodes[i]->src[0]);   // a complete group
+    std::vector<char> done(cgraph->n_nodes, 0);
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_tensor * node = cgraph->nodes[i];
-        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
+        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || done[i]) continue;
         switch (node->op) {
-            case GGML_OP_MUL_MAT: { const double a = now_ms(); run_mul_mat(node); s.t_mm += now_ms() - a; break; }
+            case GGML_OP_MUL_MAT: { const double a = now_ms(); if (!run_chain(cgraph, i, done)) run_mul_mat(node); s.t_mm += now_ms() - a; break; }
+            case GGML_OP_ADD: case GGML_OP_RMS_NORM: case GGML_OP_MUL: glue_cpu(node); break;
             case GGML_OP_MUL_MAT_ID: if (is_exps(node->src[0], "ffn_down")) {                    // gate/up: fused into down
                 const double a = now_ms(), pk = s.t_pack; const long c = s.n_calls; run_moe(node);
                 const int b = node->src[2]->ne[1] > 1; s.t_moe[b] += now_ms() - a - (s.t_pack - pk); s.n_moe[b]++; s.n_moe_calls[b] += s.n_calls - c;
             } break;
-            case GGML_OP_GLU: break;                                                              // fused
+            case GGML_OP_GLU: if (node->src[0] && node->src[0]->op == GGML_OP_MUL_MAT) glue_cpu(node); break;   // MoE GLU: fused into down
             case GGML_OP_FLASH_ATTN_EXT: att::run(node); break;
             case GGML_OP_NONE: case GGML_OP_RESHAPE: case GGML_OP_VIEW: case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE: break;
             default: GGML_ABORT("g6npu: unsupported op %s", ggml_op_desc(node));
@@ -962,8 +1179,10 @@ bool dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
     if (!ready()) return false;
     switch (op->op) {
         case GGML_OP_NONE: case GGML_OP_RESHAPE: case GGML_OP_VIEW: case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE: return true;
-        case GGML_OP_MUL_MAT: { const bool ok = supports_mul_mat(op); if (ok) note_group_member(op->src[0]); return ok; }
-        case GGML_OP_MUL_MAT_ID: case GGML_OP_GLU: return supports_moe_node(op);
+        case GGML_OP_MUL_MAT: { const bool ok = supports_mul_mat(op); if (ok) { note_group_member(op->src[0]); S().wnames[op->src[0]->name] = op->src[0]; } return ok; }
+        case GGML_OP_MUL_MAT_ID: return supports_moe_node(op);
+        case GGML_OP_GLU: return supports_moe_node(op) || glue_ok(op);
+        case GGML_OP_ADD: case GGML_OP_RMS_NORM: case GGML_OP_MUL: return glue_ok(op);
         case GGML_OP_FLASH_ATTN_EXT: return att::supports(op);
         default: return false;
     }

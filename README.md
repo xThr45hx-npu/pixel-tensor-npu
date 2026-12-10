@@ -72,8 +72,17 @@ templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://hug
     more speed). Cool 64-token bursts: CPU Q4_0 18.0 t/s, NPU 12.5–13.2 t/s (`-t 4`), prompt 184 vs 97 t/s. Needle found in every
     run. ~5k-token needle with attention on the NPU (`-t 1`) vs CPU attention (`-t 4`): prompt 130 vs 61 t/s, generation
     6.4 vs 4.9 t/s, 349 vs 476 J for the whole run. These runs predate the CPU-frequency floor below; with it, `-t 1` decode
-    is ~25 % faster (short runs, alternating: 10.0–10.4 vs 7.7–8.4 t/s). Decode is bound by a fixed ~0.3 ms per NPU call
-    (113 calls per token); fewer calls per token is the next step.
+    is ~25 % faster (short runs, alternating: 10.0–10.4 vs 7.7–8.4 t/s). Each NPU call has a fixed cost of ~0.3 ms, and
+    unchained decode makes 113 matmul calls per token.
+  - **Chaining: one NPU call per layer** (2026-12-10, manifest `tile4cmd`, `kernels/tile4_cmd/`): the tile program's control code
+    runs a command list, either a tile grid or a glue op in C on the NPU's own control core (RISC-V, single-precision float +
+    512-bit vectors; it traps on double precision). Per layer the backend packs o, gate|up, down and the next layer's q|k|v into
+    one buffer (prefill uses the same buffer), and generation runs o + residual → RMSNorm → gate|up → SwiGLU → down + residual →
+    RMSNorm → q|k|v as one call: 113 → 32 matmul calls per token. Llama-3.2-3B, 822-token prompt + 256 tokens, runs alternating
+    unchained / chained / chained / unchained on battery (~30 %): **7.07 / 7.09 → 10.18 / 10.22 t/s (+44 %)**, prompt unchanged;
+    with the same 3072-wide tiles in both paths the 256-token greedy text is byte-identical. Glue on the control core vs the CPU:
+    cos 1.0000000 (RMSNorm + rotation ~0.014 ms, SwiGLU + rotation of 8192 values ~0.064 ms). Hidden size 3072 for now;
+    `G6NPU_CHAIN=0` turns it off. Attention still adds one call per layer.
 - **Bonsai-27B (1-bit) end to end on the NPU** (`models/bonsai27`; programs:
   [`xThr45hx/Bonsai-27B-Tensor_G6`](https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6)): 3.76 GB of weights at ~1.17
   bits/weight (132 per-layer programs on 2026-11-04; the published set uses the later fused layout, 69 programs + 65 T=4
@@ -110,6 +119,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | 2026-12-09 | LFM2.5 attention on the NPU from 2048 tokens (int8-K/uint4-V KV copy, 4096-cell chunk programs): 16k prefill 2.65× | `backends/ggml/ggml-g6npu-attn.inc` |
 | 2026-12-10 | any GGUF through int4 tiles (1024×2048 / 1024×3072, one NPU call per matmul, packed-tile cache); NPU attention for 128-dim heads + GQA; Llama-3.2-3B vs CPU Q4_0 over 1,536 tokens: 2× prompt, steady generation (the CPU starts faster, then throttles), ~10 °C cooler, less energy per token | `backends/ggml/`, `kernels/tile4_loop/`, [Hugging Face](https://huggingface.co/xThr45hx/Tensor_G6-NPU-kernels) |
 | 2026-12-10 | decode on one CPU thread with a CPU-frequency floor set by the backend (`G6NPU_UCLAMP_MIN`, uclamp.min 850, root): LFM2.5 15.3–18.2 t/s at a median 0.45 W of CPU vs 14–15 t/s at 1.4–2.1 W with `-t 4` (warm phone); Llama-3.2-3B `-t 1` 10.0–10.4 vs 7.7–8.4 t/s without the floor; NPU attention from 1,024 tokens by default | `backends/ggml/ggml-g6npu.cpp`, `ggml-g6npu-attn.inc` |
+| 2026-12-10 | chaining: one NPU call per Llama layer, the RMSNorm / SwiGLU glue on the NPU control core (command list in the tile program): 113 → 32 matmul calls/token, Llama-3.2-3B decode +44 % (7.1 → 10.2 t/s alternating runs), identical text | `kernels/tile4_cmd/`, `backends/ggml/ggml-g6npu.cpp` |
 | 2026-12-08 | LFM2.5 MoE: a token's 4 experts in one NPU call (looped expert program, 88 → 22 expert calls per token); compiled models published on Hugging Face | `kernels/exprot_m16_loop/`, [Hugging Face](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6) |
 
 
@@ -156,7 +166,8 @@ programs and weights for the two models above are on Hugging Face:
   `OMP_WAIT_POLICY=passive GGML_CPU_TASKS_SMALL=2 G6NPU_ATTN=1 G6NPU_KERNELS=<dir>/Tensor_G6-NPU-kernels llama-server -m <model>.gguf
   -t 1 -tb 4 -C 0x3c --cpu-strict 1 -fa on --no-repack`. The source GGUF can be any type with a dequantizer (Q8_0/F16 give
   the best int4). Decode with `-t 1`: with more threads an idle OpenMP worker spins through every NPU call (~2 W) and the phone
-  heats as if the CPU did the work; `OMP_WAIT_POLICY=passive` still matters for the 4 prompt threads. Packed tiles go to `$HOME/.cache/g6npu` (`G6NPU_PACK_CACHE=<dir>`, `=0` off).
+  heats as if the CPU did the work; `OMP_WAIT_POLICY=passive` still matters for the 4 prompt threads. With the kernel set's
+  `tile4cmd` lines, hidden-3072 models are chained automatically (one NPU call per layer; `G6NPU_CHAIN=0` = off). Packed tiles go to `$HOME/.cache/g6npu` (`G6NPU_PACK_CACHE=<dir>`, `=0` off).
 - Bonsai-27B: `bonsai_npu <dir>/Bonsai-27B-Q1_0.gguf <dir>/Bonsai-27B-Tensor_G6 --chat -p "..."` (root).
 - Device access: root, or an app uid on the EdgeTPU allowlist (see above).
 
