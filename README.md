@@ -50,9 +50,26 @@ templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://hug
   (`G6NPU_PACK_CACHE`): first load packs + writes (~20 s for a 3B model), later loads ~3 s. Attention on the NPU for 128-dim
   heads and grouped-query layouts (kv heads mapped onto the program's 8 lanes). Programs:
   [`xThr45hx/Tensor_G6-NPU-kernels`](https://huggingface.co/xThr45hx/Tensor_G6-NPU-kernels).
-  - Llama-3.2-3B-Instruct (Q8_0 GGUF in, int4 tiles on the NPU) vs stock CPU llama.cpp Q4_0: 822-token needle prompt +
-    1,536 generated tokens per run, two runs each in the order NPU, CPU, CPU, NPU, on battery with the phone in normal use
-    (screen on); energy from the phone's own power-rail counters (ODPM):
+  - Llama-3.2-3B-Instruct (Q8_0 GGUF in, int4 tiles on the NPU, **chained**: one NPU call per layer, see below) vs stock CPU
+    llama.cpp Q4_0: 822-token needle prompt + 1,536 generated tokens per run, two runs each in the order NPU, CPU, CPU, NPU, on
+    the charger with the phone in normal use (screen on); energy from the phone's own power-rail counters (ODPM):
+
+    | | NPU (chained) | CPU Q4_0 |
+    |---|---|---|
+    | prompt | **212–229 t/s** | 96–100 t/s |
+    | generation, tokens 1–128 | **12.6–13.3 t/s** | 12.1–12.5 t/s |
+    | generation, tokens 1,409–1,536 | **8.1–11.6 t/s** | 5.2–5.4 t/s |
+    | generation, average | **9.7–12.1 t/s** | 6.7–7.3 t/s |
+    | peak SoC temperature | **54–57 °C** | 59–60 °C |
+    | CPU busy (average) | **23–31 %** | 62–69 % |
+    | energy per generated token, whole phone | **0.54–0.59 J** | 0.78–0.89 J |
+    | energy per generated token, CPU cores | **0.04 J** | 0.31–0.32 J |
+
+    The chained NPU is ahead from the first tokens; the CPU throttles to ~5 t/s. The second NPU run (after both CPU runs)
+    slowed late in the run (NPU time per token 44 -> 53 ms). ~5k-token needle, attention on the NPU (`-t 1`) vs on the CPU
+    (`-t 4`), both chained: prompt 143 vs 75 t/s, generation 7.3 vs 7.0 t/s, 335 vs 533 J for the whole run.
+
+    Before chaining (same test, unchained NPU, on battery at the time):
 
     | | NPU | CPU Q4_0 |
     |---|---|---|
