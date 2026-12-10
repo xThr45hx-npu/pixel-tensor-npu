@@ -50,21 +50,29 @@ templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://hug
   (`G6NPU_PACK_CACHE`): first load packs + writes (~20 s for a 3B model), later loads ~3 s. Attention on the NPU for 128-dim
   heads and grouped-query layouts (kv heads mapped onto the program's 8 lanes). Programs:
   [`xThr45hx/Tensor_G6-NPU-kernels`](https://huggingface.co/xThr45hx/Tensor_G6-NPU-kernels).
-  - Llama-3.2-3B-Instruct (Q8_0 GGUF in, int4 tiles on the NPU) vs stock CPU llama.cpp Q4_0, one continuous run each (822-token
-    needle prompt + 1,536 generated tokens, both on the charger, same starting temperature):
+  - Llama-3.2-3B-Instruct (Q8_0 GGUF in, int4 tiles on the NPU) vs stock CPU llama.cpp Q4_0: 822-token needle prompt +
+    1,536 generated tokens per run, two runs each in the order NPU, CPU, CPU, NPU, on battery with the phone in normal use
+    (screen on); energy from the phone's own power-rail counters (ODPM):
 
     | | NPU | CPU Q4_0 |
     |---|---|---|
-    | prompt | **149 t/s** | 75 t/s |
-    | generation, tokens 1–128 | 10.8 t/s | **12.4 t/s** |
-    | generation, tokens 129–1,536 | **6.5–8.7 t/s** | 4.3–6.6 t/s |
-    | generation, average | **8.1 t/s** | 5.3 t/s |
-    | whole run | **199 s** | 307 s |
-    | CPU busy (average) | **40 %** | 68 % |
+    | prompt | **165–215 t/s** | 61–106 t/s |
+    | generation, tokens 1–128 | 8.3–8.4 t/s | **12.0–13.5 t/s** |
+    | generation, tokens 1,409–1,536 | **7.5–7.9 t/s** | 5.0–6.5 t/s |
+    | generation, average | 7.8–8.3 t/s | 7.9–9.9 t/s |
+    | peak SoC temperature | **48–50 °C** | 59–60 °C |
+    | CPU busy (average) | **18–33 %** | 68–72 % |
+    | energy per generated token, whole phone | **0.52–0.76 J** | 0.80–0.84 J |
+    | energy per generated token, CPU cores | **0.02–0.05 J** | 0.33–0.36 J |
 
-    Cool 64-token bursts: CPU Q4_0 18.0 t/s, NPU 12.5–13.2 t/s, prompt 184 vs 97 t/s. Needle found in every run. ~5k-token needle
-    with attention on the NPU vs CPU attention: prompt 69.7 vs 25.8 t/s, generation 5.6 vs 2.9 t/s. Decode is bound by a fixed
-    ~0.3 ms per NPU call (113 calls per token); fewer calls per token is the next step.
+    The CPU is faster for the first 640–1,280 tokens (by run), then throttles; the NPU holds 7.3–8.8 t/s throughout. Earlier
+    runs of the same CPU leg averaged 5.3–9.2 t/s depending on when it throttled. NPU decode runs with one CPU thread
+    (`-t 1`; the prompt keeps `-tb 4`): with `-t 4` an idle OpenMP worker spins in barrier waits through every NPU call, even
+    with `OMP_WAIT_POLICY=passive` (measured: 6.2 W vs 3.9 W for the whole phone, CPU cores 1.9 W vs 0.18 W, for 8 %
+    more speed). Cool 64-token bursts: CPU Q4_0 18.0 t/s, NPU 12.5–13.2 t/s (`-t 4`), prompt 184 vs 97 t/s. Needle found in every
+    run. ~5k-token needle with attention on the NPU (`-t 1`) vs CPU attention (`-t 4`): prompt 130 vs 61 t/s, generation
+    6.4 vs 4.9 t/s, 349 vs 476 J for the whole run. Decode is bound by a fixed ~0.3 ms per NPU call (113 calls per token);
+    fewer calls per token is the next step.
 - **Bonsai-27B (1-bit) end to end on the NPU** (`models/bonsai27`; programs:
   [`xThr45hx/Bonsai-27B-Tensor_G6`](https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6)): 3.76 GB of weights at ~1.17
   bits/weight (132 per-layer programs on 2026-11-04; the published set uses the later fused layout, 69 programs + 65 T=4
@@ -99,7 +107,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | 2026-11-20 | LFM2.5-8B-A1B all-NPU on the G4 incl. attention; sustained 4,000 tokens 2.5× CPU-only (2026-11-21) | `g4/` |
 | 2026-12-05 | public release (G6 runtime, LFM backend, Bonsai-27B engine, G4 runtime) | |
 | 2026-12-09 | LFM2.5 attention on the NPU from 2048 tokens (int8-K/uint4-V KV copy, 4096-cell chunk programs): 16k prefill 2.65× | `backends/ggml/ggml-g6npu-attn.inc` |
-| 2026-12-10 | any GGUF through int4 tiles (1024×2048 / 1024×3072, one NPU call per matmul, packed-tile cache); NPU attention for 128-dim heads + GQA; Llama-3.2-3B sustained 1.5× CPU Q4_0 generation, 2× prompt | `backends/ggml/`, `kernels/tile4_loop/`, [Hugging Face](https://huggingface.co/xThr45hx/Tensor_G6-NPU-kernels) |
+| 2026-12-10 | any GGUF through int4 tiles (1024×2048 / 1024×3072, one NPU call per matmul, packed-tile cache); NPU attention for 128-dim heads + GQA; Llama-3.2-3B vs CPU Q4_0 over 1,536 tokens: 2× prompt, steady generation (the CPU starts faster, then throttles), ~10 °C cooler, less energy per token | `backends/ggml/`, `kernels/tile4_loop/`, [Hugging Face](https://huggingface.co/xThr45hx/Tensor_G6-NPU-kernels) |
 | 2026-12-08 | LFM2.5 MoE: a token's 4 experts in one NPU call (looped expert program, 88 → 22 expert calls per token); compiled models published on Hugging Face | `kernels/exprot_m16_loop/`, [Hugging Face](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6) |
 
 
@@ -139,9 +147,9 @@ programs and weights for the two models above are on Hugging Face:
   NPU attention needs `sched-fa-offload.patch`; `llama/wire_g6npu.sh` applies both). Full launcher: `llama/openclaw-llm.example`.
 - Any other GGUF (int4 tiles, [`xThr45hx/Tensor_G6-NPU-kernels`](https://huggingface.co/xThr45hx/Tensor_G6-NPU-kernels)):
   `OMP_WAIT_POLICY=passive GGML_CPU_TASKS_SMALL=2 G6NPU_ATTN=1 G6NPU_KERNELS=<dir>/Tensor_G6-NPU-kernels llama-server -m <model>.gguf
-  -t 4 -tb 4 -C 0x3c --cpu-strict 1 -fa on --no-repack`. The source GGUF can be any type with a dequantizer (Q8_0/F16 give
-  the best int4); `OMP_WAIT_POLICY=passive` matters: without it the idle CPU threads spin through every NPU call and the phone heats
-  as if the CPU did the work. Packed tiles go to `$HOME/.cache/g6npu` (`G6NPU_PACK_CACHE=<dir>`, `=0` off).
+  -t 1 -tb 4 -C 0x3c --cpu-strict 1 -fa on --no-repack`. The source GGUF can be any type with a dequantizer (Q8_0/F16 give
+  the best int4). Decode with `-t 1`: with more threads an idle OpenMP worker spins through every NPU call (~2 W) and the phone
+  heats as if the CPU did the work; `OMP_WAIT_POLICY=passive` still matters for the 4 prompt threads. Packed tiles go to `$HOME/.cache/g6npu` (`G6NPU_PACK_CACHE=<dir>`, `=0` off).
 - Bonsai-27B: `bonsai_npu <dir>/Bonsai-27B-Q1_0.gguf <dir>/Bonsai-27B-Tensor_G6 --chat -p "..."` (root).
 - Device access: root, or an app uid on the EdgeTPU allowlist (see above).
 
