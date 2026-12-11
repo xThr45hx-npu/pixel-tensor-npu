@@ -143,9 +143,10 @@ templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://hug
   Tachyon when the device cannot be opened. Termux app uid, SELinux enforcing, same binary, chained, greedy text identical to the
   direct path: Llama-3.2-1B Q8_0 **17.0 / 17.7 t/s** (direct with root ~23–24 t/s), Llama-3.2-3B **8.4 t/s** (direct 14.6).
   Each call costs ~0.9 ms more than on the direct path (the service round trip; NPU hardware time per chain call 1.64 ms), so
-  fewer calls per token pay off more here. Needs `/system/lib64` ahead of `/vendor/lib64` in `LD_LIBRARY_PATH`. The MoE
-  expert path (LFM2.5, `G6NPU_EXPERTS=rot`) is not wired for it yet: the backend stops with a message instead of running the
-  rotated experts wrongly on the CPU.
+  fewer calls per token pay off more here. Needs `/system/lib64` ahead of `/vendor/lib64` in `LD_LIBRARY_PATH`. LFM2.5-8B-A1B
+  (`G6NPU_EXPERTS=rot`) needs the looped expert program (one container per layer holds its 32 experts; the loop picks the
+  token's experts from the input): 7.6 t/s enforcing vs 17.2 t/s direct, text identical. It makes ~90 NPU calls per token (its
+  dense matmuls are one call each), so the round trip dominates there.
 
 Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 
@@ -168,7 +169,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | 2026-12-10 | chaining: one NPU call per Llama layer, the RMSNorm / SwiGLU glue on the NPU control core (command list in the tile program): 113 → 32 matmul calls/token, Llama-3.2-3B decode +44 % (7.1 → 10.2 t/s alternating runs), identical text | `kernels/tile4_cmd/`, `backends/ggml/ggml-g6npu.cpp` |
 | 2026-12-10 | lanes attention programs (6 inputs, batched ops; KV mirror one buffer per array per segment, per-head programs read offset windows): 9.3 ms/token less NPU attention on Llama-3.2-3B at ~1k context | `backends/ggml/ggml-g6npu-attn.inc`, `core/src/npu_g6.c` (`g6_view`) |
 | 2026-12-10 | chaining for hidden size 2048 (Llama-3.2-1B: 1024×2048 command-list tiles, 2048-point rotation in the glue ops): decode 27.5 / 32.0 vs 21.6 / 22.1 t/s unchained (alternating runs, on battery), identical text | `kernels/tile4_cmd/ops_v.c`, `backends/ggml/ggml-g6npu.cpp`, [Hugging Face](https://huggingface.co/xThr45hx/Tensor_G6-NPU-kernels) |
-| 2026-12-11 | Tachyon transport: the same programs through Google's Tachyon compute service, no root, no allowlist, SELinux enforcing (containers built from desc + p0/p1/p2, weights shared per container, automatic fallback from the direct path); Llama-3.2-1B 17–18 t/s, Llama-3.2-3B 8.4 t/s as a plain app uid, text identical to the direct path | `core/src/npu_g6_tachyon.inc` |
+| 2026-12-11 | Tachyon transport: the same programs through Google's Tachyon compute service, no root, no allowlist, SELinux enforcing (containers built from desc + p0/p1/p2, weights shared per container, automatic fallback from the direct path); Llama-3.2-1B 17–18 t/s, Llama-3.2-3B 8.4 t/s, LFM2.5-8B-A1B 7.6 t/s as a plain app uid, text identical to the direct path | `core/src/npu_g6_tachyon.inc` |
 | 2026-12-10 | tail chain (last layer + final norm + vocab head in one call: 29 matmul calls/token) and the attention mirror sync fast path (KV writes recorded by the backend, sentinel fallback to the full scan; 0.63 ms/token less at ~1k context, more at long context) | `backends/ggml/ggml-g6npu.cpp`, `ggml-g6npu-attn.inc` |
 | 2026-12-08 | LFM2.5 MoE: a token's 4 experts in one NPU call (looped expert program, 88 → 22 expert calls per token); compiled models published on Hugging Face | `kernels/exprot_m16_loop/`, [Hugging Face](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6) |
 

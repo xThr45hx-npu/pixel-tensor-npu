@@ -256,9 +256,6 @@ bool init_state() {
     { unsigned st = 0x7e57a11u; for (int i = 0; i < 2048; ++i) { st = st * 1664525u + 1013904223u; s.d1[i] = (st >> 31) ? -1.0f : 1.0f; } }
     const char * ex = getenv("G6NPU_EXPERTS");
     if (ex && !strcmp(ex, "rot") && !s.ex.dir.empty()) {
-        if (g6_transport(s.dev))   // the rotated experts are only right through the NPU program (CPU fallback = wrong output)
-            GGML_ABORT("g6npu: G6NPU_EXPERTS=rot is not supported on the Tachyon transport (no root) yet; run with root (direct path), "
-                       "or use a stock GGUF without G6NPU_EXPERTS (experts then run on the CPU)");
         s.ex.rmap = g6_rotmap_load(s.ex.map.c_str()); s.ex.prog = g6_load(s.dev, s.ex.dir.c_str());
         s.experts = s.ex.rmap && s.ex.prog;
         if (!s.experts) GGML_LOG_WARN("g6npu: expert template/map not loaded — experts stay on CPU\n");
@@ -268,6 +265,11 @@ bool init_state() {
             if (!s.ex_loop) GGML_LOG_WARN("g6npu: cannot load looped expert program %s — one call per expert\n", s.ex.loop_dir.c_str());
             if (const char * e = getenv("G6NPU_LOOP_N")) s.loop_n = std::max(1, std::min(LOOP_MAXN, atoi(e)));
         }
+        // Tachyon: a layer's experts must live in one container (the service copies weights at load, so per-call weight swaps
+        // need one container per buffer): only the looped program fits; the rotated experts are wrong on the CPU, so stop.
+        if (s.experts && !s.ex_loop && g6_transport(s.dev))
+            GGML_ABORT("g6npu: G6NPU_EXPERTS=rot on the Tachyon transport (no root) needs the looped expert program (manifest exloop, "
+                       "G6NPU_EXLOOP not 0)");
     }
     s.last_use = now_ms();
     s.idle = std::thread([] {
@@ -925,6 +927,9 @@ packed_moe * pack_moe(const ggml_tensor * gate, const ggml_tensor * up, const gg
         if (p->all) GGML_ASSERT(g6_in_size(s.ex_graph, 0) == LOOP_OS && g6_out_size(s.ex_graph, 0) == LOOP_OS && s.ex.M == 16);
         for (int i = 0; i < 8; ++i) { s.ex_in.push_back(g6_alloc(s.dev, ni)); s.ex_out.push_back(g6_alloc(s.dev, no)); }
         if (p->all) for (int i = 0; i < 4; ++i) { s.ex_in1.push_back(g6_alloc(s.dev, LOOP_XS)); s.ex_out1.push_back(g6_alloc(s.dev, LOOP_OS + LOOP_MAXN * LOOP_ROW)); }
+    }
+    if (p->all && g6_transport(s.dev)) {                             // Tachyon: this layer's container now, then drop our copy
+        GGML_ASSERT(g6_set_param(s.ex_graph, 1, p->all) == 0 && g6_release_host(s.dev, p->all) == 0 && "g6npu: expert container");
     }
     release_src(gate); release_src(up); release_src(down);
     s.t_pack += now_ms() - a; s.moe_cache[down->data] = p; G6LOG("packed %s: %d experts in %.0f ms\n", down->name, E, now_ms() - a);
