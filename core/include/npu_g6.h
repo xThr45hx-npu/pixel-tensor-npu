@@ -1,5 +1,8 @@
-// npu_g6.h — libnpu_g6: C ABI over the G6 NPU runtime (DarwinnApi2 in /vendor/lib64/libedgetpu_util.so), run as root.
-// Programs = beta-SDK split dirs (desc.bin + p0/p1/p2.bin, see santafe/split_program.py).
+// npu_g6.h — libnpu_g6: C ABI over the G6 NPU. Two transports, picked by g6_open: direct (DarwinnApi2 in
+// /vendor/lib64/libedgetpu_util.so; root or device access) or Tachyon (Google's Tachyon compute service through the public
+// libedgetpu_litert.so: a plain app uid, SELinux enforcing; ~0.5 ms more per call). G6_TRANSPORT=direct|tachyon forces one;
+// unset = direct, then Tachyon if the device cannot be opened. Tachyon needs /system/lib64 before /vendor/lib64 in LD_LIBRARY_PATH.
+// Programs = beta-SDK split dirs (desc.bin + p0/p1/p2.bin, see santafe/split_program.py), the same for both transports.
 #pragma once
 #include <stddef.h>
 #ifdef __cplusplus
@@ -8,8 +11,10 @@ extern "C" {
 typedef struct g6_dev g6_dev;
 typedef struct g6_prog g6_prog;
 typedef struct { void *host, *dev; size_t size; int fd; } g6_buf;
-g6_dev *g6_open(int power_state);                       // device + TPU/memory wake lock held
+g6_dev *g6_open(int power_state);                       // device + TPU/memory wake lock held (direct); Tachyon: service context
+int g6_transport(g6_dev *d);                            // 0 = direct, 1 = Tachyon
 g6_buf *g6_alloc(g6_dev *d, size_t size);               // dma-heap "system" buffer, imported + mapped to the NPU
+g6_buf *g6_alloc_wc(g6_dev *d, size_t size);            // same for a buffer the host only writes (never reads): uncached with Tachyon
 int g6_flush(g6_buf *b);                                // host writes -> device
 int g6_invalidate(g6_buf *b);                           // device writes -> host
 g6_prog *g6_load(g6_dev *d, const char *dir);           // desc + every pK.bin except p1 imported once, shared by bound graphs
@@ -31,6 +36,8 @@ void g6_view_free(g6_buf *v);
 void g6_buf_free(g6_buf *b);                            // Buffer_Free + unmap + close
 int g6_set_param(void *graph, int idx, g6_buf *b);      // DarwinnApi2_Graph_SetExternalParameter (idx 1 = weights)
 int g6_unbind(g6_dev *d, void *graph);                  // DarwinnApi2_VirtualDevice_UnregisterGraph
+int g6_release_host(g6_dev *d, g6_buf *b);              // weights buffer no longer needed except by graphs bound to it: Tachyon loads
+                                                        // their container(s) and frees b's memory (b->host = NULL); direct: no-op
 int g6_wake(g6_dev *d, int on);                         // re-acquire (1) / release (0) the wake lock taken by g6_open (G6_WL_TPU/G6_WL_MEM)
 // ---- weight packers (npu_g6_pack.c): p1 layouts of the template programs, byte-identical to the compiler
 #include <stdint.h>

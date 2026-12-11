@@ -159,7 +159,7 @@ bool init() {                                                // programs + I/O b
 }
 g6_buf * mask_buf(int tv, int b, bool zero) {                // [R, B] f32; zero = every position visible (allocated once)
     st & a = A(); g6_buf *& m = zero ? a.zero[tv][b] : a.mask[tv][b];
-    if (!m) { m = g6_alloc(S().dev, (size_t) (tv ? TB : 1) * PG * BK[b] * 4); GGML_ASSERT(m); memset(m->host, 0, m->size); g6_flush(m);
+    if (!m) { m = g6_alloc_wc(S().dev, (size_t) (tv ? TB : 1) * PG * BK[b] * 4); GGML_ASSERT(m); memset(m->host, 0, m->size); g6_flush(m);
               if (!zero) a.mrow[tv][b].assign((size_t) (tv ? TB : 1) * PG, BK[b]); }
     return m;
 }
@@ -167,7 +167,7 @@ seg * seg_new(const layer & L) {
     const pset & p = A().ps[L.set]; seg * s = new seg();
     for (int w = 0; w < 4; ++w) {
         const size_t hs = arr_bytes(w, BSEG, p);             // head stride (page multiple: BK * 4 bytes at least)
-        s->hm[w] = g6_alloc(S().dev, hs * L.kvh); GGML_ASSERT(s->hm[w] && "g6npu: KV mirror allocation failed");
+        s->hm[w] = g6_alloc_wc(S().dev, hs * L.kvh); GGML_ASSERT(s->hm[w] && "g6npu: KV mirror allocation failed");   // host-write-only: uncached with Tachyon
         memset(s->hm[w]->host, 0, s->hm[w]->size); g6_flush(s->hm[w]);
         for (int h = 0; h < L.kvh; ++h) { s->a[w][h] = g6_view(S().dev, s->hm[w], h * hs, hs); GGML_ASSERT(s->a[w][h] && "g6npu: KV mirror view failed");
                                           s->v[BSEG][w][h] = s->a[w][h]; }

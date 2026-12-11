@@ -256,6 +256,9 @@ bool init_state() {
     { unsigned st = 0x7e57a11u; for (int i = 0; i < 2048; ++i) { st = st * 1664525u + 1013904223u; s.d1[i] = (st >> 31) ? -1.0f : 1.0f; } }
     const char * ex = getenv("G6NPU_EXPERTS");
     if (ex && !strcmp(ex, "rot") && !s.ex.dir.empty()) {
+        if (g6_transport(s.dev))   // the rotated experts are only right through the NPU program (CPU fallback = wrong output)
+            GGML_ABORT("g6npu: G6NPU_EXPERTS=rot is not supported on the Tachyon transport (no root) yet; run with root (direct path), "
+                       "or use a stock GGUF without G6NPU_EXPERTS (experts then run on the CPU)");
         s.ex.rmap = g6_rotmap_load(s.ex.map.c_str()); s.ex.prog = g6_load(s.dev, s.ex.dir.c_str());
         s.experts = s.ex.rmap && s.ex.prog;
         if (!s.experts) GGML_LOG_WARN("g6npu: expert template/map not loaded — experts stay on CPU\n");
@@ -345,6 +348,7 @@ packed_fc * pack_tiled(const std::vector<const ggml_tensor *> & ws, int N, int K
         if (!g) GGML_ABORT("g6npu: bind %s failed for %s (too many NPU graphs registered?)", t.dir.c_str(), ws[0]->name);
         gs.push_back({t.rows, g, nullptr, nullptr});
     }
+    g6_release_host(s.dev, all);                                  // Tachyon: the service has its own copy now (direct: no-op)
     p->graphs.push_back(gs);
     for (const ggml_tensor * t : ws) release_src(t);
     s.t_pack += now_ms() - a; if (ws.size() == 1) s.fc_cache[ws[0]->data] = p;
@@ -511,6 +515,7 @@ packed_fc * pack_tiled4(const std::vector<const ggml_tensor *> & ws, int N, int 
         if (!g) GGML_ABORT("g6npu: bind %s failed for %s (too many NPU graphs registered?)", t.dir.c_str(), ws[0]->name);
         gs.push_back({2 * t.M, g, nullptr, nullptr});              // rows in hi/lo units like the int8 buckets (2 per token)
     }
+    g6_release_host(s.dev, all);                                  // Tachyon: the service has its own copy now (direct: no-op)
     p->graphs.push_back(gs);
     for (const ggml_tensor * t : ws) release_src(t);
     s.t_pack += now_ms() - a; if (ws.size() == 1) s.fc_cache[ws[0]->data] = p;
@@ -586,6 +591,7 @@ bool build_chain(int c) {
         if (!g) GGML_ABORT("g6npu: bind %s failed for chain %d (too many NPU graphs registered?)", t.dir.c_str(), c);
         gs.push_back({2 * t.M, g, nullptr, nullptr});
     }
+    g6_release_host(s.dev, buf);                                  // Tachyon: the service has its own copy now (direct: no-op)
     off = 0;
     for (int i = 0; i < 4; ++i) {
         auto * v = new packed_fc; v->N = pt[i].N; v->K = pt[i].K; v->slices = 1; v->nt = v->N; v->tiled = true; v->bits = 4; v->tk = TK;
@@ -629,6 +635,7 @@ packed_fc * pack_fc_multi(const std::vector<const ggml_tensor *> & ws) {
             if (!g) GGML_ABORT("g6npu: bind %s failed for %s (too many NPU graphs registered? lower G6NPU_MAX_SLICES or add a template for this shape)", t->dir.c_str(), w->name);
             gs.push_back({t->rows, g, g6_alloc(s.dev, g6_in_size(g, 0)), g6_alloc(s.dev, g6_out_size(g, 0))});
         }
+        g6_release_host(s.dev, b);                                // Tachyon: the service has its own copy now (direct: no-op)
         p->graphs.push_back(gs);
     }
     for (const ggml_tensor * t : ws) release_src(t);
