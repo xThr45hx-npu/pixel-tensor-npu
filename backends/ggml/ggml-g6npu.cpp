@@ -108,14 +108,14 @@ struct state {
     std::map<std::string, group> groups;                      // "L.attn" / "L.ffn"
     std::unordered_map<const void *, packed_moe *> moe_cache; // key: down_exps data pointer
     std::vector<float> scratch;
-    // chaining (manifest `tile4cmd`): per layer c one merged weight buffer [o_c | gate|up_c | down_c | q|k|v_{c+1}] on 1024x3072 tiles,
+    // chaining (manifest `tile4cmd`): per layer c one merged weight buffer [o_c | gate|up_c | down_c | q|k|v_{c+1}] on 1024xD tiles (D = hidden 2048 or 3072),
     // run in decode as ONE command list with the glue (RMSNorm, SwiGLU, rotations) on the NPU control core (kernels/tile4_cmd)
     std::vector<tpl_tile4> cmds;
     struct chain_t { bool tried = false, ok = false, tail = false; g6_buf * buf = nullptr; packed_fc * part[4] = {}; const ggml_tensor * w[7] = {};
-                     int H = 0, Kd = 0, Pd = 0, Qgu = 0, Qqkv = 0, Nqkv = 0; };
+                     int D = 0, H = 0, Kd = 0, Pd = 0, Qgu = 0, Qqkv = 0, Nqkv = 0; };
     std::map<int, chain_t> chains;
     std::unordered_map<std::string, const ggml_tensor *> wnames;    // weight name -> tensor (seen by supports_op)
-    g6_buf * ch_in0 = nullptr, * ch_in1 = nullptr, * ch_out = nullptr; int ch_H = 0; size_t ch_o[16] = {};
+    g6_buf * ch_in0 = nullptr, * ch_in1 = nullptr, * ch_out = nullptr; int ch_H = 0, ch_D = 0; size_t ch_o[16] = {};
     long n_chain = 0, n_tail = 0; double t_chain[3] = {0, 0, 0}, t_tail = 0;
     std::atomic<double> last_use{0};
     bool awake = true;
@@ -241,17 +241,17 @@ bool init_state() {
             ok.push_back(t);
         }
         s.tiles4 = ok;
-        std::vector<tpl_tile4> okc;                // command-list programs (chaining): 1024x3072, the same layout as the 3072 tile4 lines
+        std::vector<tpl_tile4> okc;                // command-list programs (chaining): 1024x2048 / 1024x3072, the same layouts as the tile4 lines
         for (auto & t : s.cmds) {
             t.prog = g6_load(s.dev, t.dir.c_str()); auto it = maps.find(t.map);
             t.i4 = it != maps.end() ? it->second : (maps[t.map] = g6_i4map_load(t.map.c_str()));
             t.tk = t.i4 ? g6_i4map_K(t.i4) : 0; t.mh = file_hash(t.map);
             bool clash = false; for (const auto & o : s.tiles4) if (o.tk == t.tk && o.mh != t.mh) clash = true;
-            if (!t.prog || !t.i4 || t.tk != 3072 || clash) { GGML_LOG_WARN("g6npu: command-list tile %s unusable — chaining off\n", t.dir.c_str()); okc.clear(); break; }
+            if (!t.prog || !t.i4 || (t.tk != 2048 && t.tk != 3072) || clash) { GGML_LOG_WARN("g6npu: command-list tile %s unusable — skipped\n", t.dir.c_str()); continue; }
             okc.push_back(t);
         }
-        bool m8 = false; for (const auto & t : okc) m8 |= t.M == 8;
-        s.cmds = m8 ? okc : std::vector<tpl_tile4>();
+        s.cmds.clear();                            // a width chains only with an M = 8 program (decode)
+        for (const auto & t : okc) { bool m8 = false; for (const auto & u : okc) m8 |= u.tk == t.tk && u.M == 8; if (m8) s.cmds.push_back(t); }
     }
     { unsigned st = 0x7e57a11u; for (int i = 0; i < 2048; ++i) { st = st * 1664525u + 1013904223u; s.d1[i] = (st >> 31) ? -1.0f : 1.0f; } }
     const char * ex = getenv("G6NPU_EXPERTS");
@@ -518,10 +518,10 @@ packed_fc * pack_tiled4(const std::vector<const ggml_tensor *> & ws, int N, int 
     return p;
 }
 // ---------------------------------------------------------------- chaining (manifest `tile4cmd`)
-// Chain c = [o_c | gate|up_c | down_c | q|k|v_{c+1}] packed back to back in ONE weight buffer on 1024x3072 tiles (down's K padded to a
-// multiple of 3072). Each part is a view (base offset) used by prefill (NOP-offset record + one grid) and by the decode command list
-// (run_chain: all four grids + RMSNorm/SwiGLU glue on the NPU control core in one call). Hidden size 3072 only (the glue ops'
-// rotation is one 3072-slice); G6NPU_CHAIN=0 turns it off.
+// Chain c = [o_c | gate|up_c | down_c | q|k|v_{c+1}] packed back to back in ONE weight buffer on 1024xD tiles, D = the hidden size
+// (2048 or 3072, with a tile4cmd program of that width; down's K padded to a multiple of D). Each part is a view (base offset) used by
+// prefill (NOP-offset record + one grid) and by the decode command list (run_chain: all four grids + RMSNorm/SwiGLU glue on the NPU
+// control core in one call; the glue ops' rotation is one D-slice). G6NPU_CHAIN=0 turns it off.
 bool chain_enabled() { static const bool off = getenv("G6NPU_CHAIN") && !strcmp(getenv("G6NPU_CHAIN"), "0"); return !off && !S().cmds.empty(); }
 const ggml_tensor * wname(int L, const char * role) {
     auto & m = S().wnames; auto it = m.find("blk." + std::to_string(L) + "." + role + ".weight"); return it == m.end() ? nullptr : it->second;
@@ -529,6 +529,20 @@ const ggml_tensor * wname(int L, const char * role) {
 int last_layer() {                                              // highest L with blk.L.attn_output among the weights seen
     int m = -1; for (const auto & kv : S().wnames) { int L; char r[64]; if (sscanf(kv.first.c_str(), "blk.%d.%63[^.].weight", &L, r) == 2 && !strcmp(r, "attn_output")) m = std::max(m, L); }
     return m;
+}
+// Hidden size the chains run at: the first dense layer seen with o [D, D], ffn_gate [D, *], ffn_down [*, D] and a tile4cmd program of
+// width D; 0 = none (yet). Gates the glue ops (supports_op), so models without such layers (MoE, hybrids) keep them on the CPU backend.
+int chain_width() {
+    state & s = S(); static int w = 0; static size_t seen = 0;
+    if (w || s.wnames.size() == seen) return w;
+    seen = s.wnames.size();
+    for (const auto & kv : s.wnames) {
+        int L; char r[64]; if (sscanf(kv.first.c_str(), "blk.%d.%63[^.].weight", &L, r) != 2 || strcmp(r, "attn_output")) continue;
+        const ggml_tensor * o = kv.second, * g = wname(L, "ffn_gate"), * dn = wname(L, "ffn_down"); const int D = (int) o->ne[0];
+        if (!g || !dn || o->ne[1] != D || g->ne[0] != D || dn->ne[1] != D) continue;
+        for (const auto & t : s.cmds) if (t.tk == D) { w = D; return w; }
+    }
+    return 0;
 }
 const ggml_tensor * head_weight() {                             // the vocab head: output.weight, or the tied token_embd.weight (TENSOR_DUPLICATED)
     auto & m = S().wnames; auto it = m.find("output.weight"); if (it != m.end()) return it->second;
@@ -545,14 +559,14 @@ int chain_part(const ggml_tensor * w0, int nmem, int & c) {   // which chain / p
     return -1;
 }
 bool build_chain(int c) {
-    state & s = S(); auto & ch = s.chains[c]; const double a = now_ms(); constexpr int T = 1024, TK = 3072, D = 3072;
+    state & s = S(); auto & ch = s.chains[c]; const double a = now_ms(); constexpr int T = 1024;
     static const bool tail_off = getenv("G6NPU_CHAIN_TAIL") && !strcmp(getenv("G6NPU_CHAIN_TAIL"), "0");
     const bool tail = c == last_layer();
     if (tail && tail_off) return false;
     const ggml_tensor * w[7] = { wname(c, "attn_output"), wname(c, "ffn_gate"), wname(c, "ffn_up"), wname(c, "ffn_down"),
                                  tail ? head_weight() : wname(c + 1, "attn_q"), tail ? nullptr : wname(c + 1, "attn_k"), tail ? nullptr : wname(c + 1, "attn_v") };
     for (int i = 0; i < (tail ? 5 : 7); ++i) if (!w[i]) return false;
-    const int H = (int) w[1]->ne[1];
+    const int H = (int) w[1]->ne[1], D = (int) w[0]->ne[0], TK = D;
     if (w[0]->ne[0] != D || w[0]->ne[1] != D || w[1]->ne[0] != D || w[2]->ne[0] != D || w[2]->ne[1] != H || w[3]->ne[0] != H || w[3]->ne[1] != D ||
         w[4]->ne[0] != D || (!tail && (w[5]->ne[0] != D || w[6]->ne[0] != D)) || H % 1024) return false;
     const tpl_tile4 * t3 = nullptr; for (const auto & t : s.cmds) if (t.tk == TK) { t3 = &t; break; }
@@ -567,6 +581,7 @@ bool build_chain(int c) {
     for (auto & q : pt) { hits += pack_t4_into(q.ws, q.N, q.K, TK, t3->i4, t3->mh, (char *) buf->host + off, tws, q.Q, q.P); off += (size_t) q.Q * q.P * tws; }
     g6_flush(buf); std::vector<fc_graph> gs;
     for (const auto & t : s.cmds) {
+        if (t.tk != TK) continue;
         void * g = g6_bind_buf(s.dev, t.prog, buf);
         if (!g) GGML_ABORT("g6npu: bind %s failed for chain %d (too many NPU graphs registered?)", t.dir.c_str(), c);
         gs.push_back({2 * t.M, g, nullptr, nullptr});
@@ -581,7 +596,7 @@ bool build_chain(int c) {
     s.fc_cache[w[0]->data] = ch.part[0]; s.fc_cache[w[3]->data] = ch.part[2]; if (tail) s.fc_cache[w[4]->data] = ch.part[3];
     for (int i = 0; i < 7; ++i) ch.w[i] = w[i];
     ch.tail = tail;
-    ch.buf = buf; ch.H = H; ch.Pd = pt[2].P; ch.Kd = pt[2].P * TK; ch.Qgu = pt[1].Q; ch.Qqkv = pt[3].Q; ch.Nqkv = pt[3].N;
+    ch.buf = buf; ch.D = D; ch.H = H; ch.Pd = pt[2].P; ch.Kd = pt[2].P * TK; ch.Qgu = pt[1].Q; ch.Qqkv = pt[3].Q; ch.Nqkv = pt[3].N;
     s.t_pack += now_ms() - a;
     G6LOG("chain %d: %s .. %s in one buffer (%zu tiles, %.0f MB, %d/4 parts from cache) in %.0f ms\n", c, w[0]->name, tail ? "vocab head (tail)" : ("q|k|v " + std::to_string(c + 1)).c_str(), tiles, tiles * tws / 1048576.0, hits, now_ms() - a);
     return true;
@@ -1017,17 +1032,18 @@ bool supports_moe_node(const ggml_tensor * op) {
 #include "ggml-g6npu-attn.inc"
 
 // ---------------------------------------------------------------- chained decode: glue ops + one command list per layer
-// One-token glue the scheduler places here when chaining is on (hidden 3072): ADD (residual), RMS_NORM, MUL by a *_norm weight,
+// One-token glue the scheduler places here when chaining is on (hidden = chain_width()): ADD (residual), RMS_NORM, MUL by a *_norm weight,
 // dense SWIGLU. Inside a chain they run on the NPU control core; anywhere else they run here on the CPU (glue_cpu).
 bool glue_ok(const ggml_tensor * op) {
     if (!chain_enabled() || op->type != GGML_TYPE_F32 || ggml_nrows(op) != 1 || !ggml_is_contiguous(op) || op->ne[0] % 1024) return false;
     const ggml_tensor * a = op->src[0], * b = op->src[1];
     if (!a || a->type != GGML_TYPE_F32 || !ggml_is_contiguous(a)) return false;
+    const int64_t D = chain_width(); if (!D) return false;
     switch (op->op) {
-        case GGML_OP_ADD: return op->ne[0] == 3072 && b && b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) && ggml_are_same_shape(a, b) && ggml_are_same_shape(a, op);
-        case GGML_OP_RMS_NORM: return op->ne[0] == 3072 && ggml_are_same_shape(a, op);
-        case GGML_OP_MUL: return op->ne[0] == 3072 && b && is_weight(b) && b->type == GGML_TYPE_F32 && ggml_nelements(b) == op->ne[0] && strstr(b->name, "_norm") && ggml_are_same_shape(a, op);
-        case GGML_OP_GET_ROWS: return op->ne[0] == 3072 && b && b->type == GGML_TYPE_I32 && ggml_nelements(b) == 1;   // last layer's output-row pick
+        case GGML_OP_ADD: return op->ne[0] == D && b && b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) && ggml_are_same_shape(a, b) && ggml_are_same_shape(a, op);
+        case GGML_OP_RMS_NORM: return op->ne[0] == D && ggml_are_same_shape(a, op);
+        case GGML_OP_MUL: return op->ne[0] == D && b && is_weight(b) && b->type == GGML_TYPE_F32 && ggml_nelements(b) == op->ne[0] && strstr(b->name, "_norm") && ggml_are_same_shape(a, op);
+        case GGML_OP_GET_ROWS: return op->ne[0] == D && b && b->type == GGML_TYPE_I32 && ggml_nelements(b) == 1;   // last layer's output-row pick
         case GGML_OP_GLU: return ggml_get_glu_op(op) == GGML_GLU_OP_SWIGLU && b && a->op == GGML_OP_MUL_MAT && b->op == GGML_OP_MUL_MAT &&
                                  b->type == GGML_TYPE_F32 && ggml_is_contiguous(b) && ggml_are_same_shape(a, b) && ggml_are_same_shape(a, op);
         default: return false;
@@ -1084,50 +1100,60 @@ bool run_chain(ggml_cgraph * cg, int i, std::vector<char> & done) {
         if (!ok) return false;
         used.push_back(j);
     }
-    if (!qn || !glue_ok(add1) || !glue_ok(add2) || !glue_ok(rms1) || !glue_ok(rms2) || res->ne[0] != 3072) return false;
+    if (!qn || !glue_ok(add1) || !glue_ok(add2) || !glue_ok(rms1) || !glue_ok(rms2) || res->ne[0] != ch.D) return false;
     const ggml_tensor * res_src = res;     // tail: the row picks are identities for one token (index 0 of a one-row tensor), checked here
     if (ch.tail) {
         for (const ggml_tensor * gr : { gro, grr }) if (*(const int32_t *) gr->src[1]->data != 0 || ggml_nrows(gr->src[0]) != 1) return false;
         res_src = grr->src[0];
     }
-    const double t0 = now_ms(); constexpr size_t KB = 1024; const int H = ch.H, Kd = ch.Kd;
-    // layouts (bytes). in0: records | X o's input (row 0 + 7 rows slack) | RES | ZB zero block | G1 | G2 | SG signs
-    const size_t X = 0x1000, RES = X + 96 * KB, ZB = RES + 40 * KB, G1 = ZB + 32 * KB, G2 = G1 + 12 * KB, SG = G2 + 12 * KB, IN0 = SG + 8 * KB;
+    const double t0 = now_ms(); constexpr size_t KB = 1024; const int H = ch.H, Kd = ch.Kd, D = ch.D, TK = D, QD = D / 1024;
+    // layouts (bytes; D = 3072 gives the original 3072-only layout). A grid's x rows are TK floats apart (row 0 used, rows 1..7 slack); its
+    // outputs / accumulators are 1024-float row-0 blocks 4 KB apart (+ 7 rows slack).
+    // in0: records | X o's input | RES | ZB zero block | G1 | G2 | SG signs
+    const size_t XR = (size_t) 8 * TK * 4, AR = (size_t) (QD - 1) * 4 * KB + 32 * KB;
+    const size_t X = 0x1000, RES = X + XR, ZB = RES + AR, G1 = ZB + 32 * KB, G2 = G1 + (size_t) D * 4, SG = G2 + (size_t) D * 4, IN0 = SG + 8 * KB;
     // out: R1 ffn_inp | XG rot(norm) | GU gate|up | XD rot(swiglu) | R2 l_out | XQ rot(norm) | QKV | PP partial sums
-    const size_t R1 = 0, XG = R1 + 40 * KB, GU = XG + 96 * KB, XD = GU + (size_t) (ch.Qgu - 1) * 4 * KB + 32 * KB,
-                 R2 = XD + (size_t) (Kd - 3072) * 4 + 96 * KB, XQ = R2 + 40 * KB, QKV = XQ + 96 * KB, PP = QKV + (size_t) (ch.Qqkv - 1) * 4 * KB + 32 * KB, OUT = PP + 64 * KB;
-    if (!s.ch_in0) { s.ch_in0 = g6_alloc(s.dev, IN0); GGML_ASSERT(s.ch_in0); memset(s.ch_in0->host, 0, IN0); memcpy((char *) s.ch_in0->host + SG, s.d1, sizeof s.d1); g6_flush(s.ch_in0); }
-    if (!s.ch_out || s.ch_out->size < OUT || s.ch_H != H) {     // XD's pad [H, Kd) must be zero: only this chain buffer ever holds it
+    const size_t R1 = 0, XG = R1 + AR, GU = XG + XR, XD = GU + (size_t) (ch.Qgu - 1) * 4 * KB + 32 * KB,
+                 R2 = XD + (size_t) (Kd - TK) * 4 + XR, XQ = R2 + AR, QKV = XQ + XR, PP = QKV + (size_t) (ch.Qqkv - 1) * 4 * KB + 32 * KB, OUT = PP + 64 * KB;
+    if (!s.ch_in0 || s.ch_in0->size < IN0 || s.ch_D != D) {
+        if (s.ch_in0) g6_buf_free(s.ch_in0);
+        s.ch_in0 = g6_alloc(s.dev, IN0); GGML_ASSERT(s.ch_in0); memset(s.ch_in0->host, 0, IN0); memcpy((char *) s.ch_in0->host + SG, s.d1, sizeof s.d1); g6_flush(s.ch_in0);
+    }
+    if (!s.ch_out || s.ch_out->size < OUT || s.ch_H != H || s.ch_D != D) {   // XD's pad [H, Kd) must be zero: only this chain buffer ever holds it
         if (s.ch_out) g6_buf_free(s.ch_out); s.ch_out = g6_alloc(s.dev, OUT); GGML_ASSERT(s.ch_out); memset(s.ch_out->host, 0, OUT); g6_flush(s.ch_out); s.ch_H = H;
     }
+    s.ch_D = D;
     void * g8 = nullptr; for (const auto & gg : ch.part[0]->graphs[0]) if (gg.rows == 16) g8 = gg.g;
     if (!g8) return false;
-    if (!s.ch_in1) { s.ch_in1 = g6_alloc(s.dev, (g6_in_size(g8, 1) + 4095) & ~(size_t) 4095); GGML_ASSERT(s.ch_in1); g6_flush(s.ch_in1); }
+    if (!s.ch_in1 || s.ch_in1->size < g6_in_size(g8, 1)) {
+        if (s.ch_in1) g6_buf_free(s.ch_in1);
+        s.ch_in1 = g6_alloc(s.dev, (g6_in_size(g8, 1) + 4095) & ~(size_t) 4095); GGML_ASSERT(s.ch_in1); g6_flush(s.ch_in1);
+    }
     char * in = (char *) s.ch_in0->host; char * ob = (char *) s.ch_out->host;
-    rot_slice((const float *) o->src[1]->data, 3072, 3072, (float *) (in + X)); cache_clean(in + X, 3072 * 4);
-    memcpy(in + RES, res_src->data, 3072 * 4); cache_clean(in + RES, 3072 * 4);
-    memcpy(in + G1, mul1->src[1]->data, 3072 * 4); memcpy(in + G2, mul2->src[1]->data, 3072 * 4); cache_clean(in + G1, 24 * KB);
+    rot_slice((const float *) o->src[1]->data, D, TK, (float *) (in + X)); cache_clean(in + X, (size_t) D * 4);
+    memcpy(in + RES, res_src->data, (size_t) D * 4); cache_clean(in + RES, (size_t) D * 4);
+    memcpy(in + G1, mul1->src[1]->data, (size_t) D * 4); memcpy(in + G2, mul2->src[1]->data, (size_t) D * 4); cache_clean(in + G1, (size_t) 2 * D * 4);
     const float e1 = op_eps(rms1), e2 = op_eps(rms2); uint32_t e1b, e2b; memcpy(&e1b, &e1, 4); memcpy(&e2b, &e2, 4);
-    const uint32_t tws = (uint32_t) ch.part[0]->tws, L4 = 4 * KB, PS = 32 * KB, XS = 12 * KB;
+    const uint32_t tws = (uint32_t) ch.part[0]->tws, L4 = 4 * KB, PS = 32 * KB, XS = (uint32_t) TK * 4, Dq = (uint32_t) QD, Du = (uint32_t) D, Tu = (uint32_t) TK;
     uint32_t * cb = (uint32_t *) in; crec * r = (crec *) (in + 0x40); memset(cb, 0, 0x40 + 7 * sizeof(crec)); cb[0] = 7;
-    r[0] = crec{ 3, 1, tws, 0, (uint32_t) X, XS, 0, (uint32_t) RES, L4, (uint32_t) R1, L4, (uint32_t) PP, PS, 0, 0, 0 };                     // o + res
-    r[1] = crec{ 1, 1, 0, 1, (uint32_t) R1, 0, 1, (uint32_t) XG, (uint32_t) G1, 0, 3072, e1b, (uint32_t) SG, 0, 0, 1 };                    // NORM_ROT
+    r[0] = crec{ Dq, 1, tws, 0, (uint32_t) X, XS, 0, (uint32_t) RES, L4, (uint32_t) R1, L4, (uint32_t) PP, PS, 0, 0, 0 };                     // o + res
+    r[1] = crec{ 1, 1, 0, 1, (uint32_t) R1, 0, 1, (uint32_t) XG, (uint32_t) G1, 0, Du, e1b, (uint32_t) SG, 0, Tu, 1 };                    // NORM_ROT
     r[2] = crec{ (uint32_t) ch.Qgu, 1, tws, 1, (uint32_t) XG, XS, 0, (uint32_t) ZB, 0, (uint32_t) GU, L4, (uint32_t) PP, PS, 0, 0, 0 };      // gate|up
-    r[3] = crec{ 1, 1, 0, 1, (uint32_t) GU, 0, 1, (uint32_t) XD, 0, (uint32_t) Kd, (uint32_t) H, 0, (uint32_t) SG, 0, 0, 2 };              // SWIGLU_ROT
-    r[4] = crec{ 3, (uint32_t) ch.Pd, tws, 1, (uint32_t) XD, XS, 1, (uint32_t) R1, L4, (uint32_t) R2, L4, (uint32_t) PP, PS, 0, 0, 0 };       // down + ffn_inp
-    r[5] = crec{ 1, 1, 0, 1, (uint32_t) R2, 0, 1, (uint32_t) XQ, (uint32_t) G2, 0, 3072, e2b, (uint32_t) SG, 0, 0, 1 };                    // NORM_ROT
+    r[3] = crec{ 1, 1, 0, 1, (uint32_t) GU, 0, 1, (uint32_t) XD, 0, (uint32_t) Kd, (uint32_t) H, 0, (uint32_t) SG, 0, Tu, 2 };              // SWIGLU_ROT
+    r[4] = crec{ Dq, (uint32_t) ch.Pd, tws, 1, (uint32_t) XD, XS, 1, (uint32_t) R1, L4, (uint32_t) R2, L4, (uint32_t) PP, PS, 0, 0, 0 };       // down + ffn_inp
+    r[5] = crec{ 1, 1, 0, 1, (uint32_t) R2, 0, 1, (uint32_t) XQ, (uint32_t) G2, 0, Du, e2b, (uint32_t) SG, 0, Tu, 1 };                    // NORM_ROT
     r[6] = crec{ (uint32_t) ch.Qqkv, 1, tws, 1, (uint32_t) XQ, XS, 0, (uint32_t) ZB, 0, (uint32_t) QKV, L4, (uint32_t) PP, PS, 0, 0, 0 };    // q|k|v
     cache_clean(cb, 0x40 + 7 * sizeof(crec)); cache_dsb();
     g6_buf * ins[2] = { s.ch_in0, s.ch_in1 }; const double t1 = now_ms();
     void * rq = g6_submit(s.dev, g8, ins, 2, &s.ch_out, 1); GGML_ASSERT(rq); s.n_calls++; GGML_ASSERT(g6_wait(rq) == 0);
     const double t2 = now_ms();
-    cache_inval(ob + R1, 3072 * 4); cache_inval(ob + R2, 3072 * 4); cache_inval(ob + QKV, (size_t) ch.Nqkv * 4); cache_dsb();
-    memcpy(add1->data, ob + R1, 3072 * 4); memcpy(add2->data, ob + R2, 3072 * 4);
+    cache_inval(ob + R1, (size_t) D * 4); cache_inval(ob + R2, (size_t) D * 4); cache_inval(ob + QKV, (size_t) ch.Nqkv * 4); cache_dsb();
+    memcpy(add1->data, ob + R1, (size_t) D * 4); memcpy(add2->data, ob + R2, (size_t) D * 4);
     {   // the c+1 attention norm in the natural basis (k/v read it from the group cache check; rms2's value for any other reader)
         const float * r2 = (const float *) (ob + R2); const float * g2 = (const float *) mul2->src[1]->data; double ss = 0;
-        for (int k = 0; k < 3072; ++k) ss += (double) r2[k] * r2[k];
-        const float kk = 1.0f / sqrtf((float) (ss / 3072) + e2); float * yr = (float *) rms2->data, * ym = (float *) mul2->data;
-        for (int k = 0; k < 3072; ++k) { yr[k] = r2[k] * kk; ym[k] = yr[k] * g2[k]; }
+        for (int k = 0; k < D; ++k) ss += (double) r2[k] * r2[k];
+        const float kk = 1.0f / sqrtf((float) (ss / D) + e2); float * yr = (float *) rms2->data, * ym = (float *) mul2->data;
+        for (int k = 0; k < D; ++k) { yr[k] = r2[k] * kk; ym[k] = yr[k] * g2[k]; }
     }
     if (ch.tail) memcpy(qn->data, ob + QKV, (size_t) ch.Nqkv * 4);                 // logits
     else {
@@ -1135,7 +1161,7 @@ bool run_chain(ggml_cgraph * cg, int i, std::vector<char> & done) {
         if ((int) g.w.size() < 3) g.w.resize(3, nullptr);
         g.w[0] = W[4]; g.w[1] = W[5]; g.w[2] = W[6];
         if (!g.p) { g.tried = true; g.p = ch.part[3]; g.off = { 0, (int) W[4]->ne[1], (int) (W[4]->ne[1] + W[5]->ne[1]) }; g.ntot = ch.Nqkv; }
-        g.x.assign((const float *) mul2->data, (const float *) mul2->data + 3072); g.M = 1;
+        g.x.assign((const float *) mul2->data, (const float *) mul2->data + D); g.M = 1;
         g.y.assign((const float *) (ob + QKV), (const float *) (ob + QKV) + ch.Nqkv); g.served = 1u;
         memcpy(qn->data, g.y.data(), (size_t) W[4]->ne[1] * 4);
     }

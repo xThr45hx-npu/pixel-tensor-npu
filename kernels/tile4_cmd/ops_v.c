@@ -30,6 +30,13 @@ static void wht1024(float *x) {
       __riscv_vse32_v_f32m8(x + i + j, __riscv_vfadd_vv_f32m8(a, b, vl), vl); __riscv_vse32_v_f32m8(x + i + h + j, __riscv_vfsub_vv_f32m8(a, b, vl), vl);
       j += (int)vl; }
 }
+// second half of a 2048-point WHT: butterfly across the two (already transformed) 1024 halves
+static void cross1024(float *x) {
+  for (int i = 0; i < 1024; ) { size_t vl = __riscv_vsetvl_e32m8(1024 - i);
+    vfloat32m8_t a = __riscv_vle32_v_f32m8(x + i, vl), b = __riscv_vle32_v_f32m8(x + 1024 + i, vl);
+    __riscv_vse32_v_f32m8(x + i, __riscv_vfadd_vv_f32m8(a, b, vl), vl); __riscv_vse32_v_f32m8(x + 1024 + i, __riscv_vfsub_vv_f32m8(a, b, vl), vl);
+    i += (int)vl; }
+}
 static vfloat32m2_t vexp(vfloat32m2_t x, size_t vl) {   // expf, |rel err| ~1e-7 on [-87, 88]; below -87 -> ~0 (LMUL 2: no spills)
   x = __riscv_vfmax_vf_f32m2(__riscv_vfmin_vf_f32m2(x, 88.f, vl), -87.f, vl);
   vint32m2_t n = __riscv_vfcvt_x_f_v_i32m2(__riscv_vfmul_vf_f32m2(x, 1.44269504f, vl), vl);   // round to nearest
@@ -46,17 +53,20 @@ static vfloat32m2_t vexp(vfloat32m2_t x, size_t vl) {   // expf, |rel err| ~1e-7
   return __riscv_vfmul_vv_f32m2(p, __riscv_vreinterpret_v_i32m2_f32m2(e), vl);
 }
 static inline unsigned long cyc(void) { unsigned long c; __asm__ volatile("csrr %0, cycle" : "=r"(c)); return c; }
-// type 1 NORM_ROT: dst = rot(gamma * src / rms(src)), src = sel(xsel)+xoff [os = 3072 floats], dst = sel(asel)+aoff,
-//   gamma = in0+aqs, signs d1 = in0+pps (2048 floats), eps = bits of ppoff. rot = the backend's rot_slice for TK 3072:
-//   per 1024 block b: WHT(x * d1[b & 1024 ..]) / 32.
-// type 2 SWIGLU_ROT: dst = rot per 3072-slice of [silu(g) * u, zero pad], g = src[0..os), u = src[os..2*os), ooff = padded length
-//   (multiple of 3072, >= os); dst[os..ooff) must already be zero (pad blocks that are entirely zero are skipped).
+// Rotation = the backend's rot_slice for the tile width TK = a14 (0 = 3072): TK 3072 per 1024 block b: WHT(x * d1[(b % TK) & 1024 ..]) / 32;
+//   TK 2048 per 2048 slice: WHT2048(x * d1[0..2048)) / sqrt(2048) = the two 1024 halves, then a butterfly across them.
+// type 1 NORM_ROT: dst = rot(gamma * src / rms(src)), src = sel(xsel)+xoff [os floats = the hidden size, one TK slice], dst = sel(asel)+aoff,
+//   gamma = in0+aqs, signs d1 = in0+pps (2048 floats), eps = bits of ppoff.
+// type 2 SWIGLU_ROT: dst = rot per TK-slice of [silu(g) * u, zero pad], g = src[0..os), u = src[os..2*os), ooff = padded length
+//   (multiple of TK, >= os); dst[os..ooff) must already be zero (zero pad blocks are not transformed: WHT of zero is zero; with TK 2048
+//   a half-filled last slice's pad block gets the butterfly's copy of the filled half).
 // type 3 NOP: nothing (the loop still adds the record's ws to the p1 slot: a matrix inside a merged weight buffer is addressed by
 //   a leading NOP whose ws is its byte offset).
 void ops_run(struct rec *r, char *in0, char *out) {
   if (r->type == 3) return;
   float *src = ptr(r->xsel, r->xoff, in0, out), *dst = ptr(r->asel, r->aoff, in0, out), *d1 = (float *)(in0 + r->pps);
   const unsigned long c0 = cyc(); const int n = (int)r->os; flush(d1, 2048 * 4);
+  const int tk = r->a14 ? (int)r->a14 : 3072; const float sc = tk == 2048 ? 0.0220970869f : 0.03125f;
   if (r->type == 1) {
     float *g = (float *)(in0 + r->aqs); union { u32 i; float f; } e; e.i = r->ppoff;
     flush(src, (u64)n * 4); flush(g, (u64)n * 4);
@@ -64,17 +74,17 @@ void ops_run(struct rec *r, char *in0, char *out) {
     for (int i = 0; i < n; ) { size_t vl = __riscv_vsetvl_e32m8(n - i); vfloat32m8_t v = __riscv_vle32_v_f32m8(src + i, vl);
       acc = __riscv_vfmacc_vv_f32m8_tu(acc, v, v, vl); i += (int)vl; }
     float ss = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m8_f32m1(acc, __riscv_vfmv_v_f_f32m1(0.f, 1), vm));
-    const float k = 0.03125f / __builtin_sqrtf(ss / n + e.f);
-    for (int b = 0; b < n; b += 1024) { const float *d = d1 + (b & 1024);
+    const float k = sc / __builtin_sqrtf(ss / n + e.f);
+    for (int b = 0; b < n; b += 1024) { const float *d = d1 + ((b % tk) & 1024);
       for (int i = 0; i < 1024; ) { size_t vl = __riscv_vsetvl_e32m8(1024 - i);
         vfloat32m8_t v = __riscv_vfmul_vv_f32m8(__riscv_vle32_v_f32m8(src + b + i, vl), __riscv_vle32_v_f32m8(g + b + i, vl), vl);
         v = __riscv_vfmul_vv_f32m8(__riscv_vfmul_vf_f32m8(v, k, vl), __riscv_vle32_v_f32m8(d + i, vl), vl);
         __riscv_vse32_v_f32m8(dst + b + i, v, vl); i += (int)vl; }
-      wht1024(dst + b); }
+      wht1024(dst + b); if (tk == 2048 && (b % 2048) == 1024) cross1024(dst + b - 1024); }
     flush(dst, (u64)n * 4);
   } else if (r->type == 2) {
     const int tot = (int)r->ooff; flush(src, (u64)n * 8);
-    for (int b = 0; b < n; b += 1024) { const float *d = d1 + ((b % 3072) & 1024);
+    for (int b = 0; b < n; b += 1024) { const float *d = d1 + ((b % tk) & 1024);
       for (int i = 0; i < 1024; ) { size_t vl = __riscv_vsetvl_e32m2(1024 - i);
         vfloat32m2_t gv = __riscv_vle32_v_f32m2(src + b + i, vl), uv = __riscv_vle32_v_f32m2(src + n + b + i, vl);
         vfloat32m2_t den = __riscv_vfadd_vf_f32m2(vexp(__riscv_vfneg_v_f32m2(gv, vl), vl), 1.f, vl);
@@ -82,9 +92,12 @@ void ops_run(struct rec *r, char *in0, char *out) {
         q = __riscv_vfmul_vv_f32m2(q, __riscv_vfnmsac_vv_f32m2(__riscv_vfmv_v_f_f32m2(2.f, vl), den, q, vl), vl);
         q = __riscv_vfmul_vv_f32m2(q, __riscv_vfnmsac_vv_f32m2(__riscv_vfmv_v_f_f32m2(2.f, vl), den, q, vl), vl);
         vfloat32m2_t v = __riscv_vfmul_vv_f32m2(__riscv_vfmul_vv_f32m2(gv, uv, vl), q, vl);
-        v = __riscv_vfmul_vv_f32m2(__riscv_vfmul_vf_f32m2(v, 0.03125f, vl), __riscv_vle32_v_f32m2(d + i, vl), vl);
+        v = __riscv_vfmul_vv_f32m2(__riscv_vfmul_vf_f32m2(v, sc, vl), __riscv_vle32_v_f32m2(d + i, vl), vl);
         __riscv_vse32_v_f32m2(dst + b + i, v, vl); i += (int)vl; }
-      wht1024(dst + b); }
+      wht1024(dst + b); if (tk == 2048 && (b % 2048) == 1024) cross1024(dst + b - 1024); }
+    if (tk == 2048 && n % 2048) {                     // last slice half filled: [a, 0] -> [a, a]
+      float *a = dst + n - 1024;
+      for (int i = 0; i < 1024; ) { size_t vl = __riscv_vsetvl_e32m8(1024 - i); __riscv_vse32_v_f32m8(a + 1024 + i, __riscv_vle32_v_f32m8(a + i, vl), vl); i += (int)vl; } }
     flush(dst, (u64)tot * 4);
   }
   if (r->a13) { unsigned long *t = (unsigned long *)(out + r->a13); t[0] = cyc() - c0; t[1] = 0x43594331u; flush(t, 16); }
