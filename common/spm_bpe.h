@@ -11,6 +11,8 @@ int spm_encode(const spm *s, const char *text, int len, int32_t *ids, int max_id
 int spm_bos(const spm *s);
 int spm_eos(const spm *s);
 int spm_size(const spm *s);
+int spm_decode(const spm *s, int id, char *out, int cap);   // the text a token stands for (U+2581 -> ' ', <0xNN> -> byte,
+                                                            // control tokens -> ""); returns its length
 void spm_free(spm *s);
 #ifdef __cplusplus
 }

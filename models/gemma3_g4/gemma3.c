@@ -1,0 +1,265 @@
+// gemma3 — Gemma 3 1B chat on the Tensor G4 NPU, from the G4 AOT .litertlm of litert-community/Gemma3-1B-IT-Tensor-NPU.
+//
+// The bundle holds three tflites: the TPU one (prefill_128 and decode, each a single edgetpu op, run by libnpu_g4),
+// the embedder (an int8 lookup table) and the helpers (RoPE, masks, KV-cache update). The helpers are a few lines of
+// arithmetic, done here on the CPU; the tokenizer is common/spm_bpe.c (hf2spm.py makes its model from the bundle).
+//
+// Prefill runs the prompt but its last token 128 at a time; decode runs one token and returns the logits. Both read
+// the same KV cache buffers (52 = 26 layers x K, V; K is [4096][256], V [256][4096]) and return the new tokens' K/V
+// rows, which are written into the cache here.
+//
+// usage: gemma3 MODEL.litertlm TOKENIZER.spm [-p PROMPT] [-n MAX_TOKENS] [-t TEMP] [-k TOP_K] [-s SEED] [-v]
+//        without -p: chat, one user turn per line of stdin
+#include "g4_tflite.h"
+#include "spm_bpe.h"
+
+#include <fcntl.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define CTX 4096        // KV cache positions
+#define BLK 128         // prefill block
+#define WINDOW 512      // local (sliding-window) attention span
+#define MASKED -100.f   // what the helpers put in blocked mask entries
+#define DIM 1152
+#define HEAD 256
+
+enum { EMB, MASK_G, MASK_L, COS, SIN, LCOS, LSIN, LOGITS, NROLE };
+static const char *const role_name[NROLE] = {"embeddings", "mask_global", "mask_local", "pos_emb_cos", "pos_emb_sin",
+                                              "pos_emb_local_cos", "pos_emb_local_sin", "logits"};
+typedef struct {
+  g4_model *m; const g4_info *info;
+  g4_buf *in[G4_MAX_IO], *out[G4_MAX_IO];
+  float *io[NROLE];                       // inputs/outputs by role
+  g4_buf *rb[NROLE];
+  float *slice_k[64], *slice_v[64];       // per layer
+  g4_buf *sb[128]; int nsb;               // the K/V slice outputs
+} prog;
+
+static g4_dev *D;
+static g4_buf *KC[64], *VC[64];           // KV cache per layer
+static int L;                             // layers
+static prog P[2];                         // prefill, decode
+static const int8_t *emb_q; static const float *emb_s; static int vocab;
+static double inv_g[HEAD / 2], inv_l[HEAD / 2];
+static int verbose;
+
+static const char *strip(const char *n, const char *pfx) { size_t k = strlen(pfx); return strncmp(n, pfx, k) ? n : n + k; }
+
+// map a program's tensors: KV cache inputs onto the shared buffers, the rest by role or layer
+static int bind(prog *p, const char *pfx) {
+  const g4_info *I = p->info;
+  for (int k = 0; k < I->nin; k++) {
+    const char *n = strip(I->in[k].name, pfx); int l;
+    if (sscanf(n, "kv_cache_k_%d", &l) == 1 || sscanf(n, "kv_cache_v_%d", &l) == 1) {
+      if (l < 0 || l >= 64) return -1;
+      g4_buf **c = n[9] == 'k' ? &KC[l] : &VC[l];
+      if (!*c && !(*c = g4_alloc(D, I->in[k].size))) return -1;
+      if (l >= L) L = l + 1;
+      p->in[k] = *c; continue;
+    }
+    if (!(p->in[k] = g4_alloc(D, I->in[k].size))) return -1;
+    for (int r = 0; r < NROLE; r++) if (!strcmp(n, role_name[r])) { p->io[r] = p->in[k]->host; p->rb[r] = p->in[k]; }
+  }
+  for (int k = 0; k < I->nout; k++) {
+    if (!(p->out[k] = g4_alloc(D, I->out[k].size))) return -1;
+    char n[64]; snprintf(n, sizeof n, "%s", strip(I->out[k].name, pfx));
+    char *o = strstr(n, "_output"); if (o) *o = 0;
+    int l;
+    if (sscanf(n, "kv_slice_k_%d", &l) == 1 && l < 64) p->slice_k[l] = p->out[k]->host;
+    else if (sscanf(n, "kv_slice_v_%d", &l) == 1 && l < 64) p->slice_v[l] = p->out[k]->host;
+    else for (int r = 0; r < NROLE; r++) if (!strcmp(n, role_name[r])) { p->io[r] = p->out[k]->host; p->rb[r] = p->out[k]; }
+    if (strncmp(n, "kv_slice_", 9) == 0 && p->nsb < 128) p->sb[p->nsb++] = p->out[k];
+  }
+  for (int r = 0; r < LOGITS; r++) if (!p->io[r]) { fprintf(stderr, "%s: no %s input\n", pfx, role_name[r]); return -1; }
+  return 0;
+}
+
+static void embed(float *dst, int tok) {
+  const int8_t *q = emb_q + (size_t)tok * DIM; float s = emb_s[tok] * sqrtf((float)DIM);
+  for (int i = 0; i < DIM; i++) dst[i] = q[i] * s;
+}
+
+static void rope(prog *p, int row, int pos) {
+  float *c = p->io[COS] + row * HEAD, *s = p->io[SIN] + row * HEAD, *lc = p->io[LCOS] + row * HEAD, *ls = p->io[LSIN] + row * HEAD;
+  for (int i = 0; i < HEAD / 2; i++) {
+    double a = pos * inv_g[i], b = pos * inv_l[i];
+    c[i] = c[i + HEAD / 2] = (float)cos(a); s[i] = s[i + HEAD / 2] = (float)sin(a);
+    lc[i] = lc[i + HEAD / 2] = (float)cos(b); ls[i] = ls[i + HEAD / 2] = (float)sin(b);
+  }
+}
+
+// mask rows for the queries at POS..POS+N-1 (WIDTH = CTX + block): the cache before POS, and the block causally
+static void mask(prog *p, int pos, int n, int rows) {
+  int w = CTX + rows;
+  for (int r = 0; r < rows; r++) {
+    float *g = p->io[MASK_G] + (size_t)r * w, *l = p->io[MASK_L] + (size_t)r * w; int q = pos + r, lo = q - (WINDOW - 1);
+    for (int j = 0; j < CTX; j++) { g[j] = j < pos ? 0.f : MASKED; l[j] = j < pos && j >= lo ? 0.f : MASKED; }
+    for (int j = 0; j < rows; j++) g[CTX + j] = l[CTX + j] = r < n && j <= r ? 0.f : MASKED;
+  }
+}
+
+// write the K/V rows of the block's first N tokens (block width ROWS) into the cache at POS
+static void cache_update(prog *p, int pos, int n, int rows) {
+  for (int l = 0; l < L; l++) {
+    if (!p->slice_k[l] || !p->slice_v[l]) continue;
+    float *k = KC[l]->host, *v = VC[l]->host;
+    memcpy(k + (size_t)pos * HEAD, p->slice_k[l], sizeof(float) * HEAD * n);
+    g4_flush_range(KC[l], sizeof(float) * (size_t)pos * HEAD, sizeof(float) * HEAD * n);
+    for (int d = 0; d < HEAD; d++) {
+      for (int i = 0; i < n; i++) v[(size_t)d * CTX + pos + i] = p->slice_v[l][d * rows + i];
+      g4_flush_range(VC[l], sizeof(float) * ((size_t)d * CTX + pos), sizeof(float) * n);
+    }
+  }
+}
+
+// Where the NPU does not snoop the CPU's caches (the vendor driver's cached dma-bufs), what the CPU wrote must be
+// cleaned out to memory before a run and what the NPU wrote invalidated before the CPU reads it.
+static double t_tpu;
+static int run(prog *p) {
+  for (int r = 0; r < LOGITS; r++) g4_flush(p->rb[r]);
+  double t0 = g4_now_ms(); int r = g4_run(D, p->m, p->in, p->out); t_tpu += g4_now_ms() - t0;
+  for (int i = 0; i < p->nsb; i++) g4_invalidate(p->sb[i]);
+  if (p->rb[LOGITS]) g4_invalidate(p->rb[LOGITS]);
+  if (r) { fprintf(stderr, "run: %s\n", g4_last_error(D)); return -1; }
+  return 0;
+}
+
+static double t_pre, t_dec; static int n_pre, n_dec;
+
+// feed TOK[0..N-1] at *POS; the last one through decode. Returns the logits for what follows.
+static const float *feed(const int32_t *tok, int n, int *pos) {
+  double t0 = g4_now_ms();
+  for (int done = 0; done < n - 1; ) {
+    int k = n - 1 - done; if (k > BLK) k = BLK;
+    prog *p = &P[0];
+    for (int i = 0; i < BLK; i++) { embed(p->io[EMB] + (size_t)i * DIM, i < k ? tok[done + i] : 0); rope(p, i, *pos + i); }
+    mask(p, *pos, k, BLK);
+    if (run(p)) return NULL;
+    cache_update(p, *pos, k, BLK);
+    *pos += k; done += k;
+  }
+  double t1 = g4_now_ms(); if (n > 1) { t_pre += t1 - t0; n_pre += n - 1; }
+  prog *p = &P[1];
+  embed(p->io[EMB], tok[n - 1]); rope(p, 0, *pos); mask(p, *pos, 1, 1);
+  if (run(p)) return NULL;
+  cache_update(p, *pos, 1, 1);
+  ++*pos;
+  if (n > 1) t_pre += g4_now_ms() - t1; else { t_dec += g4_now_ms() - t1; n_dec++; }
+  return p->io[LOGITS];
+}
+
+static float temp; static int topk = 40;
+static int sample(const float *lg) {
+  int best = 0;
+  if (temp <= 0) { for (int i = 1; i < vocab; i++) if (lg[i] > lg[best]) best = i; return best; }
+  static int idx[1024]; static float val[1024]; int k = topk < 1 ? 1 : topk > 1024 ? 1024 : topk, n = 0;
+  for (int i = 0; i < vocab; i++) {   // keep the top K, smallest last
+    float x = lg[i]; if (n == k && x <= val[n - 1]) continue;
+    int j = n < k ? n++ : n - 1; while (j > 0 && val[j - 1] < x) { val[j] = val[j - 1]; idx[j] = idx[j - 1]; j--; }
+    val[j] = x; idx[j] = i;
+  }
+  double sum = 0, pr[1024]; for (int i = 0; i < n; i++) sum += pr[i] = exp((val[i] - val[0]) / temp);
+  double r = drand48() * sum; for (int i = 0; i < n; i++) if ((r -= pr[i]) <= 0) return idx[i];
+  return idx[n - 1];
+}
+
+// the TFL3 FlatBuffers in the bundle; the TPU one is the one whose subgraphs are single edgetpu ops
+static const uint8_t *find_tflite(const uint8_t *f, size_t n, int want_tpu, size_t *size) {
+  for (size_t o = 0; o + 8 < n; o += 16) {
+    if (memcmp(f + o + 4, "TFL3", 4)) continue;
+    size_t sz = g4_tfl_size(f + o, n - o); if (!sz) continue;
+    static g4_tfl_prog tp[4]; g4_tfl_tensor t;
+    int tpu = g4_tfl_programs(f + o, sz, 0, tp, 4) > 0;
+    if (want_tpu ? tpu : !g4_tfl_find_const(f + o, sz, 0, 9, 2, &t) && t.shape[1] == DIM) { *size = sz; return f + o; }
+  }
+  return NULL;
+}
+
+int main(int argc, char **argv) {
+  if (argc < 3) {
+    fprintf(stderr, "usage: %s MODEL.litertlm TOKENIZER.spm [-p PROMPT] [-n MAX] [-t TEMP] [-k TOP_K] [-s SEED] [-v]\n", argv[0]);
+    return 2;
+  }
+  const char *prompt = NULL; int max_new = 1024; long seed = 0;
+  for (int a = 3; a < argc; a++) {
+    if (!strcmp(argv[a], "-v")) verbose = 1;
+    else if (a + 1 < argc && !strcmp(argv[a], "-p")) prompt = argv[++a];
+    else if (a + 1 < argc && !strcmp(argv[a], "-n")) max_new = atoi(argv[++a]);
+    else if (a + 1 < argc && !strcmp(argv[a], "-t")) temp = (float)atof(argv[++a]);
+    else if (a + 1 < argc && !strcmp(argv[a], "-k")) topk = atoi(argv[++a]);
+    else if (a + 1 < argc && !strcmp(argv[a], "-s")) seed = atol(argv[++a]);
+  }
+  srand48(seed ? seed : (long)g4_now_ms());
+
+  spm *sp = spm_load(argv[2]); if (!sp) return 1;
+  int fd = open(argv[1], O_RDONLY); struct stat st;
+  if (fd < 0 || fstat(fd, &st)) { perror(argv[1]); return 1; }
+  const uint8_t *f = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+  if (f == MAP_FAILED) { perror("mmap"); return 1; }
+  double t0 = g4_now_ms();
+
+  size_t esz, tsz; const uint8_t *et = find_tflite(f, st.st_size, 0, &esz), *tt = find_tflite(f, st.st_size, 1, &tsz);
+  g4_tfl_tensor E;
+  if (!et || !tt || g4_tfl_find_const(et, esz, 0, 9, 2, &E) || E.nscale != E.shape[0]) { fprintf(stderr, "not a Gemma 3 G4 bundle\n"); return 1; }
+  emb_q = E.data; emb_s = E.scale; vocab = E.shape[0];
+  madvise((void *)E.data, E.size, MADV_WILLNEED);
+
+  // The top power levels, as Google's Gemma runtime asks for: at libnpu_g4's defaults, {3, 1} and 3, the firmware asks
+  // for less bandwidth and decode runs at a quarter of the speed. Raised together; the environment still overrides.
+  setenv("G4_WL_TPU", "6", 0); setenv("G4_WL_MEM", "6", 0); setenv("G4_PSTATE", "6", 0);
+  if (!(D = g4_open())) { fprintf(stderr, "open TPU failed\n"); return 1; }
+  g4_buf *all = g4_alloc_param(D, tsz); if (!all) { fprintf(stderr, "alloc %zu: %s\n", tsz, g4_last_error(D)); return 1; }
+  memcpy(all->host, tt, tsz);
+  g4_flush(all);
+  g4_tfl_prog tp[4]; int np = g4_tfl_programs(all->host, tsz, all->va, tp, 4);
+  for (int i = 0; i < np; i++) {
+    g4_model *m = g4_load_ext(D, tp[i].dgc, tp[i].ndgc, tp[i].ext_va, tp[i].n_ext);
+    if (!m) { fprintf(stderr, "%s: load: %s\n", tp[i].name, g4_last_error(D)); return 1; }
+    const g4_info *I = g4_model_info(m);
+    int dec = strncmp(I->in[0].name, "decode_", 7) == 0;
+    P[dec].m = m; P[dec].info = I;
+    if (bind(&P[dec], dec ? "decode_" : "prefill_128_")) { fprintf(stderr, "%s: bind failed\n", tp[i].name); return 1; }
+  }
+  if (!P[0].m || !P[1].m || !P[1].io[LOGITS]) { fprintf(stderr, "bundle lacks prefill/decode\n"); return 1; }
+  for (int i = 0; i < HEAD / 2; i++) { inv_g[i] = pow(1e6, -2.0 * i / HEAD); inv_l[i] = pow(1e4, -2.0 * i / HEAD); }
+  if (verbose) fprintf(stderr, "loaded: %d layers, vocab %d, %.0f ms\n", L, vocab, g4_now_ms() - t0);
+
+  int bos = spm_bos(sp), eos = spm_eos(sp), eot = -1;
+  { int32_t t[4]; if (spm_encode(sp, "<end_of_turn>", 13, t, 4) == 1) eot = t[0]; }
+  static int32_t tok[CTX + 8]; static char line[1 << 16], text[1 << 17];
+  int pos = 0, pending = -1;
+  for (int turn = 0; ; turn++) {
+    if (prompt) { if (turn) break; snprintf(line, sizeof line, "%s", prompt); }
+    else { fputs("> ", stderr); if (!fgets(line, sizeof line, stdin)) break; line[strcspn(line, "\n")] = 0; if (!*line) continue; }
+    int n = 0;
+    if (!pos) tok[n++] = bos;
+    if (pending >= 0) tok[n++] = pending;
+    snprintf(text, sizeof text, "%s<start_of_turn>user\n%s<end_of_turn>\n<start_of_turn>model\n", pos ? "\n" : "", line);
+    int k = spm_encode(sp, text, (int)strlen(text), tok + n, CTX - n);
+    if (pos + n + k >= CTX) { fprintf(stderr, "context full\n"); break; }
+    n += k;
+    double ts = g4_now_ms(), tf = 0; t_pre = t_dec = t_tpu = 0; n_pre = n_dec = 0;
+    const float *lg = feed(tok, n, &pos); if (!lg) return 1;
+    int out = 0; pending = -1;
+    for (; out < max_new; out++) {
+      int t = sample(lg);
+      if (!out) tf = g4_now_ms() - ts;
+      if (t == eot || t == eos) { pending = t; break; }
+      char s[64]; int sl = spm_decode(sp, t, s, sizeof s); fwrite(s, 1, sl, stdout); fflush(stdout);
+      if (pos >= CTX - 1) break;
+      if (!(lg = feed(&t, 1, &pos))) return 1;
+    }
+    fputc('\n', stdout); fflush(stdout);
+    if (verbose)
+      fprintf(stderr, "[prompt %d tok, first token %.0f ms (%.1f tok/s prefill) | %d tok, %.2f tok/s decode | ctx %d | TPU %.0f ms]\n", n, tf,
+              n_pre ? n_pre * 1000.0 / t_pre : 0, out, n_dec ? n_dec * 1000.0 / t_dec : 0, pos, t_tpu);
+  }
+  g4_close(D); spm_free(sp);
+  return 0;
+}

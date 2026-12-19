@@ -129,4 +129,15 @@ int spm_encode(const spm *m, const char *text, int tlen, int32_t *ids, int max_i
 int spm_bos(const spm *m) { return m->bos; }
 int spm_eos(const spm *m) { return m->eos; }
 int spm_size(const spm *m) { return m->n; }
+int spm_decode(const spm *m, int id, char *out, int cap) {
+  if (id < 0 || id >= m->n || cap < 1) return 0;
+  const piece *pc = &m->p[id]; int n = 0;
+  if (pc->type == T_CONTROL || pc->type == T_UNKNOWN || pc->type == T_UNUSED) return 0;
+  if (pc->type == T_BYTE) { out[0] = (char)strtol((const char *)pc->s + 3, NULL, 16); return 1; }
+  for (int i = 0; i < pc->len && n < cap; ) {
+    if (m->escape_ws && i + 3 <= pc->len && pc->s[i] == 0xE2 && pc->s[i + 1] == 0x96 && pc->s[i + 2] == 0x81) { out[n++] = ' '; i += 3; }
+    else out[n++] = (char)pc->s[i++];
+  }
+  return n;
+}
 void spm_free(spm *m) { if (!m) return; free(m->raw); free(m->p); free(m->ht); free(m->tr); free(m); }

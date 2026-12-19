@@ -133,6 +133,12 @@ templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://hug
   commands, own descriptors; outputs and descriptors byte-identical to Google's library), plus a llama.cpp backend that
   runs LFM2.5-8B-A1B with every matmul and attention on the NPU: ~11.4 tok/s flat decode, 112–142 tok/s prompts, KLD
   below stock Q4_0, and 2.5× the CPU's throughput over a sustained 4,000-token run without throttling.
+- **Gemma 3 1B chat from the Tensor G4 AOT build** (`models/gemma3_g4`): runs the prefill/decode programs of
+  `Gemma3-1B-IT_int4hadamard_aot_ekv4096_G4.litertlm`, the G4 AOT build from
+  [litert-community/Gemma3-1B-IT-Tensor-NPU](https://huggingface.co/litert-community/Gemma3-1B-IT-Tensor-NPU) (by xThr45hx), through `libnpu_g4`, with the embedder, RoPE, masks and KV-cache
+  update in C and `common/spm_bpe.c` as the tokenizer. Faster than Google's own stack on the same phone: 19.4 tok/s decode and
+  626 tok/s prefill on stock Android (21.2–21.6 / 625–640 on mainline Linux, `G4_ACCEL`) vs 16.35 / 539 for Google's LiteRT-LM
+  v0.17 CLI.
 - **EmbeddingGemma-300M** straight from its DGC0 program (`models/embeddinggemma`): output bit-identical to LiteRT,
   C OpenAI `/v1/embeddings` server with a C SentencePiece tokenizer (1,680/1,680 lines identical to sentencepiece).
 - **LiteRT compiler plugin** (`backends/litert_plugin`) that serves precompiled programs to unchanged LiteRT apps.
