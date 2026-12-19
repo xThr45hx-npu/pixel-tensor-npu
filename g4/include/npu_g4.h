@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 #define G4_MAX_IO 64
-#define G4_MAX_SEG 64
+#define G4_MAX_SEG 1024
 
 typedef struct g4_dev g4_dev;
 typedef struct g4_model g4_model;
@@ -18,6 +18,8 @@ typedef struct { void *host; size_t size, len; uint64_t va; int fd; } g4_buf;   
 
 // ---- device
 g4_dev *g4_open(void);                         // group + eventfds + cluster scratch + wake lock (VII seq 0..2)
+// With -DG4_ACCEL: the mainline DRM accel driver (/dev/accel/accel0); buffers are GEM objects, write-combined to the
+// CPU (g4_flush / g4_invalidate are no-ops), g4_buf.fd holds the GEM handle.
 void g4_close(g4_dev *d);
 uint32_t g4_fw_version(g4_dev *d, int i);      // _IOR 0x1b words (G4 2026-11: 1 0 2 3)
 
@@ -26,11 +28,13 @@ g4_buf *g4_alloc(g4_dev *d, size_t size);      // I/O buffer (MAP flags 0xc)
 g4_buf *g4_alloc_uncached(g4_dev *d, size_t size);   // I/O buffer, uncached heap: CPU-written data, no flush needed
 void g4_buf_free(g4_dev *d, g4_buf *b);
 void g4_flush(g4_buf *b);                      // CPU writes -> device  (DMA_BUF_SYNC END|WRITE after a START)
+void g4_flush_range(g4_buf *b, size_t off, size_t len);   // g4_flush for [off, off + len) only (cache lines, no syscall)
 void g4_invalidate(g4_buf *b);                 // device writes -> CPU  (DMA_BUF_SYNC START|READ)
 
 // ---- models
 typedef struct { char name[64]; uint32_t size; uint32_t layer_off; } g4_tensor;
-typedef struct { uint32_t index; uint64_t off, size; int scratch; char name[64]; } g4_seg;   // file segment (inst/params, storage 5)
+typedef struct { uint32_t index; uint64_t off, size; int scratch, external; char name[64]; } g4_seg;
+                                                 // external: storage-5 data kept outside the DGC0 (g4_parse_ext)   // file segment (inst/params, storage 5)
                                                  // or runtime scratch (storage 3: allocated + mapped by the loader)
 typedef struct {
   size_t wrapper;                 // bytes of cache wrapper before the DGC0 FlatBuffer (stripped on load)
@@ -43,9 +47,15 @@ typedef struct {
   g4_seg seg[G4_MAX_SEG];
 } g4_info;
 int g4_parse(const void *dgc, size_t n, g4_info *info, char *err, size_t errlen);   // 0 ok
+// As g4_parse, for a DGC0 descriptor whose storage-5 segments live elsewhere (compiled tflite: one const input tensor
+// each, in segment order): those segments are marked external instead of failing the parse.
+int g4_parse_ext(const void *dgc, size_t n, g4_info *info, char *err, size_t errlen);
 
 g4_model *g4_load(g4_dev *d, const void *dgc, size_t n);    // parse, map, VII LOAD (type 3) -> graph token
 g4_model *g4_load_file(g4_dev *d, const char *path);
+// Load a descriptor parsed with g4_parse_ext: ext_va[k] is the TPU address of the k-th external segment's data, which the
+// caller keeps mapped (one buffer can serve several models, e.g. weights shared by prefill and decode).
+g4_model *g4_load_ext(g4_dev *d, const void *dgc, size_t n, const uint64_t *ext_va, int n_ext);
 g4_buf *g4_alloc_param(g4_dev *d, size_t size);               // params buffer mapped like program memory
 g4_model *g4_load_view(g4_dev *d, const g4_model *base, const g4_buf *params);   // share base's program, params from `params`
                                                              // (one VII load, no copy); unload with g4_unload
