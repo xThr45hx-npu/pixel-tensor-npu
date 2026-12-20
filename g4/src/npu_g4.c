@@ -486,15 +486,33 @@ static int vii(g4_dev *d, g4_buf *desc, size_t dlen, uint8_t prio, uint8_t qos, 
   return vii_wait(d, (uint64_t)s);
 }
 
+#ifdef G4_ACCEL
+// The accel node whose driver is @name: the numbers follow probe order, so ask each
+static int accel_find(const char *name) {
+  for (int i = 0; i < 64; i++) {
+    char path[32], drv[16] = {0};
+    snprintf(path, sizeof path, "/dev/accel/accel%d", i);
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) { if (errno == ENOENT) break; continue; }
+    struct drm_version v = { .name = drv, .name_len = sizeof drv - 1 };
+    if (!ioctl(fd, DRM_IOCTL_VERSION, &v) && !strcmp(drv, name)) return fd;
+    close(fd);
+  }
+  errno = ENODEV;
+  return -1;
+}
+#endif
+
 g4_dev *g4_open(void) {
   g4_dev *d = calloc(1, sizeof *d); if (!d) return NULL;
   d->fd = d->efd0 = d->efd1 = -1; d->scratch[0].fd = d->scratch[1].fd = d->desc.fd = -1; for (int i = 0; i < G4_RING; i++) d->ring[i].fd = -1;
   const char *to = getenv("G4_TIMEOUT_MS"); d->timeout_ms = to ? atoi(to) : 5000;
 #ifdef G4_ACCEL
   uint8_t t[512]; size_t n;
-  const char *node = getenv("G4_ACCEL_NODE"); if (!node) node = "/dev/accel/accel0";
-  d->fd = open(node, O_RDWR | O_CLOEXEC);   // opening makes us a firmware client and keeps the TPU up
-  if (d->fd < 0) { fprintf(stderr, "libnpu_g4: open %s: %s\n", node, strerror(errno)); free(d); return NULL; }
+  // opening makes us a firmware client and keeps the TPU up
+  const char *node = getenv("G4_ACCEL_NODE");
+  d->fd = node ? open(node, O_RDWR | O_CLOEXEC) : accel_find("edgetpu");
+  if (d->fd < 0) { fprintf(stderr, "libnpu_g4: open %s: %s\n", node ? node : "edgetpu accel node", strerror(errno)); free(d); return NULL; }
   for (int i = 0; i < 2; i++) if (buf_init(d, &d->scratch[i], 0x80000, 4, 0)) goto fail;
   if (buf_init(d, &d->desc, 4096, 0, 0xffffffffu)) goto fail;
 #else
