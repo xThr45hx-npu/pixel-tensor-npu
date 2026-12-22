@@ -11,10 +11,8 @@
 #include <fcntl.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-heap.h>
-#ifdef G4_ACCEL
 #include <drm/drm.h>
 #include <drm/edgetpu_accel.h>
-#endif
 #include <poll.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -314,6 +312,7 @@ static int parse(const void *dgc, size_t n, g4_info *info, char *err, size_t err
 #define EDGETPU_SET_EVENTFD ED_IOW(0x05, 8)
 #define EDGETPU_CREATE_GROUP ED_IOW(0x06, 20)
 #define EDGETPU_FINALIZE_GROUP ED_IO(0x08)
+#define EDGETPU_MAP_CPU_NONACCESSIBLE (1u << 3)   // MAP flag: the address may be above 4 GB
 #define EDGETPU_MAP_DMABUF ED_IOWR(0x11, 40)
 #define EDGETPU_UNMAP_DMABUF ED_IOW(0x12, 40)
 #define EDGETPU_ACQUIRE_WAKELOCK ED_IO(0x1a)
@@ -323,8 +322,19 @@ static int parse(const void *dgc, size_t n, g4_info *info, char *err, size_t err
 struct map_dmabuf { uint64_t offset, size, device_address; int32_t dmabuf_fd; uint32_t flags, die_index, pad; };
 struct vii_resp { uint64_t seq; uint16_t code; int8_t cluster; uint8_t rsvd; uint32_t client_id; uint64_t retval; };
 
+// One kernel driver for the NPU. g4_open picks it at run time; everything above this table is the same on all of them.
+struct g4_transport {
+  int cached;                     // buffers are CPU-cached dma-bufs that need syncing; else flush / invalidate do nothing
+  int (*open)(g4_dev *d);         // d->fd is open: 0 = ready for commands, scratch and desc buffers allocated
+  int (*buf_init)(g4_dev *d, g4_buf *b, size_t size, uint32_t flags, uint32_t die, int uncached);
+  void (*buf_fini)(g4_dev *d, g4_buf *b);
+  int64_t (*send)(g4_dev *d, uint64_t desc_va, size_t dlen, uint8_t prio, uint8_t qos, uint8_t cl, uint8_t b12, int nofence);
+  int (*wait)(g4_dev *d, uint64_t seq);
+};
+
 #define G4_RING 64                // in-flight async commands (one 4 KB descriptor buffer each)
 struct g4_dev {
+  const struct g4_transport *tr;
   int fd, efd0, efd1; uint64_t seq, retval; int timeout_ms;
   uint32_t fw[4];
   g4_buf scratch[2], desc;
@@ -346,12 +356,15 @@ const char *g4_last_error(const g4_dev *d) { return d->err; }
 uint64_t g4_last_retval(const g4_dev *d) { return d->retval; }
 uint32_t g4_fw_version(g4_dev *d, int i) { return (i >= 0 && i < 4) ? d->fw[i] : 0; }
 
-#ifndef G4_ACCEL
-static void bsync(g4_buf *b, uint64_t fl) { struct dma_buf_sync s = { fl }; ioctl(b->fd, DMA_BUF_IOCTL_SYNC, &s); }
+static void bsync(g4_buf *b, uint64_t fl) {
+  if (!b->tr->cached) return;
+  struct dma_buf_sync s = { fl }; ioctl(b->fd, DMA_BUF_IOCTL_SYNC, &s);
+}
 void g4_flush(g4_buf *b) { bsync(b, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE); bsync(b, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE); }
 // Clean just the lines written to the point of coherency, as the dma-buf sync above does for the whole buffer; Linux lets
 // user space issue DC CVAC and read CTR_EL0 on arm64. Anything else falls back to the whole-buffer sync.
 void g4_flush_range(g4_buf *b, size_t off, size_t len) {
+  if (!b->tr->cached) return;
 #if defined(__aarch64__)
   uint64_t ctr; __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
   uintptr_t line = (uintptr_t)4 << ((ctr >> 16) & 0xf), p = ((uintptr_t)b->host + off) & ~(line - 1), e = (uintptr_t)b->host + off + len;
@@ -363,10 +376,19 @@ void g4_flush_range(g4_buf *b, size_t off, size_t len) {
 }
 void g4_invalidate(g4_buf *b) { bsync(b, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ); bsync(b, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ); }
 
-static int buf_init_heap(g4_dev *d, g4_buf *b, size_t size, uint32_t flags, uint32_t die, const char *heap);
-static int buf_init(g4_dev *d, g4_buf *b, size_t size, uint32_t flags, uint32_t die) { return buf_init_heap(d, b, size, flags, die, "/dev/dma_heap/system"); }
-static int buf_init_heap(g4_dev *d, g4_buf *b, size_t size, uint32_t flags, uint32_t die, const char *heap) {
-  memset(b, 0, sizeof *b); b->fd = -1;
+static int buf_init(g4_dev *d, g4_buf *b, size_t size, uint32_t flags, uint32_t die) { return d->tr->buf_init(d, b, size, flags, die, 0); }
+static void buf_fini(g4_dev *d, g4_buf *b) { if (b->fd >= 0 && b->host) d->tr->buf_fini(d, b); }
+static void put(g4_buf *b, const void *src, size_t n) {
+  bsync(b, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+  memcpy(b->host, src, n); if (n < b->len) memset((uint8_t *)b->host + n, 0, b->len - n);
+  bsync(b, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+}
+static uint32_t pow2(size_t n) { uint32_t p = 64; while (p < n) p <<= 1; return p; }
+
+// ---- vendor driver (/dev/edgetpu, stock Android): dma-heap buffers, VII command / response ioctls
+static int vendor_buf_init(g4_dev *d, g4_buf *b, size_t size, uint32_t flags, uint32_t die, int uncached) {
+  const char *heap = uncached ? "/dev/dma_heap/system-uncached" : "/dev/dma_heap/system";
+  memset(b, 0, sizeof *b); b->fd = -1; b->tr = d->tr;
   size_t len = (size + 4095) & ~(size_t)4095; if (!len) len = 4096;
   int h = open(heap, O_RDONLY | O_CLOEXEC); if (h < 0) { seterr(d, "%s: %s", heap, strerror(errno)); return -1; }
   struct dma_heap_allocation_data a = { .len = len, .fd_flags = O_RDWR | O_CLOEXEC };
@@ -382,82 +404,15 @@ static int buf_init_heap(g4_dev *d, g4_buf *b, size_t size, uint32_t flags, uint
   }
   b->va = m.device_address; return 0;
 }
-static void buf_fini(g4_dev *d, g4_buf *b) {
-  if (b->fd < 0 || !b->host) return;
+static void vendor_buf_fini(g4_dev *d, g4_buf *b) {
   struct map_dmabuf m = { .size = b->len, .device_address = b->va, .dmabuf_fd = b->fd };
   if (d && d->fd >= 0) ioctl(d->fd, EDGETPU_UNMAP_DMABUF, &m);   // best effort; fd close also tears the mapping down
   munmap(b->host, b->len); close(b->fd); b->host = NULL; b->fd = -1;
 }
-#else
-static void bsync(g4_buf *b, uint64_t fl);
-#endif /* !G4_ACCEL */
-static void put(g4_buf *b, const void *src, size_t n) {
-  bsync(b, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
-  memcpy(b->host, src, n); if (n < b->len) memset((uint8_t *)b->host + n, 0, b->len - n);
-  bsync(b, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
-}
-static uint32_t pow2(size_t n) { uint32_t p = 64; while (p < n) p <<= 1; return p; }
-
-#ifdef G4_ACCEL
-// ---- mainline DRM accel transport: GEM buffers (write-combined to the CPU, so no cache maintenance) and the
-// submit/wait ioctls. The kernel sets each command's sequence number and client ID; the rest is passed through.
-static void bsync(g4_buf *b, uint64_t fl) { (void)b; (void)fl; }
-void g4_flush(g4_buf *b) { (void)b; }
-void g4_flush_range(g4_buf *b, size_t off, size_t len) { (void)b; (void)off; (void)len; }
-void g4_invalidate(g4_buf *b) { (void)b; }
-static int buf_init_heap(g4_dev *d, g4_buf *b, size_t size, uint32_t flags, uint32_t die, const char *heap) {
-  (void)flags; (void)die; (void)heap;
-  memset(b, 0, sizeof *b); b->fd = -1;
-  size_t len = (size + 4095) & ~(size_t)4095; if (!len) len = 4096;
-  struct drm_edgetpu_create_bo c = { .size = len };
-  if (ioctl(d->fd, DRM_IOCTL_EDGETPU_CREATE_BO, &c)) { seterr(d, "CREATE_BO %zu: %s", len, strerror(errno)); return -1; }
-  b->host = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, d->fd, (off_t)c.offset);
-  if (b->host == MAP_FAILED) {
-    struct drm_gem_close gc = { .handle = c.handle };
-    b->host = NULL; seterr(d, "mmap BO: %s", strerror(errno)); ioctl(d->fd, DRM_IOCTL_GEM_CLOSE, &gc); return -1;
-  }
-  b->fd = (int)c.handle; b->size = size; b->len = len; b->va = c.dma_address;
-  return 0;
-}
-static int buf_init(g4_dev *d, g4_buf *b, size_t size, uint32_t flags, uint32_t die) { return buf_init_heap(d, b, size, flags, die, NULL); }
-static void buf_fini(g4_dev *d, g4_buf *b) {
-  if (b->fd < 0 || !b->host) return;
-  munmap(b->host, b->len);
-  if (d && d->fd >= 0) { struct drm_gem_close gc = { .handle = (uint32_t)b->fd }; ioctl(d->fd, DRM_IOCTL_GEM_CLOSE, &gc); }
-  b->host = NULL; b->fd = -1;
-}
-static int vii_wait(g4_dev *d, uint64_t seq);
-static int64_t vii_send(g4_dev *d, uint64_t desc_va, size_t dlen, uint8_t prio, uint8_t qos, uint8_t cl, uint8_t b12, int nofence) {
-  struct drm_edgetpu_submit s = { 0 }; uint8_t *c = s.command; uint64_t seq = d->seq++; uint32_t dsz = pow2(dlen);
-  c[10] = prio; c[12] = b12; memcpy(c + 16, &desc_va, 8); memcpy(c + 24, &dsz, 4);
-  if (nofence) memset(c + 32, 0xff, 8);
-  c[44] = qos; c[45] = cl;
-  const int k = (int)(seq % G4_RESP);
-  if (ioctl(d->fd, DRM_IOCTL_EDGETPU_SUBMIT, &s)) { seterr(d, "SUBMIT seq %llu: %s", (unsigned long long)seq, strerror(errno)); return -1; }
-  d->r_done[k] = 0; d->r_seq[k] = seq; d->r_job[k] = s.job_id;
-  return (int64_t)seq;
-}
-static int vii_wait(g4_dev *d, uint64_t seq) {
-  const int k = (int)(seq % G4_RESP);
-  if (!(d->r_done[k] && d->r_seq[k] == seq)) {
-    if (d->r_seq[k] != seq) { seterr(d, "VII seq %llu: no longer tracked", (unsigned long long)seq); return -1; }
-    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
-    struct drm_edgetpu_wait w = { .job_id = d->r_job[k],
-                                  .timeout_ns = (int64_t)t.tv_sec * 1000000000 + t.tv_nsec + (int64_t)d->timeout_ms * 1000000 };
-    int rc; while ((rc = ioctl(d->fd, DRM_IOCTL_EDGETPU_WAIT, &w)) && errno == EINTR) {}
-    if (rc) { seterr(d, "VII seq %llu: WAIT: %s", (unsigned long long)seq, strerror(errno)); return -1; }
-    d->r_done[k] = 1; d->r_code[k] = w.code; d->r_retval[k] = w.retval;
-  }
-  d->retval = d->r_retval[k];
-  if (d->r_code[k]) { seterr(d, "VII seq %llu: firmware code 0x%x retval 0x%llx", (unsigned long long)seq, d->r_code[k], (unsigned long long)d->r_retval[k]); return -1; }
-  return 0;
-}
-#else
-
 // VII commands: send (returns seq), then wait for that seq's response. Responses can arrive for other in-flight seqs (async
 // submissions); they are recorded by slot so any order of waits works.
-static int vii_wait(g4_dev *d, uint64_t seq);
-static int64_t vii_send(g4_dev *d, uint64_t desc_va, size_t dlen, uint8_t prio, uint8_t qos, uint8_t cl, uint8_t b12, int nofence) {
+static int vendor_wait(g4_dev *d, uint64_t seq);
+static int64_t vendor_send(g4_dev *d, uint64_t desc_va, size_t dlen, uint8_t prio, uint8_t qos, uint8_t cl, uint8_t b12, int nofence) {
   uint8_t c[80] = { 0 }; uint64_t seq = d->seq++; uint32_t dsz = pow2(dlen);
   memcpy(c, &seq, 8); c[10] = prio; c[12] = b12; memcpy(c + 16, &desc_va, 8); memcpy(c + 24, &dsz, 4);
   if (nofence) memset(c + 32, 0xff, 8);
@@ -467,14 +422,14 @@ static int64_t vii_send(g4_dev *d, uint64_t desc_va, size_t dlen, uint8_t prio, 
     if (errno == EBUSY && d->ninfl) {                   // firmware queue full: wait for the oldest queued command, retry
       int o = 0; for (int i = 1; i < d->ninfl; i++) if (d->inflight[i] < d->inflight[o]) o = i;
       uint64_t s = d->inflight[o]; d->inflight[o] = d->inflight[--d->ninfl]; d->n_busy++;
-      if (vii_wait(d, s)) return -1;
+      if (vendor_wait(d, s)) return -1;
       continue;
     }
     seterr(d, "VII_COMMAND seq %llu: %s", (unsigned long long)seq, strerror(errno)); return -1;
   }
   return (int64_t)seq;
 }
-static int vii_wait(g4_dev *d, uint64_t seq) {
+static int vendor_wait(g4_dev *d, uint64_t seq) {
   const int k = (int)(seq % G4_RESP); double t0 = g4_now_ms();
   for (;;) {
     if (d->r_done[k] && d->r_seq[k] == seq) {          // completion stays recorded until the slot is reused: waiting twice is fine
@@ -497,65 +452,136 @@ static int vii_wait(g4_dev *d, uint64_t seq) {
     if (g4_now_ms() - t0 > d->timeout_ms) { seterr(d, "VII seq %llu: no response in %d ms", (unsigned long long)seq, d->timeout_ms); return -1; }
   }
 }
-#endif /* G4_ACCEL */
+static int vendor_open(g4_dev *d) {
+  uint8_t grp[20] = { 0x0c, 0, 0, 0, 0x06, 0, 0, 0, 0x30, 0, 0, 0, 0x18, 0, 0, 0, 0x58, 0, 0, 0 };   // cmdq 12, respq 6, 48 B, 24 B
+  d->efd0 = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); d->efd1 = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  int32_t ev0[2] = { 0, d->efd0 }, ev1[2] = { 1, d->efd1 };
+  if (ioctl(d->fd, EDGETPU_CREATE_GROUP, grp)) { seterr(d, "CREATE_GROUP: %s", strerror(errno)); return -1; }
+  if (ioctl(d->fd, EDGETPU_SET_EVENTFD, ev0)) { seterr(d, "SET_EVENTFD 0: %s", strerror(errno)); return -1; }
+  if (ioctl(d->fd, EDGETPU_FINALIZE_GROUP)) { seterr(d, "_IO 0x08: %s", strerror(errno)); return -1; }
+  if (ioctl(d->fd, EDGETPU_SET_EVENTFD, ev1)) { seterr(d, "SET_EVENTFD 1: %s", strerror(errno)); return -1; }
+  for (int i = 0; i < 2; i++) if (buf_init(d, &d->scratch[i], 0x80000, 4, 0)) return -1;
+  if (ioctl(d->fd, EDGETPU_ACQUIRE_WAKELOCK)) { seterr(d, "_IO 0x1a (wake lock): %s", strerror(errno)); return -1; }
+  if (ioctl(d->fd, EDGETPU_FW_VERSION, d->fw)) memset(d->fw, 0, sizeof d->fw);
+  return buf_init(d, &d->desc, 4096, 0, 0xffffffffu);
+}
+static const struct g4_transport vendor_transport = {
+  .cached = 1, .open = vendor_open, .buf_init = vendor_buf_init, .buf_fini = vendor_buf_fini,
+  .send = vendor_send, .wait = vendor_wait,
+};
+// ---- mainline DRM accel driver (/dev/accel/accel*): GEM buffers (write-combined to the CPU, so no cache maintenance) and the
+// submit/wait ioctls. The kernel sets each command's sequence number and client ID; the rest is passed through.
+static int accel_buf_init(g4_dev *d, g4_buf *b, size_t size, uint32_t flags, uint32_t die, int uncached) {
+  (void)die; (void)uncached;
+  memset(b, 0, sizeof *b); b->fd = -1; b->tr = d->tr;
+  size_t len = (size + 4095) & ~(size_t)4095; if (!len) len = 4096;
+  // I/O buffers may sit above 4 GB, which leaves the 32-bit window to programs. Kernels without the flag refuse it.
+  struct drm_edgetpu_create_bo c = { .size = len, .flags = (flags & EDGETPU_MAP_CPU_NONACCESSIBLE) ? DRM_EDGETPU_BO_HIGH : 0 };
+  int rc = ioctl(d->fd, DRM_IOCTL_EDGETPU_CREATE_BO, &c);
+  if (rc && errno == EINVAL && c.flags) { c.flags = 0; rc = ioctl(d->fd, DRM_IOCTL_EDGETPU_CREATE_BO, &c); }
+  if (rc) { seterr(d, "CREATE_BO %zu: %s", len, strerror(errno)); return -1; }
+  b->host = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, d->fd, (off_t)c.offset);
+  if (b->host == MAP_FAILED) {
+    struct drm_gem_close gc = { .handle = c.handle };
+    b->host = NULL; seterr(d, "mmap BO: %s", strerror(errno)); ioctl(d->fd, DRM_IOCTL_GEM_CLOSE, &gc); return -1;
+  }
+  b->fd = (int)c.handle; b->size = size; b->len = len; b->va = c.dma_address;
+  return 0;
+}
+static void accel_buf_fini(g4_dev *d, g4_buf *b) {
+  munmap(b->host, b->len);
+  if (d && d->fd >= 0) { struct drm_gem_close gc = { .handle = (uint32_t)b->fd }; ioctl(d->fd, DRM_IOCTL_GEM_CLOSE, &gc); }
+  b->host = NULL; b->fd = -1;
+}
+static int64_t accel_send(g4_dev *d, uint64_t desc_va, size_t dlen, uint8_t prio, uint8_t qos, uint8_t cl, uint8_t b12, int nofence) {
+  struct drm_edgetpu_submit s = { 0 }; uint8_t *c = s.command; uint64_t seq = d->seq++; uint32_t dsz = pow2(dlen);
+  c[10] = prio; c[12] = b12; memcpy(c + 16, &desc_va, 8); memcpy(c + 24, &dsz, 4);
+  if (nofence) memset(c + 32, 0xff, 8);
+  c[44] = qos; c[45] = cl;
+  const int k = (int)(seq % G4_RESP);
+  if (ioctl(d->fd, DRM_IOCTL_EDGETPU_SUBMIT, &s)) { seterr(d, "SUBMIT seq %llu: %s", (unsigned long long)seq, strerror(errno)); return -1; }
+  d->r_done[k] = 0; d->r_seq[k] = seq; d->r_job[k] = s.job_id;
+  return (int64_t)seq;
+}
+static int accel_wait(g4_dev *d, uint64_t seq) {
+  const int k = (int)(seq % G4_RESP);
+  if (!(d->r_done[k] && d->r_seq[k] == seq)) {
+    if (d->r_seq[k] != seq) { seterr(d, "VII seq %llu: no longer tracked", (unsigned long long)seq); return -1; }
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    struct drm_edgetpu_wait w = { .job_id = d->r_job[k],
+                                  .timeout_ns = (int64_t)t.tv_sec * 1000000000 + t.tv_nsec + (int64_t)d->timeout_ms * 1000000 };
+    int rc; while ((rc = ioctl(d->fd, DRM_IOCTL_EDGETPU_WAIT, &w)) && errno == EINTR) {}
+    if (rc) { seterr(d, "VII seq %llu: WAIT: %s", (unsigned long long)seq, strerror(errno)); return -1; }
+    d->r_done[k] = 1; d->r_code[k] = w.code; d->r_retval[k] = w.retval;
+  }
+  d->retval = d->r_retval[k];
+  if (d->r_code[k]) { seterr(d, "VII seq %llu: firmware code 0x%x retval 0x%llx", (unsigned long long)seq, d->r_code[k], (unsigned long long)d->r_retval[k]); return -1; }
+  return 0;
+}
+static int accel_open(g4_dev *d) {                    // opening the node made us a firmware client and keeps the TPU up
+  for (int i = 0; i < 2; i++) if (buf_init(d, &d->scratch[i], 0x80000, 4, 0)) return -1;
+  return buf_init(d, &d->desc, 4096, 0, 0xffffffffu);
+}
+static const struct g4_transport accel_transport = {
+  .open = accel_open, .buf_init = accel_buf_init, .buf_fini = accel_buf_fini, .send = accel_send, .wait = accel_wait,
+};
+// Open an accel node if it belongs to the edgetpu driver, else -1 with errno ENODEV
+static int accel_open_node(const char *path) {
+  char drv[16] = { 0 }; struct drm_version v = { .name = drv, .name_len = sizeof drv - 1 };
+  int fd = open(path, O_RDWR | O_CLOEXEC); if (fd < 0) return -1;
+  if (!ioctl(fd, DRM_IOCTL_VERSION, &v) && !strcmp(drv, "edgetpu")) return fd;
+  close(fd); errno = ENODEV; return -1;
+}
+// Nodes are numbered in probe order and other accelerators have one too, so ask each for its driver. -1 with errno ENODEV:
+// there is none; with another: a node could not be opened, so it may be the one.
+static int accel_find(void) {
+  int err = ENODEV;
+  for (int i = 0; i < 64; i++) {
+    char path[32]; snprintf(path, sizeof path, "/dev/accel/accel%d", i);
+    int fd = accel_open_node(path);
+    if (fd >= 0) return fd;
+    if (errno != ENOENT && errno != ENODEV) err = errno;
+  }
+  errno = err;
+  return -1;
+}
 static int drain_old(g4_dev *d) {                    // in-flight async commands a full ring behind d->seq share its slot: wait them out
   for (int i = 0; i < d->ninfl; ) {
-    if (d->inflight[i] + G4_RING <= d->seq) { uint64_t s = d->inflight[i]; d->inflight[i] = d->inflight[--d->ninfl]; if (vii_wait(d, s)) return -1; }
+    if (d->inflight[i] + G4_RING <= d->seq) { uint64_t s = d->inflight[i]; d->inflight[i] = d->inflight[--d->ninfl]; if (d->tr->wait(d, s)) return -1; }
     else i++;
   }
   return 0;
 }
 static int vii(g4_dev *d, g4_buf *desc, size_t dlen, uint8_t prio, uint8_t qos, uint8_t cl, uint8_t b12, int nofence) {
   if (drain_old(d)) return -1;
-  int64_t s = vii_send(d, desc->va, dlen, prio, qos, cl, b12, nofence); if (s < 0) return -1;
-  return vii_wait(d, (uint64_t)s);
+  int64_t s = d->tr->send(d, desc->va, dlen, prio, qos, cl, b12, nofence); if (s < 0) return -1;
+  return d->tr->wait(d, (uint64_t)s);
 }
 
-#ifdef G4_ACCEL
-// The accel node whose driver is @name: the numbers follow probe order, so ask each
-static int accel_find(const char *name) {
-  for (int i = 0; i < 64; i++) {
-    char path[32], drv[16] = {0};
-    snprintf(path, sizeof path, "/dev/accel/accel%d", i);
-    int fd = open(path, O_RDWR | O_CLOEXEC);
-    if (fd < 0) { if (errno == ENOENT) break; continue; }
-    struct drm_version v = { .name = drv, .name_len = sizeof drv - 1 };
-    if (!ioctl(fd, DRM_IOCTL_VERSION, &v) && !strcmp(drv, name)) return fd;
-    close(fd);
-  }
-  errno = ENODEV;
+// The mainline accel driver if this kernel has it, else the vendor one. G4_ACCEL_NODE names an accel node to use instead.
+static int transport_open(g4_dev *d) {
+  const char *node = getenv("G4_ACCEL_NODE");
+  d->tr = &accel_transport;
+  d->fd = node ? accel_open_node(node) : accel_find();
+  if (d->fd >= 0) return 0;
+  int err = errno;
+  if (node) { seterr(d, "open %s: %s", node, strerror(err)); return -1; }
+  d->tr = &vendor_transport;
+  d->fd = open("/dev/edgetpu", O_RDWR | O_CLOEXEC);
+  if (d->fd >= 0) return 0;
+  if (errno != ENOENT) seterr(d, "open /dev/edgetpu: %s (run as root)", strerror(errno));
+  else if (err != ENODEV) seterr(d, "open /dev/accel/accel*: %s", strerror(err));
+  else seterr(d, "no edgetpu device: neither an edgetpu node in /dev/accel nor /dev/edgetpu");
   return -1;
 }
-#endif
 
 g4_dev *g4_open(void) {
   g4_dev *d = calloc(1, sizeof *d); if (!d) return NULL;
   d->fd = d->efd0 = d->efd1 = -1; d->scratch[0].fd = d->scratch[1].fd = d->desc.fd = -1; for (int i = 0; i < G4_RING; i++) d->ring[i].fd = -1;
   const char *to = getenv("G4_TIMEOUT_MS"); d->timeout_ms = to ? atoi(to) : 5000;
-#ifdef G4_ACCEL
   uint8_t t[512]; size_t n;
-  // opening makes us a firmware client and keeps the TPU up
-  const char *node = getenv("G4_ACCEL_NODE");
-  d->fd = node ? open(node, O_RDWR | O_CLOEXEC) : accel_find("edgetpu");
-  if (d->fd < 0) { fprintf(stderr, "libnpu_g4: open %s: %s\n", node ? node : "edgetpu accel node", strerror(errno)); free(d); return NULL; }
-  for (int i = 0; i < 2; i++) if (buf_init(d, &d->scratch[i], 0x80000, 4, 0)) goto fail;
-  if (buf_init(d, &d->desc, 4096, 0, 0xffffffffu)) goto fail;
-#else
-  d->fd = open("/dev/edgetpu", O_RDWR | O_CLOEXEC);
-  if (d->fd < 0) { fprintf(stderr, "libnpu_g4: open /dev/edgetpu: %s (run as root)\n", strerror(errno)); free(d); return NULL; }
-  uint8_t grp[20] = { 0x0c, 0, 0, 0, 0x06, 0, 0, 0, 0x30, 0, 0, 0, 0x18, 0, 0, 0, 0x58, 0, 0, 0 };   // cmdq 12, respq 6, 48 B, 24 B
-  d->efd0 = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); d->efd1 = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-  int32_t ev0[2] = { 0, d->efd0 }, ev1[2] = { 1, d->efd1 };
-  uint8_t t[512]; size_t n;
-  if (ioctl(d->fd, EDGETPU_CREATE_GROUP, grp)) { seterr(d, "CREATE_GROUP: %s", strerror(errno)); goto fail; }
-  if (ioctl(d->fd, EDGETPU_SET_EVENTFD, ev0)) { seterr(d, "SET_EVENTFD 0: %s", strerror(errno)); goto fail; }
-  if (ioctl(d->fd, EDGETPU_FINALIZE_GROUP)) { seterr(d, "_IO 0x08: %s", strerror(errno)); goto fail; }
-  if (ioctl(d->fd, EDGETPU_SET_EVENTFD, ev1)) { seterr(d, "SET_EVENTFD 1: %s", strerror(errno)); goto fail; }
-  for (int i = 0; i < 2; i++) if (buf_init(d, &d->scratch[i], 0x80000, 4, 0)) goto fail;
-  if (ioctl(d->fd, EDGETPU_ACQUIRE_WAKELOCK)) { seterr(d, "_IO 0x1a (wake lock): %s", strerror(errno)); goto fail; }
-  if (ioctl(d->fd, EDGETPU_FW_VERSION, d->fw)) memset(d->fw, 0, sizeof d->fw);
-  if (buf_init(d, &d->desc, 4096, 0, 0xffffffffu)) goto fail;
-#endif
+  if (transport_open(d)) { fprintf(stderr, "libnpu_g4: %s\n", d->err); free(d); return NULL; }
+  if (d->tr->open(d)) goto fail;
   for (int i = 0; i < 2; i++) {
     if (!(n = g4_desc_scratch(t, sizeof t, d->scratch[i].va, d->scratch[i].len))) goto fail;
     put(&d->desc, t, n); if (vii(d, &d->desc, n, 11, 0, (uint8_t)(1u << i), 0, 0)) goto fail;
@@ -585,7 +611,7 @@ g4_buf *g4_alloc(g4_dev *d, size_t size) {
 // needed before the NPU reads it. For data the CPU only writes (KV caches); CPU reads from it are slow.
 g4_buf *g4_alloc_uncached(g4_dev *d, size_t size) {
   g4_buf *b = malloc(sizeof *b); if (!b) return NULL;
-  if (buf_init_heap(d, b, size, 0xc, 0x101, "/dev/dma_heap/system-uncached")) { free(b); return NULL; }
+  if (d->tr->buf_init(d, b, size, 0xc, 0x101, 1)) { free(b); return NULL; }
   return b;
 }
 void g4_buf_free(g4_dev *d, g4_buf *b) { if (!b) return; buf_fini(d, b); free(b); }
@@ -723,7 +749,7 @@ static int64_t submit_desc(g4_dev *d, const uint8_t *t, size_t dl, uint8_t prio,
   if (drain_old(d)) return -1;          // the slot for this seq must not hold a command still in flight
   g4_buf *b = ring_slot(d, d->seq); if (!b) return -1;
   put(b, t, dl);
-  int64_t s = vii_send(d, b->va, dl, prio, qos, cl, b12, nofence); if (s < 0) return -1;
+  int64_t s = d->tr->send(d, b->va, dl, prio, qos, cl, b12, nofence); if (s < 0) return -1;
   if (d->ninfl < G4_RING) d->inflight[d->ninfl++] = (uint64_t)s;
   return s;
 }
@@ -763,7 +789,7 @@ int64_t g4_submit_load_view(g4_dev *d, const g4_model *base, const g4_buf *param
 int g4_wait(g4_dev *d, int64_t seq) {
   if (seq < 0) return -1;
   for (int i = 0; i < d->ninfl; i++) if (d->inflight[i] == (uint64_t)seq) { d->inflight[i] = d->inflight[--d->ninfl]; break; }
-  return vii_wait(d, (uint64_t)seq);
+  return d->tr->wait(d, (uint64_t)seq);
 }
 int g4_finish_load(g4_dev *d, g4_model *m, int64_t seq) { if (g4_wait(d, seq)) return -1; m->token = d->retval; return 0; }
 int64_t g4_submit_unload(g4_dev *d, g4_model *m) {    // views only (no buffers to free); frees m
@@ -772,5 +798,5 @@ int64_t g4_submit_unload(g4_dev *d, g4_model *m) {    // views only (no buffers 
   if (!dl) return -1;
   return submit_desc(d, t, dl, 11, 0, cl, 0, 0);
 }
-int g4_wait_all(g4_dev *d) { int rc = 0; while (d->ninfl) { uint64_t s = d->inflight[--d->ninfl]; if (vii_wait(d, s)) rc = -1; } return rc; }
+int g4_wait_all(g4_dev *d) { int rc = 0; while (d->ninfl) { uint64_t s = d->inflight[--d->ninfl]; if (d->tr->wait(d, s)) rc = -1; } return rc; }
 long g4_busy_count(const g4_dev *d) { return d->n_busy; }

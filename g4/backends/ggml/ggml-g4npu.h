@@ -1,4 +1,4 @@
-// ggml-g4npu — Google Tensor G4 NPU backend (libnpu_g4, raw /dev/edgetpu). See ggml-g4npu.cpp.
+// ggml-g4npu — Google Tensor G4 NPU backend (libnpu_g4, raw kernel driver ioctls). See ggml-g4npu.cpp.
 #pragma once
 #include "ggml-backend.h"
 #ifdef __cplusplus

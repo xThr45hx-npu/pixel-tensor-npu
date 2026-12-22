@@ -1,4 +1,4 @@
-// ggml-g4npu — Tensor G4 (Pixel 9) NPU backend for ggml / llama.cpp on libnpu_g4 (raw /dev/edgetpu, no vendor libs).
+// ggml-g4npu — Tensor G4 (Pixel 9) NPU backend for ggml / llama.cpp on libnpu_g4 (raw kernel driver ioctls, no vendor libs).
 //
 // An ACCEL device (like BLAS): weights stay in llama.cpp's CPU buffers. On first use each dense weight [N, K] is packed
 // into its own copy of a precompiled FULLY_CONNECTED template (beta SDK, Tensor_G4) using the params layout measured on
@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <atomic>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -191,7 +192,7 @@ bool init_state() {
     }
     fclose(f);
     s.dev = g4_open();
-    if (!s.dev) { GGML_LOG_WARN("g4npu: g4_open failed (root needed for /dev/edgetpu) — backend disabled\n"); return false; }
+    if (!s.dev) { GGML_LOG_WARN("g4npu: g4_open failed (see above) — backend disabled\n"); return false; }
     if (const char * ex = getenv("G4NPU_EXPERTS"); ex && !strcmp(ex, "rot")) {
         for (auto & t : s.tpls) if (t.kind == W_I4) { if (t.N == 3584 && t.K == 2048) s.t_gu = &t; if (t.N == 2048 && t.K == 1792) s.t_dn = &t; }
         std::vector<uint8_t> d; if (read_file(kd + "/lfm2moe_d1.bin", d) && d.size() == 2048) { s.d1.resize(2048); for (int i = 0; i < 2048; ++i) s.d1[i] = (float) (int8_t) d[i]; }

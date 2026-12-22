@@ -4,8 +4,8 @@
  */
 /*
  * Copy of include/uapi/drm/edgetpu_accel.h from the mainline accel driver (drivers/accel/edgetpu,
- * https://github.com/Trijal08/kernel-mainline), kernel commit 958eb43ae78e.
- * The driver is not upstream yet: this interface may still change. Kept here so the G4_ACCEL build needs only the
+ * https://github.com/Trijal08/kernel-mainline), kernel commit ebac681a5a08.
+ * The driver is not upstream yet: this interface may still change. Kept here so the build needs only the
  * distribution's linux headers (drm/drm.h).
  */
 #ifndef __DRM_UAPI_EDGETPU_ACCEL_H__
@@ -35,6 +35,12 @@ extern "C" {
 #define DRM_EDGETPU_CODE_CANCELED		0x8004
 #define DRM_EDGETPU_CODE_FAULT			0x8005
 
+/*
+ * The buffer may go above 4 GiB in the TPU's address space. Its compute cores
+ * reach it there; its control processor, and so programs and commands, do not.
+ */
+#define DRM_EDGETPU_BO_HIGH			(1 << 0)
+
 /**
  * struct drm_edgetpu_create_bo - ioctl argument for creating a buffer
  *
@@ -46,7 +52,7 @@ struct drm_edgetpu_create_bo {
 	/** @size: Input: size of the buffer, in bytes. */
 	__u64 size;
 
-	/** @flags: Input: must be zero. */
+	/** @flags: Input: DRM_EDGETPU_BO_*. */
 	__u32 flags;
 
 	/** @handle: Output: GEM handle of the buffer. */

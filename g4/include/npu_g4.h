@@ -1,7 +1,7 @@
 // npu_g4.h — libnpu_g4: fully raw Tensor G4 (rio / Pixel 9) NPU runtime. Zero vendor libraries:
-// /dev/edgetpu ioctls + firmware VII commands whose descriptors (FlatBuffers) we build ourselves.
+// kernel driver ioctls + firmware VII commands whose descriptors (FlatBuffers) we build ourselves.
 // Models = DGC0 v5 (G3/G4 DarwiNN) files from the beta Tensor SDK / CCf, with or without the 33/34-byte cache wrapper.
-// Run as root. One process should own the NPU at a time.
+// The vendor driver needs root. One process should own the NPU at a time.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -14,14 +14,15 @@ extern "C" {
 
 typedef struct g4_dev g4_dev;
 typedef struct g4_model g4_model;
-typedef struct { void *host; size_t size, len; uint64_t va; int fd; } g4_buf;   // size = requested, len = mapped (4K-rounded)
+typedef struct { void *host; size_t size, len; uint64_t va; int fd;   // size = requested, len = mapped (4K-rounded)
+                 const struct g4_transport *tr; } g4_buf;               // fd: dma-buf (vendor driver) or GEM handle (accel)
 
 // ---- device
-g4_dev *g4_open(void);                         // group + eventfds + cluster scratch + wake lock (VII seq 0..2)
-// With -DG4_ACCEL: the mainline DRM accel driver (/dev/accel/accel0); buffers are GEM objects, write-combined to the
-// CPU (g4_flush / g4_invalidate are no-ops), g4_buf.fd holds the GEM handle.
+// Uses the mainline DRM accel driver (the edgetpu node in /dev/accel) if there is one, else the vendor's /dev/edgetpu.
+// With the accel driver buffers are GEM objects the CPU and NPU see alike: g4_flush / g4_invalidate do nothing.
+g4_dev *g4_open(void);                         // client + cluster scratch + wake lock (VII seq 0..2)
 void g4_close(g4_dev *d);
-uint32_t g4_fw_version(g4_dev *d, int i);      // _IOR 0x1b words (G4 2026-11: 1 0 2 3)
+uint32_t g4_fw_version(g4_dev *d, int i);      // _IOR 0x1b words (G4 2026-11: 1 0 2 3); 0 with the accel driver
 
 // ---- buffers (dma-heap "system", mapped to the NPU)
 g4_buf *g4_alloc(g4_dev *d, size_t size);      // I/O buffer (MAP flags 0xc)

@@ -2,7 +2,7 @@
 
 Runs the NPU-compiled Gemma 3 1B (`Gemma3-1B-IT_w4a16_int8kv_aot_ekv4096_G4.litertlm`, the G4 AOT build from
 [litert-community/Gemma3-1B-IT-Tensor-NPU](https://huggingface.co/litert-community/Gemma3-1B-IT-Tensor-NPU) by xThr45hx; the earlier `int4hadamard` file, now in `past_releases/` there, runs too)
-on a Pixel 9 (Tensor G4) through `libnpu_g4`, on either of its transports.
+on a Pixel 9 (Tensor G4) through `libnpu_g4`: the same binary runs on the vendor driver and on the mainline Linux one.
 
 It asks for the top power levels (`G4_WL_TPU`, `G4_WL_MEM` and `G4_PSTATE` at 6, as Google's Gemma runtime does) unless
 they are set already: at `libnpu_g4`'s defaults it decodes at 4.75 instead of 19.4 tok/s.
@@ -22,8 +22,7 @@ The tokenizer is `common/spm_bpe.c`; `hf2spm.py` makes its model from the Huggin
 
 ## Build and run
 
-    make                 # vendor driver (/dev/edgetpu), stock Android (Termux clang or the NDK)
-    make ACCEL=1         # mainline Linux DRM accel driver (/dev/accel/accel0)
+    make                 # stock Android (Termux clang or the NDK) or mainline Linux; the driver is found at run time (Android: run it as root)
     python3 hf2spm.py Gemma3-1B-IT_w4a16_int8kv_aot_ekv4096_G4.litertlm gemma3.spm
     ./gemma3 Gemma3-1B-IT_w4a16_int8kv_aot_ekv4096_G4.litertlm gemma3.spm -v -p "What is the capital of France?"
     ./gemma3 Gemma3-1B-IT_w4a16_int8kv_aot_ekv4096_G4.litertlm gemma3.spm      # chat: one turn per line
@@ -34,7 +33,7 @@ Options: `-n` max new tokens, `-t` temperature (0 = greedy, the default), `-k` t
 
 The first table was measured with the earlier `int4hadamard` file.
 
-| | stock Android 17 (`make`) | mainline Linux 7.4 (`make ACCEL=1`) | Google's LiteRT-LM v0.17.0 CLI, stock Android |
+| | stock Android 17 | mainline Linux 7.4 | Google's LiteRT-LM v0.17.0 CLI, stock Android |
 |---|---|---|---|
 | decode | 19.2–19.5 tok/s | 21.2–21.6 tok/s | 16.35 tok/s |
 | prefill (1239-token prompt) | 626 tok/s | 625–640 tok/s | 539 tok/s |

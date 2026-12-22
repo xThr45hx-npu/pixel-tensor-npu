@@ -1,7 +1,7 @@
 # libnpu_g4 — raw Tensor G4 (Pixel 9) NPU runtime + llama.cpp backend
 
 `libnpu_g4` runs DGC0 v5 (G3/G4 DarwiNN) programs on the Pixel 9 / Tensor G4 NPU ("rio") with **no vendor libraries at all**:
-only `/dev/edgetpu` ioctls and firmware VII commands, with every descriptor built by our own code. The binaries link libc
+only kernel driver ioctls and firmware VII commands, with every descriptor built by our own code. The binaries link libc
 and libdl only. `backends/ggml` puts it under llama.cpp.
 
 ## Results (Pixel 9 Pro XL, komodo)
@@ -29,7 +29,7 @@ and libdl only. `backends/ggml` puts it under llama.cpp.
 | `src/npu_g4.c`, `include/npu_g4.h` | the library: `g4_open`, `g4_alloc`, `g4_load[_file]`, `g4_run`, queued `g4_submit_*` / `g4_wait`, views, `g4_unload`, `g4_close` |
 | `tools/` | `g4run` (run programs), `g4desc` (DGC0 parse, no device), `g4pipe` (sync vs queued), `g4limit`, `g4viewbench`, `g4tfl` (load + time every program of a compiled tflite or `.litertlm`, in place); DGC0/FlatBuffer inspectors; `split_dgc0.py` (compiled tflite → program) |
 | `src/g4_tflite.c`, `include/g4_tflite.h` | compiled-tflite reader: the programs and their external weight segments without splitting the file, constant tensors (used by `models/gemma3_g4`) |
-| `include/drm/edgetpu_accel.h` | uAPI of the mainline Linux DRM accel driver for this NPU (`G4_ACCEL` builds; the driver is not upstream yet) |
+| `include/drm/edgetpu_accel.h` | uAPI of the mainline Linux DRM accel driver for this NPU (the driver is not upstream yet) |
 | `tools/layout/` | measure where each weight lands in a compiled FC program's params by running probe programs on the NPU (`fmap.py` bf16, `i4map.py` int4, `colmap.py`) |
 | `tools/gguf/` | build the recipe GGUF (dense tensors swapped from a BF16 donor) |
 | `tests/check_desc.py` | byte-exact descriptor test vs vendor captures (bring your own models + captures from `re/vii_capture.c`) |
@@ -38,10 +38,13 @@ and libdl only. `backends/ggml` puts it under llama.cpp.
 | `scripts/` | on-device server launcher (`lfm-server.sh`), sustained/thermal bench, eval + KLD scripts |
 
 ## Transports
-The default build talks to the vendor driver (`/dev/edgetpu`) on stock Android. `-DG4_ACCEL` builds for the mainline Linux
-DRM accel driver instead (`/dev/accel/accel0`, `G4_ACCEL_NODE` overrides; GEM buffers and SUBMIT/WAIT ioctls, the kernel
-owns sequence numbers and client IDs; [kernel tree](https://github.com/Trijal08/kernel-mainline), `drivers/accel/edgetpu`).
-The API is the same. On both, the wakelock (`G4_WL_TPU`/`G4_WL_MEM`) and the exec power state (`G4_PSTATE`) default to the
+`g4_open` picks the kernel driver at run time, so one build runs on both and everything on top of `libnpu_g4` gets both:
+1. the mainline Linux DRM accel driver, if a node in `/dev/accel` belongs to it (its DRM driver name is `edgetpu`; other
+   accelerators have nodes there too). GEM buffers and SUBMIT/WAIT ioctls, the kernel owns sequence numbers and client IDs;
+   [kernel tree](https://github.com/Trijal08/kernel-mainline), `drivers/accel/edgetpu`. `G4_ACCEL_NODE=<path>` forces a node.
+2. else the vendor driver (`/dev/edgetpu`) of stock Android, which needs root.
+
+On both, the wakelock (`G4_WL_TPU`/`G4_WL_MEM`) and the exec power state (`G4_PSTATE`) default to the
 vendor library's {3, 1} and 3. Google's Gemma runtime asks for the top level, 6, for all three: below it the firmware asks
 for less interconnect and memory bandwidth, and Gemma 3 1B decodes at 4.75 instead of 19.4 tok/s on stock Android, so
 `models/gemma3_g4` sets them to 6. Raise them together: a {6, 6} wakelock with power state 3 has stalled the firmware.
@@ -55,7 +58,7 @@ out/g4desc parse model.dgc0                 # no device needed
 backends/ggml/wire_g4npu.sh <llama.cpp>     # then cmake -DGGML_G4NPU=ON; patch -p1 < backends/ggml/llama-kv-restore-hook.patch
 ```
 Backend env: `G4NPU_KERNELS=<dir with manifest.txt>` (kernels: see "Not included"), `G4NPU_EXPERTS=rot`, `G4_WL_TPU=6 G4_WL_MEM=6`, `-fa on`,
-`--cache-ram` works with the hook patch (full list at the top of `ggml-g4npu.cpp`). Runs as root.
+`--cache-ram` works with the hook patch (full list at the top of `ggml-g4npu.cpp`). On stock Android run it as root.
 
 ## Not included
 Compiled NPU programs. The LFM2.5-8B-A1B set for `G4NPU_KERNELS` (FC / expert / attention templates) is on Hugging Face:

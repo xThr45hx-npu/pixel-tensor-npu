@@ -138,7 +138,7 @@ templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://hug
   [litert-community/Gemma3-1B-IT-Tensor-NPU](https://huggingface.co/litert-community/Gemma3-1B-IT-Tensor-NPU) (by xThr45hx), through `libnpu_g4`, with the embedder, RoPE, masks and KV-cache
   update in C and `common/spm_bpe.c` as the tokenizer. 25.7 tok/s decode and 580 tok/s prefill on
   stock Android. With the earlier int4 + Hadamard file it was already faster than Google's own stack on the same phone: 19.4 tok/s decode and
-  626 tok/s prefill (21.2–21.6 / 625–640 on mainline Linux, `G4_ACCEL`) vs 16.35 / 539 for Google's LiteRT-LM
+  626 tok/s prefill (21.2–21.6 / 625–640 on mainline Linux) vs 16.35 / 539 for Google's LiteRT-LM
   v0.17 CLI.
 - **EmbeddingGemma-300M** straight from its DGC0 program (`models/embeddinggemma`): output bit-identical to LiteRT,
   C OpenAI `/v1/embeddings` server with a C SentencePiece tokenizer (1,680/1,680 lines identical to sentencepiece).
