@@ -411,8 +411,9 @@ void collect_rows(packed * p, int nr, float * y, size_t ystride) {
     for (int sl = 0; sl < nsl; ++sl) {
         g4_invalidate(p->outs[sl]); const float * sc = p->scale.data() + (size_t) sl * N;
         for (int r = 0; r < nr; ++r) {
-            const float * o = (const float *) p->outs[sl]->host + (size_t) r * N; float * yr = y + (size_t) r * ystride + (size_t) sl * N;
-            if (i4) for (int n = 0; n < N; ++n) yr[n] = sc[n] * o[n]; else memcpy(yr, o, (size_t) N * 4);
+            float * yr = y + (size_t) r * ystride + (size_t) sl * N;
+            memcpy(yr, (const float *) p->outs[sl]->host + (size_t) r * N, (size_t) N * 4);   // in one go: the buffer may be uncached
+            if (i4) for (int n = 0; n < N; ++n) yr[n] *= sc[n];
         }
     }
 }
@@ -471,17 +472,19 @@ bool is_weight(const ggml_tensor * t) { return t && t->buffer && ggml_backend_bu
 // Expert weights live in per-expert params buffers; the NPU runs them through "views" of one loaded template per shape
 // (g4_load_view: same program, params segment from that buffer, no copy). The firmware holds ~158 graphs per client, so
 // views are kept in an LRU (G4NPU_MAX_VIEWS, default 80) and unloaded (VII type 4) when evicted.
+// The rows are packed in ordinary memory and copied once: int4 packing reads back every byte it writes, and an NPU buffer
+// can be write-combined (the mainline accel driver's are), where a read takes ~100x longer.
 g4_buf * pack_i4_param(const tpl * t, const std::function<void(int, int8_t *, float *)> & row, std::vector<float> & scale) {
     // mapped like I/O (36-bit window, flags 0xc): the 32-bit program window holds only ~2.7 GB and all experts are ~4.2 GB
     state & s = S(); const int N = t->N, K = t->K; g4_buf * b = g4_alloc(s.dev, t->ps);
     if (!b) GGML_ABORT("g4npu: params buffer (%zu B) allocation failed: %s", t->ps, g4_last_error(s.dev));
-    uint8_t * P = (uint8_t *) b->host; memset(P, 0x88, t->ps); scale.resize(N); std::vector<int8_t> q(K);
+    std::vector<uint8_t> P(t->ps, 0x88); scale.resize(N); std::vector<int8_t> q(K);
     for (int n = 0; n < N; ++n) {
         row(n, q.data(), &scale[n]);
         const uint32_t b0 = t->base[n]; const uint32_t * off = t->off.data() + (size_t) t->cls[n] * K;
         for (int k = 0; k < K; ++k) { const uint32_t e = b0 + off[k]; const uint8_t u = (uint8_t) (q[k] + 8); uint8_t & by = P[e >> 1]; by = (e & 1) ? (uint8_t) ((by & 0x0F) | (u << 4)) : (uint8_t) ((by & 0xF0) | u); }
     }
-    g4_flush(b); return b;
+    memcpy(b->host, P.data(), P.size()); g4_flush(b); return b;
 }
 g4_model * get_view(uint64_t key, g4_model * base, g4_buf * params) {        // LRU of loaded views
     state & s = S(); s.tick++;
@@ -515,10 +518,10 @@ packed_moe * pack_moe(const ggml_tensor * gate, const ggml_tensor * up, const gg
     }
     if (s.has_fx) {                                                  // fused: one params buffer per expert
         if (!s.base_fx) { ensure_slots(1); s.base_fx = g4_load(s.dev, s.fx.img.data(), s.fx.img.size()); s.n_resident++; if (!s.base_fx) GGML_ABORT("g4npu: loading %s failed: %s", s.fx.name.c_str(), g4_last_error(s.dev)); }
-        std::vector<int8_t> q(2048); std::vector<float> sc;
+        std::vector<int8_t> q(2048); std::vector<float> sc; std::vector<uint8_t> img(s.fx.ps);   // packed here, see pack_i4_param
         for (int e = 0; e < E; ++e) {
             g4_buf * b = g4_alloc(s.dev, s.fx.ps); if (!b) GGML_ABORT("g4npu: fused params buffer allocation failed: %s", g4_last_error(s.dev));
-            uint8_t * P = (uint8_t *) b->host; memcpy(P, s.fx.img.data() + s.fx.po, s.fx.ps);   // keeps the constant H256 block
+            uint8_t * P = img.data(); memcpy(P, s.fx.img.data() + s.fx.po, s.fx.ps);   // keeps the constant H256 block
             auto put_i4 = [&](const tpl * t, size_t off, const std::function<void(int, int8_t *, float *)> & row, size_t soff) {
                 uint8_t * Q = P + off; memset(Q, 0x88, t->ps); uint16_t * S16 = (uint16_t *) (P + soff);
                 for (int n = 0; n < t->N; ++n) {
@@ -529,7 +532,7 @@ packed_moe * pack_moe(const ggml_tensor * gate, const ggml_tensor * up, const gg
             };
             put_i4(s.t_gu, s.fx_off[0], [&](int n, int8_t * qq, float * scl) { if (n < 1792) q40_row(gate, e, n, 2048, qq, scl); else q40_row(up, e, n - 1792, 2048, qq, scl); }, s.fx_off[1]);
             put_i4(s.t_dn, s.fx_off[2], [&](int n, int8_t * qq, float * scl) { q40_row(down, e, n, 1792, qq, scl); }, s.fx_off[3]);
-            g4_flush(b); p->fx.push_back(b);
+            memcpy(b->host, P, s.fx.ps); g4_flush(b); p->fx.push_back(b);
         }
         release_src(gate); release_src(up); release_src(down);
         s.moe_cache[down->data] = p; s.t_pack += now_ms() - a;
