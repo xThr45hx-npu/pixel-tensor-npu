@@ -76,6 +76,7 @@ struct packed_moe { std::vector<g4_buf *> gu, dn, fx; std::vector<std::vector<fl
 // Fused experts run in NPU clients of their own: the firmware's graph limit is per client, so views can stay loaded.
 struct moe_client { g4_dev * dev = nullptr; g4_model * base = nullptr; std::vector<g4_buf *> in, out; std::vector<packed_moe *> layers; int n_views = 0; };
 
+constexpr int MM_DEPTH = 4;   // chunks of one MUL_MAT group in flight at once
 struct state {
     std::mutex mu;
     g4_dev * dev = nullptr;
@@ -97,7 +98,7 @@ struct state {
     bool attn_on = false, attn_warned = false; std::map<int, kv_mirror> kvm;
     std::vector<g4_buf *> at_mask, at_o, at_ml; g4_buf * at_q = nullptr; std::vector<std::vector<float>> at_mshadow; std::vector<int> at_mB; long n_attn = 0, n_attn_cpu = 0, n_chk = 0, n_resync = 0; double t_resync = 0; double t_attn = 0, chk_min_cos = 2, chk_sum_cos = 0, chk_max_rel = 0; int attn_check = 0;
     bool async = true; int async_mask = 3; std::unordered_map<const ggml_tensor *, packed *> ready;   // queued submission; MUL_MATs run ahead of their node
-    std::map<int, g4_buf *> in_rot, in_plain; long n_groups = 0;
+    std::map<int, g4_buf *> in_rot[MM_DEPTH], in_plain[MM_DEPTH]; long n_groups = 0;
     double t_pack = 0, t_npu = 0, t_be = 0, t_view = 0, t_host = 0, t_cpu = 0, t_hr = 0, t_gap = 0, t_lock = 0, t_end = 0, pf_be = 0, pf_npu = 0, pf_cpu = 0; long n_calls = 0, n_packed = 0, n_graphs = 0, n_tok = 0, stats_from = 0;
 };
 state & S() { static state s; return s; }
@@ -401,30 +402,31 @@ void run_mul_mat(ggml_tensor * dst) {
 // weight's private output buffers and are copied to dst only when the graph reaches that node (dst memory may still be in use
 // by other tensors before then).
 g4_buf * dev_buf(std::map<int, g4_buf *> & m, int bytes) { auto it = m.find(bytes); if (it != m.end()) return it->second; g4_buf * b = g4_alloc(S().dev, bytes); GGML_ASSERT(b); return m[bytes] = b; }
-// one queued call per N-slice of p for the TM-row chunk in `in`; outputs in p->outs
-void submit_packed(packed * p, g4_buf * in, std::vector<int64_t> & seqs) {
+// one queued call per N-slice of p for the TM-row chunk in `in`; outputs in p->outs[slot * slices ...]
+void submit_packed(packed * p, g4_buf * in, int slot, std::vector<int64_t> & seqs) {
     state & s = S(); const int nsl = p->sl.empty() ? 1 : (int) p->sl.size();
-    if ((int) p->outs.size() < nsl) for (int sl = (int) p->outs.size(); sl < nsl; ++sl) { g4_buf * b = g4_alloc(s.dev, (size_t) p->t->N * 4 * p->t->M); GGML_ASSERT(b); p->outs.push_back(b); }
+    while ((int) p->outs.size() < (slot + 1) * nsl) { g4_buf * b = g4_alloc(s.dev, (size_t) p->t->N * 4 * p->t->M); GGML_ASSERT(b); p->outs.push_back(b); }
     for (int sl = 0; sl < nsl; ++sl) {
-        g4_buf * o = p->outs[sl]; const int64_t q = g4_submit_run(s.dev, p->sl.empty() ? p->m : p->sl[sl], &in, &o);
+        g4_buf * o = p->outs[slot * nsl + sl]; const int64_t q = g4_submit_run(s.dev, p->sl.empty() ? p->m : p->sl[sl], &in, &o);
         if (q < 0) GGML_ABORT("g4npu: submit failed: %s", g4_last_error(s.dev));
         seqs.push_back(q); s.n_calls++;
     }
 }
 // rows r0..r0+nr of the result (chunk outputs in p->outs, rows of TM) -> y (row stride ys floats), scaled
-void collect_rows(packed * p, int nr, float * y, size_t ystride) {
+void collect_rows(packed * p, int slot, int nr, float * y, size_t ystride) {
     const int nsl = p->sl.empty() ? 1 : (int) p->sl.size(), N = p->t->N; const bool i4 = p->t->kind == W_I4;
     for (int sl = 0; sl < nsl; ++sl) {
-        g4_invalidate(p->outs[sl]); const float * sc = p->scale.data() + (size_t) sl * N;
+        g4_buf * ob = p->outs[slot * nsl + sl]; g4_invalidate(ob); const float * sc = p->scale.data() + (size_t) sl * N;
         for (int r = 0; r < nr; ++r) {
             float * yr = y + (size_t) r * ystride + (size_t) sl * N;
-            memcpy(yr, (const float *) p->outs[sl]->host + (size_t) r * N, (size_t) N * 4);   // in one go: the buffer may be uncached
+            memcpy(yr, (const float *) ob->host + (size_t) r * N, (size_t) N * 4);   // in one go: the buffer may be uncached
             if (i4) for (int n = 0; n < N; ++n) yr[n] *= sc[n];
         }
     }
 }
 // MUL_MAT groups: every MUL_MAT later in this split that reads the same activation (q/k/v, gate/up) goes out with this one,
-// TM rows per call (decode: 1 row of a batched program). Results for later nodes wait in host staging (p->stage) and are
+// TM rows per call (decode: 1 row of a batched program), up to MM_DEPTH chunks in flight: the CPU prepares the next chunk and
+// stores the last one while the NPU works. Results for later nodes wait in host staging (p->stage) and are
 // copied when the graph reaches them (dst memory may still be in use by other tensors before then).
 void run_mm_group(ggml_cgraph * g, int i) {
     state & s = S(); ggml_tensor * node = g->nodes[i]; const ggml_tensor * x = node->src[1]; const int K = (int) x->ne[0], M = (int) ggml_nrows(x);
@@ -438,14 +440,27 @@ void run_mm_group(ggml_cgraph * g, int i) {
     const int TM = grp[0].second->t->M;
     for (size_t k = 1; k < grp.size(); ++k) grp[k].second->stage.resize((size_t) M * grp[k].first->ne[0]);
     thread_local std::vector<float> tmp;
-    for (int r0 = 0; r0 < M; r0 += TM) {
-        const int nr = std::min(TM, M - r0);
-        g4_buf * in_r = nullptr, * in_p = nullptr; std::vector<int64_t> seqs;
+    std::vector<int64_t> seqs[MM_DEPTH];
+    auto finish = [&](int c) {                                    // wait for chunk c and store its rows
+        const int slot = c % MM_DEPTH, r0 = c * TM, nr = std::min(TM, M - r0); const double a = now_ms();
+        for (int64_t q : seqs[slot]) if (g4_wait(s.dev, q)) GGML_ABORT("g4npu: run failed: %s", g4_last_error(s.dev));
+        s.t_npu += now_ms() - a; s.n_groups++; seqs[slot].clear();
+        for (size_t k = 0; k < grp.size(); ++k) {
+            ggml_tensor * d = grp[k].first; packed * p = grp[k].second;
+            if (k == 0) collect_rows(p, slot, nr, (float *) ((char *) d->data + (size_t) r0 * d->nb[1]), d->nb[1] / 4);
+            else collect_rows(p, slot, nr, p->stage.data() + (size_t) r0 * d->ne[0], (size_t) d->ne[0]);
+        }
+    };
+    const int nc = (M + TM - 1) / TM;
+    for (int c = 0; c < nc; ++c) {
+        if (c >= MM_DEPTH) finish(c - MM_DEPTH);
+        const int slot = c % MM_DEPTH, r0 = c * TM, nr = std::min(TM, M - r0);
+        g4_buf * in_r = nullptr, * in_p = nullptr;
         for (auto & m : grp) {
             packed * p = m.second; const bool rot = p->t->kind == W_I4 && p->hr;
             g4_buf *& in = rot ? in_r : in_p;
             if (!in) {
-                in = dev_buf(rot ? s.in_rot : s.in_plain, K * 4 * TM); float * h = (float *) in->host; const double th = now_ms();
+                in = dev_buf(rot ? s.in_rot[slot] : s.in_plain[slot], K * 4 * TM); float * h = (float *) in->host; const double th = now_ms();
                 for (int r = 0; r < nr; ++r) {
                     const float * xr = (const float *) ((const char *) x->data + (size_t) (r0 + r) * x->nb[1]);
                     if (rot) { tmp.assign(xr, xr + K); hr_apply(tmp.data(), K); memcpy(h + (size_t) r * K, tmp.data(), (size_t) K * 4); }
@@ -454,17 +469,10 @@ void run_mm_group(ggml_cgraph * g, int i) {
                 if (nr < TM) memset(h + (size_t) nr * K, 0, (size_t) (TM - nr) * K * 4);
                 s.t_hr += now_ms() - th; g4_flush(in);
             }
-            submit_packed(p, in, seqs);
-        }
-        const double a = now_ms();
-        for (int64_t q : seqs) if (g4_wait(s.dev, q)) GGML_ABORT("g4npu: run failed: %s", g4_last_error(s.dev));
-        s.t_npu += now_ms() - a; s.n_groups++;
-        for (size_t k = 0; k < grp.size(); ++k) {
-            ggml_tensor * d = grp[k].first; packed * p = grp[k].second;
-            if (k == 0) collect_rows(p, nr, (float *) ((char *) d->data + (size_t) r0 * d->nb[1]), d->nb[1] / 4);
-            else collect_rows(p, nr, p->stage.data() + (size_t) r0 * d->ne[0], (size_t) d->ne[0]);
+            submit_packed(p, in, slot, seqs[slot]);
         }
     }
+    for (int c = std::max(0, nc - MM_DEPTH); c < nc; ++c) finish(c);
     if (grp[0].second->sl.size() > 1) s.n_tok++;
     for (size_t k = 1; k < grp.size(); ++k) s.ready[grp[k].first] = grp[k].second;
 }
