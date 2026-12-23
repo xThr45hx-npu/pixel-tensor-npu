@@ -321,9 +321,13 @@ void release_src(const ggml_tensor * t) {
     const uintptr_t a = ((uintptr_t) t->data + pg - 1) & ~(pg - 1), b = ((uintptr_t) t->data + ggml_nbytes(t)) & ~(pg - 1);
     if (b > a) madvise((void *) a, b - a, MADV_PAGEOUT);
 }
+void moe_evict(moe_client * c);
 // The firmware holds ~158 graphs per client: before loading a resident graph, evict LRU expert views to make room.
 void ensure_slots(int need) {
     state & s = S();
+    moe_client * mc = !s.mcs.empty() && s.mcs[0]->dev == s.dev ? s.mcs[0] : nullptr;   // the experts share the main client
+    if (mc) s.tick++;                                                  // between MoE calls every view may go
+    while (mc && mc->n_views > 0 && (int) s.views.size() + mc->n_views + s.n_resident + need > 154) moe_evict(mc);
     while (!s.views.empty() && (int) s.views.size() + s.n_resident + need > 154) {
         size_t lru = 0; for (size_t i = 1; i < s.views.size(); ++i) if (s.views[i].used < s.views[lru].used) lru = i;
         const double tu0 = now_ms(); g4_unload(s.dev, s.views[lru].m); s.t_view += now_ms() - tu0; s.views.erase(s.views.begin() + lru);
