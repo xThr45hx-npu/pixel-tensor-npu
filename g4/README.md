@@ -22,6 +22,17 @@ and libdl only. `backends/ggml` puts it under llama.cpp.
   - **Sustained 4,000 tokens, cool start, same server settings:** NPU 360 s (11.16 tok/s, flat, big cores 28 → 40 °C,
     skin +6.5 °C); CPU-only 899 s, big cores 75–91 °C, throttled at ~11 min, last 100 tokens at 0.5 tok/s.
     **2.5× faster over the run, ~45 °C cooler.**
+- **Faster LFM2.5-8B-A1B: expert views stay loaded, prompt chunks overlap** (2026-12-22, Pixel 9 Pro XL, `-c 8192`; tokens and
+  log-probabilities identical to the version before):
+
+  | tok/s | stock Android, before | stock Android | mainline Linux 7.4 |
+  |---|---|---|---|
+  | prompt, 806 tokens | 140 | 196-199 | 200 |
+  | prompt, 3,116 tokens | 135 | 194 | 195 |
+  | decode, 128 tokens | 10.3-10.4 | 11.1-11.2 | 13.9 |
+
+  It takes ~0.3 GB more memory (5.1 -> 5.4 GB, measured on mainline). `G4NPU_EXPERT_CLIENTS` sets the extra NPU clients the
+  experts run in (default 4).
 
 ## Layout
 | path | what |
