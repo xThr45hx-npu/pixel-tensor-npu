@@ -1,5 +1,6 @@
 // Byte-level BPE tokenizer for LFM2 / LFM2.5 GGUF vocabularies (gpt2 byte encoding, llama3-style pre-split, ignore_merges),
-// matching llama.cpp's tokenizer (llama-vocab.cpp / unicode.cpp). Data: assets/tok.bin written by gen_tok.py.
+// matching llama.cpp's tokenizer (llama-vocab.cpp / unicode.cpp). Data: assets/tok.bin written by gen_tok.py. Also for Qwen3.5,
+// whose file models/qwen35_g4/hf2tok.py writes; its text should be in NFC already.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>

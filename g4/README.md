@@ -39,7 +39,7 @@ and libdl only. `backends/ggml` puts it under llama.cpp.
 |---|---|
 | `src/npu_g4.c`, `include/npu_g4.h` | the library: `g4_open`, `g4_alloc`, `g4_load[_file]`, `g4_run`, queued `g4_submit_*` / `g4_wait`, views, `g4_unload`, `g4_close` |
 | `tools/` | `g4run` (run programs), `g4desc` (DGC0 parse, no device), `g4pipe` (sync vs queued), `g4limit`, `g4viewbench`, `g4tfl` (load + time every program of a compiled tflite or `.litertlm`, in place); DGC0/FlatBuffer inspectors; `split_dgc0.py` (compiled tflite → program) |
-| `src/g4_tflite.c`, `include/g4_tflite.h` | compiled-tflite reader: the programs and their external weight segments without splitting the file, constant tensors (used by `models/gemma3_g4`) |
+| `src/g4_tflite.c`, `include/g4_tflite.h` | compiled-tflite reader: the programs and their external weight segments without splitting the file, constant tensors (used by `models/gemma3_g4` and `models/qwen35_g4`) |
 | `include/drm/edgetpu_accel.h` | uAPI of the mainline Linux DRM accel driver for this NPU (the driver is not upstream yet) |
 | `tools/layout/` | measure where each weight lands in a compiled FC program's params by running probe programs on the NPU (`fmap.py` bf16, `i4map.py` int4, `colmap.py`) |
 | `tools/gguf/` | build the recipe GGUF (dense tensors swapped from a BF16 donor) |

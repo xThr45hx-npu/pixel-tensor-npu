@@ -54,8 +54,12 @@ int g4_tfl_programs(const void *tfl, size_t n, uint64_t base_va, g4_tfl_prog *p,
     size_t nm = ref(f, fld(f, sg, 4)); if (nm) snprintf(P->name, sizeof P->name, "%.*s", (int)u32(f, nm), f.b + nm + 4);
     if (vlen(f, ops) != 1) return -1;
     size_t op = vtab(f, ops, 0), co = ref(f, fld(f, op, 5)), ins = ref(f, fld(f, op, 1));
-    if (!co) return -1;
-    P->dgc = f.b + co + 4; P->ndgc = u32(f, co);
+    if (co) { P->dgc = f.b + co + 4; P->ndgc = u32(f, co); }
+    else {      // a large one is after the FlatBuffer: large_custom_options_offset and _size
+      size_t lo = fld(f, op, 9), ls = fld(f, op, 10); if (!lo || !ls) return -1;
+      uint64_t o = u64(f, lo), n64 = u64(f, ls); if (!n64 || o > f.n || n64 > f.n - o) return -1;
+      P->dgc = f.b + o; P->ndgc = n64;
+    }
     for (uint32_t k = 0; k < vlen(f, ins); k++) {
       int32_t ti = vint(f, ins, k); if (ti < 0) continue;
       size_t t = vtab(f, tens, (uint32_t)ti), bf = fld(f, t, 2); uint32_t bi = bf ? u32(f, bf) : 0; uint64_t bn;

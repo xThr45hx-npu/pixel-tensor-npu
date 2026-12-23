@@ -8,7 +8,7 @@
 #include <string.h>
 #include "unicode_flags.h"
 
-enum { UF_NUMBER = 0x0002, UF_LETTER = 0x0004 };
+enum { UF_NUMBER = 0x0002, UF_LETTER = 0x0004, UF_MARK = 0x0010 };
 enum { T_NORMAL = 1, T_UNKNOWN = 2, T_CONTROL = 3, T_USER = 4, T_UNUSED = 5, T_BYTE = 6 };
 
 typedef struct { const char *s; uint32_t n; int32_t v; } hent;   // hash entry: key bytes, value
@@ -16,6 +16,7 @@ typedef struct { hent *e; uint32_t mask; } hmap;
 
 struct lfm_tok {
   char *buf; int n; int32_t bos;
+  int qwen;                                         // Qwen3.5 rules instead of LFM2's, see raw_fragment and bpe_word
   const char **text; uint16_t *len; uint8_t *type;   // stored token text (byte-encoded for normal tokens)
   char **piece; int *plen;                          // decoded bytes
   hmap vocab, merges;
@@ -67,7 +68,8 @@ static int cmp_special(const void *a, const void *b) { return cmp_len_desc(a, b,
 
 lfm_tok *tok_load(const char *path) {
   FILE *f = fopen(path, "rb"); if (!f) return NULL; fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-  lfm_tok *t = calloc(1, sizeof *t); t->buf = malloc(n); if (fread(t->buf, 1, n, f) != (size_t)n || memcmp(t->buf, "LFMTOK1", 8)) { fclose(f); return NULL; } fclose(f);
+  lfm_tok *t = calloc(1, sizeof *t); t->buf = malloc(n); if (fread(t->buf, 1, n, f) != (size_t)n || (memcmp(t->buf, "LFMTOK1", 8) && memcmp(t->buf, "QWNTOK1", 8))) { fclose(f); return NULL; } fclose(f);
+  t->qwen = t->buf[0] == 'Q';
   const char *p = t->buf + 8; uint32_t nt; memcpy(&nt, p, 4); p += 4; t->n = (int)nt;
   t->text = malloc(sizeof(char *) * nt); t->len = malloc(2 * nt); t->type = malloc(nt); t->piece = malloc(sizeof(char *) * nt); t->plen = malloc(sizeof(int) * nt);
   if (hinit(&t->vocab, nt)) return NULL;
@@ -124,7 +126,7 @@ static void add_bigram(const lfm_tok *t, const char *w, sym *S, heap *q, int l, 
   bigram b = { rk, l, r, S[l].n, S[r].n }; hpush(q, b);
 }
 static void bpe_word(const lfm_tok *t, const char *w, int wn, outv *o) {
-  const int32_t whole = hget(&t->vocab, w, wn); if (whole >= 0) { emit(o, whole); return; }   // ignore_merges
+  const int32_t whole = t->qwen ? -1 : hget(&t->vocab, w, wn); if (whole >= 0) { emit(o, whole); return; }   // ignore_merges
   sym *S = malloc(sizeof(sym) * (wn + 1)); int ns = 0; char *kb = malloc(2 * wn + 2); heap q = { 0 };
   for (int off = 0; off < wn;) { int cl = u8len((unsigned char)w[off]); if (cl > wn - off) cl = wn - off; S[ns].off = off; S[ns].n = cl; S[ns].prev = ns - 1; off += cl; S[ns].next = off == wn ? -1 : ns + 1; ++ns; }
   for (int i = 1; i < ns; ++i) add_bigram(t, w, S, &q, i - 1, i, kb);
@@ -143,7 +145,8 @@ static void bpe_word(const lfm_tok *t, const char *w, int wn, outv *o) {
 }
 static inline uint32_t cpt_at(const uint32_t *cp, size_t nc, size_t p) { return p < nc ? cp[p] : 0xFFFFFFFFu; }
 static inline uint16_t fl_at(const uint16_t *fl, size_t nc, size_t p) { return p < nc ? fl[p] : 0; }
-// ---- llama3 pre-split of one raw fragment, then byte encoding + BPE per word
+// ---- llama3 pre-split of one raw fragment, then byte encoding + BPE per word. Qwen3.5 differs in two things: marks (\p{M})
+// count as letters, and each digit is a word of its own.
 static void raw_fragment(const lfm_tok *t, const char *s, size_t n, outv *o) {
   uint32_t *cp = malloc(sizeof(uint32_t) * (n + 1)); size_t nc = 0;
   for (size_t i = 0; i < n;) { if ((unsigned char)s[i] == 0xFF) { ++i; continue; }   /* chat.c: '<' 0xFF '|' = text, not a control token */
@@ -152,7 +155,8 @@ static void raw_fragment(const lfm_tok *t, const char *s, size_t n, outv *o) {
   #define CPT(p) cpt_at(cp, nc, (p))                     // functions, not macros: callers pass ++pos
   #define FL(p) fl_at(fl, nc, (p))
   #define ISWS(f) ((f) & 0x100)
-  #define ISL(f) ((f) & UF_LETTER)
+  const uint16_t letter = t->qwen ? UF_LETTER | UF_MARK : UF_LETTER; const size_t digits = t->qwen ? 1 : 3;
+  #define ISL(f) ((f) & letter)
   #define ISN(f) ((f) & UF_NUMBER)
   char *wb = malloc(4 * 3 * (nc + 1) + 8); size_t prev = 0;
   #define ADD(end) do { size_t e_ = (end); if (e_ > prev) { int wn = 0; for (size_t k = prev; k < e_; ++k) { char u[4]; int ul = utf8_put(cp[k], u); for (int z = 0; z < ul; ++z) { const uint8_t by = (uint8_t)u[z]; memcpy(wb + wn, t->benc[by], t->blen[by]); wn += t->blen[by]; } } bpe_word(t, wb, wn, o); } prev = e_; } while (0)
@@ -168,7 +172,7 @@ static void raw_fragment(const lfm_tok *t, const char *s, size_t n, outv *o) {
       if (ISL(f) || ISL(FL(pos + 1))) { ++pos; while (ISL(FL(pos))) ++pos; ADD(pos); continue; }
     }
     if (ISN(f)) {                                       // \p{N}{1,3}
-      size_t ini = pos; while (ISN(FL(pos))) { if (++pos - ini >= 3) { ADD(pos); ini = pos; } } ADD(pos); continue;
+      size_t ini = pos; while (ISN(FL(pos))) { if (++pos - ini >= digits) { ADD(pos); ini = pos; } } ADD(pos); continue;
     }
     uint16_t f2 = c == ' ' ? FL(pos + 1) : f;           // <space>?[^\s\p{L}\p{N}]+[\r\n]*
     if (!(ISWS(f2) | ISL(f2) | ISN(f2)) && f) {

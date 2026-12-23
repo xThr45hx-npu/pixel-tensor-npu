@@ -140,6 +140,8 @@ templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://hug
   stock Android. With the earlier int4 + Hadamard file it was already faster than Google's own stack on the same phone: 19.4 tok/s decode and
   626 tok/s prefill (21.2–21.6 / 625–640 on mainline Linux) vs 16.35 / 539 for Google's LiteRT-LM
   v0.17 CLI.
+- **Qwen3.5 2B chat on the Tensor G4** (`models/qwen35_g4`): the linear-attention model, fully on the NPU, with the scripts that compile it
+  with Google's Tensor SDK; 13.9 tok/s on mainline Linux.
 - **EmbeddingGemma-300M** straight from its DGC0 program (`models/embeddinggemma`): output bit-identical to LiteRT,
   C OpenAI `/v1/embeddings` server with a C SentencePiece tokenizer (1,680/1,680 lines identical to sentencepiece).
 - **LiteRT compiler plugin** (`backends/litert_plugin`) that serves precompiled programs to unchanged LiteRT apps.
