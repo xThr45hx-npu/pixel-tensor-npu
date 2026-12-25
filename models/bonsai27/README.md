@@ -1,7 +1,8 @@
 # bonsai_npu — Bonsai-27B (1-bit) on the Tensor G6 NPU
 
 A C engine that runs PrismML's Bonsai-27B (qwen35 hybrid: 48 DeltaNet + 16 attention layers, `Q1_0_g128` weights) with every
-weight matmul on the G6 NPU. llama.cpp is used only for the vocabulary (tokenizer / detokenizer).
+weight matmul on the G6 NPU. It chats in the terminal, as an OpenAI-style server, or on its own chat page, and it can read
+**pictures**. llama.cpp is used for the vocabulary (tokenizer / detokenizer) and for the picture encoder.
 
 ## Results (Pixel 11 Pro XL)
 - **132 NPU programs** (64 × input projections + 64 × MLP, 4 LM-head parts), **3.76 GB of weights at ~1.17 bits/weight**
@@ -17,21 +18,49 @@ weight matmul on the G6 NPU. llama.cpp is used only for the vocabulary (tokenize
 - **Speculative decoding:** prompt-lookup drafts or PrismML's DSpark drafter (`dspark.c`, CPU trunk, LM head shared with the
   target on the NPU), verified in one T=4 pass.
 
+- **With the drafter** (2026-12-24, greedy, same text every run): a story 6.2 tok/s, code 11.8 tok/s.
+
+## Chat page and pictures
+```sh
+# in the llama.cpp (turboquant) tree, once:
+git apply /path/to/pixel-tensor-npu/llama/patches/turbo3-cpu-fast.patch    # picture encoder about 2x faster
+cmake -B build -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release && cmake --build build -j4 --target llama mtmd
+# here:
+LLAMA_DIR=/path/to/llama.cpp ./build.sh
+./bonsai-web /path/to/models       # opens http://127.0.0.1:8127/ in the browser, Ctrl-C stops it
+```
+`/path/to/models` holds `Bonsai-27B-Q1_0.gguf`, `Bonsai-27B-dspark-Q4_1.gguf` and `Bonsai-27B-mmproj-Q8_0.gguf` from
+[prism-ml/Bonsai-27B-gguf](https://huggingface.co/prism-ml/Bonsai-27B-gguf), and the folder `Bonsai-27B-Tensor_G6/` (see below).
+The server needs root (`su`) and listens on the phone only (127.0.0.1).
+
+- PNG and JPEG, several per chat. Programs send them as `data:` URLs in `image_url`, like with OpenAI's API.
+- The first word takes about 35 s with 256 rows per picture (`"detail": "low"`) and about 75 s with 576. Most of that is the
+  27B reading the rows on the NPU. The encoder itself runs on the CPU, in its own process without root rights.
+- In our tests it read a receipt, told left from right, and kept two pictures apart. It misread small, odd lettering, and
+  llama.cpp misread the same picture.
+- Memory: about 6.5 GB free for text, about 8 GB for pictures. If there is not enough, the page says so.
+- Don't switch the encoder to the GPU: this graph hung our phone's GPU until a reboot.
+
 ## Files
 | file | what |
 |---|---|
 | `bonsai_npu.c` | the engine: DarwinnApi2 device/buffers/graphs, per-layer program chaining, DeltaNet + attention host side, KV segments, chat/sampling, speculative decode |
+| `bonsai_serve.inc`, `webui.html` | the server (`--serve PORT`: `/v1/chat/completions` with streaming, tools, pictures) and the chat page it contains |
+| `vision.inc`, `pics.inc`, `bnv_enc.cpp`, `bnv_proto.h`, `img_head.h` | pictures: checks, positions, and the encoder process (llama.cpp's Qwen3-VL graph on the CPU) |
+| `att_frozen.inc`, `att_prep.inc` | KV cache as live NPU weights; attention prep on the CPU |
+| `draft_pick.inc` | which drafts to check next |
+| `bonsai_state_w.inc` | save and load a whole chat (`BN_STATE` = folder, default `~/.bonsai27`) |
+| `guard.c`, `bonsai-web` | start script; `guard` makes sure the server never stays behind |
 | `dspark.c/.h` | DSpark drafter (follows PrismML-Eng/llama.cpp `src/models/dspark.cpp`, MIT) |
 | `gpu_att.c/.h`, `gatt_test.c` | attention prep/post on the PowerVR GPU via OpenCL on the NPU's dma-bufs (exact vs CPU; not wired in: ~0.3 ms per-call sync floor) |
-| `bn_vision.cpp`, `bnv_test.c` | vision front end (llama.cpp mtmd Qwen3-VL clip on the GPU via Vulkan), built as `libbn_vision.so` |
 | `gemm_bench.c` | Q8_0 GEMM on the PowerVR GPU at the vision-encoder shapes |
 | `ref_logits.c`, `tok_test.c` | llama.cpp CPU reference logits; tokenizer check |
-| `santafe_stub.c`, `build.sh` | build: `LLAMA_DIR=<built llama.cpp turboquant tree> ./build.sh` |
+| `santafe_stub.c`, `build.sh` | build: `LLAMA_DIR=<built llama.cpp turboquant tree> ./build.sh` (the cmake line is in the script) |
 
 ## Not included
 The compiled NPU programs (`desc`/`p0`/`p1`/`p2` parts under `<model_dir>`) are published on Hugging Face:
 [`xThr45hx/Bonsai-27B-Tensor_G6`](https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6) (`Bonsai-27B-Tensor_G6/` = the
-`<model_dir>`; fused layout, 4.4 GB incl. the DSpark drafter programs). The offline tooling that builds them is not part of
+`<model_dir>`; fused layout, 4.4 GB incl. the DSpark drafter programs). `attn_w/`, `dn/t4d` and `dn/cm4` were added for this version. The offline tooling that builds them is not part of
 this repository (see `NOTICE`). The engine runs as root today (`/dev/edgetpu-soc`); the no-root app
 path documented for the LFM backend has not been tried with it yet.
 

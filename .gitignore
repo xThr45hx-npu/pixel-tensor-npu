@@ -20,3 +20,6 @@ tools/sys/lmk_guard
 tools/g6cpu
 tools/udmabuf_cost
 *.pkl
+models/bonsai27/bonsai_npu
+models/bonsai27/bnv_enc
+models/bonsai27/guard

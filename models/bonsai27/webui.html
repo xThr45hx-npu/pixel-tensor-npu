@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="color-scheme" content="light dark">
+<title>Local chat</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23141a15'/%3E%3Cpath d='M8 9h16v11H15l-5 4v-4H8z' fill='%23b4ec3f'/%3E%3C/svg%3E">
+<style>
+:root{--bg:#f4f6f3;--panel:#fff;--ink:#141a15;--dim:#5d6a5f;--line:#d9dfd8;--accent:#3d7a00;--on:#fff;--user:#e4ecdf;--code:#eaeee8;--bad:#b3261e;--r:14px}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1310;--panel:#171d18;--ink:#e6ece6;--dim:#93a196;--line:#29322b;--accent:#b4ec3f;--on:#10160a;--user:#222c21;--code:#0a0d0b;--bad:#ff8a80}}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,-apple-system,Roboto,sans-serif;display:flex;flex-direction:column;-webkit-text-size-adjust:100%}
+button,select,textarea,input{font:inherit;color:inherit}
+button{background:none;border:0;border-radius:10px;padding:8px 10px;min-height:40px;cursor:pointer}
+button:disabled{opacity:.4;cursor:default}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+header{display:flex;align-items:center;gap:4px;padding:max(8px,env(safe-area-inset-top)) 10px 8px;border-bottom:1px solid var(--line)}
+header h1{font-size:15px;font-weight:600;margin:0;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--dim);margin-right:8px;vertical-align:1px}
+#dot.up{background:var(--accent)}#dot.down{background:var(--bad)}
+svg{width:22px;height:22px;display:block;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+main{flex:1;overflow-y:auto;overscroll-behavior:contain;padding:18px 14px 8px}
+.col{max-width:760px;margin:0 auto}
+.msg{margin:0 0 22px;overflow-wrap:anywhere}
+.user{background:var(--user);border-radius:var(--r);padding:10px 14px;margin-left:auto;width:fit-content;max-width:88%;white-space:pre-wrap}
+.body>:first-child{margin-top:0}.body>:last-child{margin-bottom:0}
+.body p{margin:0 0 .8em}.body ul,.body ol{margin:0 0 .8em;padding-left:1.4em}.body h3{font-size:1.08em;margin:1.1em 0 .4em}
+.body blockquote{margin:0 0 .8em;padding-left:12px;border-left:3px solid var(--line);color:var(--dim)}
+.body a{color:var(--accent)}
+code{font:.88em/1.5 ui-monospace,Menlo,Consolas,monospace;background:var(--code);border-radius:5px;padding:.12em .35em}
+.pre{position:relative;margin:0 0 .9em}
+pre{margin:0;background:var(--code);border:1px solid var(--line);border-radius:10px;padding:12px;overflow-x:auto}pre code{background:none;padding:0}
+.pre button{position:absolute;top:4px;right:4px;font-size:13px;min-height:32px;padding:4px 9px;background:var(--panel);border:1px solid var(--line)}
+.tw{overflow-x:auto;margin:0 0 .9em}table{border-collapse:collapse;font-size:.94em}th,td{border:1px solid var(--line);padding:5px 9px;text-align:left}
+details.think{margin:0 0 12px;color:var(--dim);font-size:.93em}details.think summary{cursor:pointer;padding:4px 0}details.think div{white-space:pre-wrap;border-left:2px solid var(--line);padding-left:12px}
+.meta{display:flex;align-items:center;gap:2px;color:var(--dim);font-size:13px;font-variant-numeric:tabular-nums;margin-top:6px}.meta span{margin-right:auto}
+.meta button{font-size:13px;min-height:36px;padding:4px 10px;flex:none;white-space:nowrap}
+.err{color:var(--bad)}
+.wait{display:inline-block;width:8px;height:18px;background:var(--accent);border-radius:2px;vertical-align:-3px;animation:b 1s steps(2) infinite}@keyframes b{50%{opacity:.15}}
+@media (prefers-reduced-motion:reduce){.wait{animation:none}}
+#empty{color:var(--dim);padding-top:16vh;text-align:center}#empty b{display:block;color:var(--ink);font-size:21px;font-weight:600;margin-bottom:6px}
+footer{padding:6px 12px max(10px,env(safe-area-inset-bottom))}
+#box{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:6px 6px 6px 14px}
+#box:focus-within{border-color:var(--accent)}
+#in{display:block;width:100%;border:0;outline:0;background:none;resize:none;padding:8px 8px 4px 0;max-height:38vh;line-height:1.45;overflow-y:hidden}
+.row{display:flex;align-items:center;gap:6px}
+.row label{color:var(--dim);font-size:14px;display:flex;align-items:center;gap:4px}
+select{background:none;border:0;min-height:40px;color:var(--ink)}select option{color:#111;background:#fff}
+#att{display:none;align-items:center;gap:10px;padding:8px 8px 4px 0}#att.on{display:flex}#att img{height:60px;max-width:104px;object-fit:cover;border-radius:9px;background:var(--code)}
+#att label{color:var(--dim);font-size:14px;min-width:0}#att select{display:block;max-width:100%;min-height:36px;padding:0}#att button{margin-left:auto}
+#note{color:var(--dim);font-size:13px;margin:0 4px 8px}#note.err{color:var(--bad)}#note:empty{display:none}
+.user img{display:block;max-width:min(100%,200px);max-height:200px;border-radius:9px;margin:2px 0 6px}.user .gone{display:block;color:var(--dim);font-size:13px;margin-bottom:6px;white-space:normal}
+.wt{margin:0;font-variant-numeric:tabular-nums}.wt small{display:block;color:var(--dim);font-size:13px}
+#ctx{margin-left:auto;color:var(--dim);font-size:13px;font-variant-numeric:tabular-nums}
+#go{background:var(--accent);color:var(--on);border-radius:50%;width:42px;height:42px;padding:10px}
+dialog{border:1px solid var(--line);border-radius:var(--r);background:var(--panel);color:var(--ink);width:min(94vw,460px);max-height:84vh;padding:16px;overflow:auto}
+dialog::backdrop{background:#0008}dialog h2{font-size:17px;margin:0 0 10px}
+dialog .item{display:flex;align-items:center;border-bottom:1px solid var(--line)}dialog .item button:first-child{flex:1;min-width:0;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+dialog label{display:block;margin:0 0 12px;font-size:14px;color:var(--dim)}dialog textarea,dialog input{display:block;width:100%;margin-top:4px;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:9px;font-size:16px}
+.end{display:flex;justify-content:flex-end;gap:6px;margin-top:12px}.main{background:var(--accent);color:var(--on)}
+</style>
+</head>
+<body>
+<header>
+<button id="bHist" aria-label="Saved chats"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h10"/></svg></button>
+<h1><span id="dot"></span><span id="name">connecting</span></h1>
+<button id="bSet" aria-label="Settings"><svg viewBox="0 0 24 24"><path d="M4 8h9M17 8h3M4 16h3M11 16h9"/><circle cx="15" cy="8" r="2"/><circle cx="9" cy="16" r="2"/></svg></button>
+<button id="bNew" aria-label="New chat"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+</header>
+<main id="scroll"><div class="col" id="log" aria-live="off"></div></main>
+<footer><div class="col"><p id="note" role="status"></p><div id="box">
+<div id="att"><img id="aImg" alt="Picture to send"><label>Reading it <select id="q"><option value="low">fast, about 35 s</option><option value="high">detailed, about 70 s</option></select></label><button id="aDel" aria-label="Remove the picture"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+<textarea id="in" rows="1" placeholder="Message" aria-label="Message"></textarea>
+<div class="row"><button id="bPic" aria-label="Add a picture" hidden><svg viewBox="0 0 24 24"><path d="M4 8h3.5L9 5.5h6L16.5 8H20v11H4z"/><circle cx="12" cy="13" r="3.4"/></svg></button><input id="file" type="file" accept="image/*" aria-label="Picture file" hidden>
+<label>Thinking <select id="think"><option value="none">off</option><option value="high">on</option></select></label>
+<span id="ctx"></span><button id="go" aria-label="Send"></button></div>
+</div></div></footer>
+<dialog id="dHist"><h2>Saved chats</h2><div id="list"></div><div class="end"><button data-close>Close</button></div></dialog>
+<dialog id="dSet"><h2>Settings</h2>
+<label>Instructions for the model<textarea id="sys" rows="4" placeholder="Optional, sent before every chat"></textarea></label>
+<label>Temperature (empty = the server's own)<input id="temp" type="number" min="0" max="2" step="0.1" inputmode="decimal"></label>
+<label>Longest answer in tokens (empty = 4096)<input id="maxt" type="number" min="1" step="1" inputmode="numeric"></label>
+<label>Access token (only if the server asks for one)<input id="tok" type="password" autocomplete="off"></label>
+<div class="end"><button data-close>Cancel</button><button class="main" id="save">Save</button></div></dialog>
+<script>
+'use strict';
+const $=i=>document.getElementById(i),KEY='localchat.v1';
+const SEND='<svg viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></svg>',STOP='<svg viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor"/></svg>';
+let db={chats:[],set:{},think:'none'},cur=null,ctl=null,nctx=0,att=null,making=false;
+// Pictures: the whole picture stays in memory only (full: message -> data URL) and goes to the server with every request of this chat; saved chats keep a small preview.
+const full=new WeakMap(),LOST='[A picture was here. It is no longer available, you cannot see it.]',gone=m=>m.pic&&!full.has(m),okPic=u=>typeof u==='string'&&/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(u);
+function scaled(src,w,h){ // in halves, so that small text in a large photo stays readable; white under see-through pictures; drawing it again drops everything that is not pixels (place, camera, time)
+  for(let s=src,W=src.width,H=src.height;;){const last=W<=w*2,c=document.createElement('canvas');c.width=last?w:Math.ceil(W/2);c.height=last?h:Math.ceil(H/2);const g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,c.width,c.height);g.imageSmoothingQuality='high';g.drawImage(s,0,0,c.width,c.height);if(last)return c;s=c;W=c.width;H=c.height}}
+async function shrink(f){
+  let b;try{b=await createImageBitmap(f,{imageOrientation:'from-image'})}catch(e){throw new Error('This file cannot be opened as a picture.')}
+  const fit=(n,q)=>{const k=Math.min(1,n/Math.max(b.width,b.height));return scaled(b,Math.max(1,Math.round(b.width*k)),Math.max(1,Math.round(b.height*k))).toDataURL('image/jpeg',q)};
+  const r={url:fit(1280,.88),thumb:fit(200,.7)};b.close();if(!okPic(r.url)||!okPic(r.thumb))throw new Error('This picture is too large for the browser.');return r}
+function setAtt(a){att=a;$('att').classList.toggle('on',!!a);if(a)$('aImg').src=a.thumb;else $('aImg').removeAttribute('src');size()}
+function note(t,bad){$('note').textContent=t||'';$('note').className=bad?'err':''}
+function lost(){note(cur&&cur.msgs.some(gone)?'The picture in this chat is gone: the page was reloaded and only a small preview is kept. The model cannot see it any more. Add it again to ask about it.':'')}
+async function pick(f){if(!f||making)return;making=true;note('Preparing the picture');size();try{setAtt(await shrink(f));lost()}catch(e){note(e.message,true)}making=false;size()}
+const content=m=>{if(!m.pic)return m.content;const u=full.get(m);return u?[{type:'image_url',image_url:{url:u,detail:m.pic.d}},...(m.content?[{type:'text',text:m.content}]:[])]:LOST+(m.content?'\n'+m.content:'')};
+try{const d=JSON.parse(localStorage.getItem(KEY));if(d&&Array.isArray(d.chats))db=Object.assign(db,d)}catch(e){}
+function store(){for(;;){try{localStorage.setItem(KEY,JSON.stringify(db));return}catch(e){if(db.chats.length<2)return;db.chats.pop()}}}
+const esc=s=>s.replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+function inline(s){ // s is raw text; everything is escaped before any tag is added
+  const keep=[],k=h=>'\u0001'+(keep.push(h)-1)+'\u0002';
+  s=s.replace(/[\u0001\u0002]/g,'').replace(/(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)/g,(m,a,c)=>k('<code>'+esc(c)+'</code>'));
+  s=s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,(m,t,u)=>k('<a rel="noopener noreferrer" target="_blank" href="'+esc(u)+'">'+esc(t)+'</a>'));
+  s=esc(s).replace(/\*\*(?=\S)([\s\S]*?\S)\*\*/g,'<strong>$1</strong>').replace(/(^|[^*\w])\*(?=[^\s*])([^*\n]*?[^\s*])\*(?![*\w])/g,'$1<em>$2</em>');
+  for(let i=0;i<3;i++)s=s.replace(/\u0001(\d+)\u0002/g,(m,n)=>keep[n]);return s}
+function md(t){
+  const L=t.replace(/\r/g,'').split('\n'),o=[];let i=0;const cells=r=>r.trim().replace(/^\||\|$/g,'').split('|').map(c=>inline(c.trim()));
+  const special=l=>/^\s*(```|#{1,6}\s|[-*+]\s|\d+[.)]\s|>)/.test(l);
+  while(i<L.length){let l=L[i],m;
+    if(!l.trim()){i++;continue}
+    if((m=l.match(/^\s*(```+)/))){const f=m[1],c=[];i++;while(i<L.length&&!L[i].trim().startsWith(f))c.push(L[i++]);i++;o.push('<div class="pre"><pre><code>'+esc(c.join('\n'))+'</code></pre><button data-copy>Copy</button></div>');continue}
+    if((m=l.match(/^\s*#{1,6}\s+(.*)/))){o.push('<h3>'+inline(m[1])+'</h3>');i++;continue}
+    if(/^\s*([-*_])(\s*\1){2,}\s*$/.test(l)){o.push('<hr>');i++;continue}
+    if(l.includes('|')&&i+1<L.length&&/^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$/.test(L[i+1])){let h='<div class="tw"><table><tr><th>'+cells(l).join('</th><th>')+'</th></tr>';i+=2;while(i<L.length&&L[i].includes('|'))h+='<tr><td>'+cells(L[i++]).join('</td><td>')+'</td></tr>';o.push(h+'</table></div>');continue}
+    if(/^\s*>/.test(l)){const c=[];while(i<L.length&&/^\s*>/.test(L[i]))c.push(inline(L[i++].replace(/^\s*>\s?/,'')));o.push('<blockquote>'+c.join('<br>')+'</blockquote>');continue}
+    if((m=l.match(/^\s*([-*+]|\d+[.)])\s+/))){const n=/\d/.test(m[1]),re=n?/^\s*\d+[.)]\s+/:/^\s*[-*+]\s+/,it=[],st=n?parseInt(m[1]):1,ind=l.search(/\S/);
+      while(i<L.length){if(re.test(L[i])&&L[i].search(/\S/)<ind+2)it.push([L[i++].replace(re,'')]);else if(L[i].trim()&&/^\s{2,}/.test(L[i])&&!/^\s*```/.test(L[i]))it[it.length-1].push(L[i++].replace(/^\s*[-*+]\s+/,'\u2022 ').trim());else if(!L[i].trim()&&i+1<L.length&&re.test(L[i+1]))i++;else break}
+      o.push((n?'<ol start="'+st+'">':'<ul>')+it.map(x=>'<li>'+x.map(inline).join('<br>')+'</li>').join('')+(n?'</ol>':'</ul>'));continue}
+    const c=[l];i++;while(i<L.length&&L[i].trim()&&!special(L[i]))c.push(L[i++]);o.push('<p>'+c.map(inline).join('<br>')+'</p>')}
+  return o.join('')}
+const box=$('scroll'),near=()=>box.scrollHeight-box.scrollTop-box.clientHeight<90,down=()=>{box.scrollTop=box.scrollHeight};
+function fill(el,m,live,w){
+  let h='';if(m.think)h+='<details class="think"'+(live&&!m.content?' open':'')+'><summary>'+(live&&!m.content?'Thinking':'Thought about it')+'</summary><div>'+esc(m.think)+'</div></details>';
+  h+='<div class="body">'+md(m.content||'')+(live&&w?'<p class="wt"><span class="wait"></span> '+esc(w[0])+'<small>'+esc(w[1])+'</small></p>':live?'<span class="wait"></span>':'')+'</div>';if(m.err)h+='<p class="err">'+esc(m.err)+'</p>';
+  if(!live)h+='<div class="meta"><span>'+esc(m.info||'')+'</span><button data-act="copy">Copy</button><button data-act="again">Retry</button></div>';el.innerHTML=h}
+function node(m,i){const e=document.createElement('div');e.className='msg '+(m.role==='user'?'user':'bot');e.dataset.i=i;if(m.role==='user'){e.textContent=m.content;
+  if(m.pic){if(gone(m)){const g=document.createElement('span');g.className='gone';g.textContent='Only this preview is left.';e.prepend(g)}if(okPic(m.pic.t)){const g=new Image();g.alt='Picture you sent';g.src=m.pic.t;e.prepend(g)}}}
+  else fill(e,m,false);return e}
+function draw(){const g=$('log');g.textContent='';const M=cur?cur.msgs:[];if(!M.length)g.innerHTML='<div id="empty"><b>Runs on this phone</b>Nothing you type and no picture leaves it.</div>';M.forEach((m,i)=>g.append(node(m,i)));ctxShow();lost();down()}
+function ctxShow(){const u=cur&&cur.used;$('ctx').textContent=u&&nctx?Math.max(1,Math.round(u/nctx*100))+'% full':''}
+function busy(b){$('go').innerHTML=b?STOP:SEND;$('go').setAttribute('aria-label',b?'Stop':'Send');$('go').disabled=!b&&(making||!$('in').value.trim()&&!att)}
+function head(j){const h=j?{'Content-Type':'application/json'}:{};if(db.set.tok)h.Authorization='Bearer '+db.set.tok;return h}
+async function ping(){try{const r=await fetch('v1/models',{headers:head()});if(r.status===401){$('dot').className='down';$('name').textContent='token needed: open Settings';return}
+    const d=(await r.json()).data[0];nctx=d.meta&&d.meta.n_ctx||0;$('bPic').hidden=!(d.meta&&d.meta.pictures);$('name').textContent=d.id;document.title=d.id;$('dot').className='up';ctxShow()}
+  catch(e){if(!ctl){$('dot').className='down';$('name').textContent='server is not running'}}}
+async function answer(){
+  const C=cur,m={role:'assistant',content:'',think:''},st=near();C.msgs.push(m);const el=node(m,C.msgs.length-1);$('log').append(el);if(st)down();
+  const body={stream:true,messages:C.msgs.slice(0,-1).filter(x=>x.content||x.pic).map(x=>x.role==='assistant'&&x.think?{role:x.role,content:x.content,reasoning_content:x.think}:{role:x.role,content:content(x)}),reasoning_effort:db.think};
+  if(db.set.sys)body.messages.unshift({role:'system',content:db.set.sys});if(db.set.temp!==''&&db.set.temp!=null)body.temperature=+db.set.temp;if(db.set.maxt)body.max_tokens=+db.set.maxt;
+  const q=C.msgs[C.msgs.length-2],fresh=full.has(q),pics=C.msgs.some(x=>full.has(x)),t0=Date.now();let open=false,part='';   // what the user sees while a picture is read: the phase, the seconds so far, and the share the server reports
+  const wait=()=>{const s=Math.floor((Date.now()-t0)/1000);if(m.content||m.think||!pics||(!fresh&&s<3))return null;return[(fresh?(open?'Reading the picture: ':'Looking at the picture: '):'Reading this chat and its picture again: ')+s+' s'+part,fresh?(q.pic.d==='low'?'Usually about 35 s, longer when the phone is warm.':'Usually about 70 s, longer when the phone is warm.'):'']};
+  ctl=new AbortController();busy(true);let raf=0,done=false,back=false;const paint=()=>{raf=0;if(cur!==C||done)return;const s=near(),d=el.querySelector('details'),op=d&&d.open;fill(el,m,true,wait());const n=el.querySelector('details');if(n&&d&&m.content)n.open=op&&d.dataset.t==='1';if(s)down()};
+  paint();if(st)down();const tick=pics?setInterval(paint,1000):0;
+  try{const r=await fetch('v1/chat/completions',{method:'POST',headers:head(true),body:JSON.stringify(body),signal:ctl.signal});
+    if(!r.ok){let t='Error '+r.status;try{t=(await r.json()).error.message}catch(e){}throw new Error(t)}
+    open=true;const rd=r.body.getReader(),dec=new TextDecoder();let b='',end=false;
+    while(!end){const x=await rd.read();if(x.done)break;b+=dec.decode(x.value,{stream:true});let p;
+      while((p=b.indexOf('\n\n'))>=0){const l=b.slice(0,p);b=b.slice(p+2);const pr=l.match(/^: read (\d+) of (\d+)$/);if(pr){part=', '+Math.floor(100*pr[1]/pr[2])+' %';if(!raf)raf=requestAnimationFrame(paint)}if(!l.startsWith('data: '))continue;const s=l.slice(6);if(s==='[DONE]'){end=true;break}
+        const j=JSON.parse(s);if(j.error)throw new Error(j.error.message);const c=j.choices&&j.choices[0];if(c&&c.delta){if(c.delta.reasoning_content)m.think+=c.delta.reasoning_content;if(c.delta.content)m.content+=c.delta.content}
+        if(c&&c.finish_reason==='length')m.err='Stopped at the length limit.';
+        if(j.usage)C.used=j.usage.total_tokens;if(j.timings){const t=j.timings;m.info=t.predicted_per_second.toFixed(1)+' tok/s, '+t.predicted_n+' tokens'+(fresh?', picture read in '+Math.round(((t.picture_ms||0)+t.prompt_ms)/1000)+' s':'')}
+        if(!raf)raf=requestAnimationFrame(paint)}}
+    if(!end&&!m.err)m.err='The connection closed before the answer was finished.'
+  }catch(e){if(e.name==='AbortError'){m.info='Stopped';back=fresh&&!m.content&&!m.think&&cur===C&&!att&&!$('in').value.trim()}else m.err=e instanceof TypeError?'No answer from the server. Is it still running?':e.message}
+  clearInterval(tick);done=true;ctl=null;
+  if(back){ // stopped before the picture was read: take the message back, else the next question would have to wait for this picture again
+    C.msgs.length-=2;db.chats=db.chats.filter(x=>x!==C);if(C.msgs.length)db.chats.unshift(C);else cur=null;store();draw();$('in').value=q.content;$('q').value=q.pic.d;setAtt({url:full.get(q),thumb:q.pic.t});busy(false);note('Stopped. Your message is back in the box.');ping();return}
+  m.content=m.content.trim();C.t=Date.now();db.chats=[C,...db.chats.filter(x=>x!==C)].slice(0,100);store();busy(false);if(cur===C){const s=near();fill(el,m,false);ctxShow();if(s)down()}ping()}
+function send(){const t=$('in').value.trim();if(!t&&!att||ctl||making)return;if(/^\/(clear|new|reset)$/i.test(t)){$('in').value='';size();$('bNew').click();return}if(!cur)cur={id:Date.now(),msgs:[]};if(!cur.msgs.length)$('log').textContent='';cur.title=cur.title||(t||'Picture').slice(0,80);
+  const u={role:'user',content:t};if(att){u.pic={t:att.thumb,d:$('q').value};full.set(u,att.url);setAtt(null)}cur.msgs.push(u);lost();$('log').append(node(cur.msgs[cur.msgs.length-1],cur.msgs.length-1));$('in').value='';size();down();answer()}
+function size(){const i=$('in');i.style.height='auto';i.style.height=i.scrollHeight+'px';i.style.overflowY=i.scrollHeight>i.clientHeight+2?'auto':'hidden';if(!ctl)$('go').disabled=making||!i.value.trim()&&!att}
+async function copy(t,b){try{await navigator.clipboard.writeText(t);b.textContent='Copied'}catch(e){b.textContent='Copy failed'}setTimeout(()=>b.textContent='Copy',1400)}
+$('go').onclick=()=>ctl?ctl.abort():send();$('in').oninput=size;
+$('in').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&matchMedia('(pointer:fine)').matches){e.preventDefault();send()}};
+$('log').addEventListener('toggle',e=>{if(e.target.open)e.target.dataset.t='1'},true);
+$('log').onclick=e=>{const b=e.target.closest('button');if(!b)return;if('copy' in b.dataset){copy(b.parentNode.querySelector('code').textContent,b);return}
+  const el=b.closest('.msg'),i=+el.dataset.i;if(b.dataset.act==='copy')copy(cur.msgs[i].content,b);if(b.dataset.act==='again'&&!ctl){cur.msgs.length=i;draw();answer()}};
+$('bNew').onclick=()=>{if(ctl)ctl.abort();cur=null;draw();$('in').focus()};
+$('bHist').onclick=()=>{const L=$('list');L.textContent='';if(!db.chats.length)L.textContent='No saved chats yet.';
+  db.chats.forEach(c=>{const d=document.createElement('div');d.className='item';const a=document.createElement('button'),x=document.createElement('button');a.textContent=c.title||'Chat';a.onclick=()=>{if(ctl)ctl.abort();cur=c;draw();$('dHist').close()};
+    x.textContent='Delete';x.onclick=()=>{if(x.dataset.s){db.chats=db.chats.filter(y=>y!==c);store();if(cur===c){if(ctl)ctl.abort();cur=null;draw()}d.remove()}else{x.dataset.s=1;x.textContent='Sure?';x.className='err'}};d.append(a,x);L.append(d)});$('dHist').showModal()};
+$('bSet').onclick=()=>{for(const k of['sys','temp','maxt','tok'])$(k).value=db.set[k]??'';$('dSet').showModal()};
+$('save').onclick=()=>{for(const k of['sys','temp','maxt','tok'])db.set[k]=$(k).value.trim();store();$('dSet').close();ping()};
+document.querySelectorAll('[data-close]').forEach(b=>b.onclick=()=>b.closest('dialog').close());
+$('bPic').onclick=()=>$('file').click();$('file').onchange=()=>{const f=$('file').files[0];$('file').value='';pick(f)};$('aDel').onclick=()=>{setAtt(null);$('in').focus()};
+if(db.think!=='none')db.think='high';$('think').value=db.think;$('q').value=db.q==='high'?'high':'low';$('q').onchange=()=>{db.q=$('q').value;store()};$('think').onchange=()=>{db.think=$('think').value;store()};
+busy(false);draw();ping();setInterval(()=>{if(!ctl&&!document.hidden)ping()},15000);
+</script>
+</body>
+</html>

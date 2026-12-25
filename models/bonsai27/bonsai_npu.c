@@ -1,5 +1,5 @@
 // bonsai_npu — Bonsai-27B (qwen35, Q1_0_g128) text decode on the Tensor G6 NPU.
-//   NPU (DarwinnApi2, own per-layer programs with Huffman-compressed 1-bit parameters, ~1.17 bits/weight; programs are built offline, not part of this repo):
+//   NPU (DarwinnApi2, 1-bit weights + fp16 scales, Huffman-compressed, 1.17 bits/weight):
 //     per layer  L<nn>_in  : rmsnorm(attn_norm) + fused input projections
 //                L<nn>_mlp : out-proj + residual + rmsnorm(post_attention_norm) + SwiGLU MLP + residual
 //     head0..3             : rmsnorm(output_norm) + LM head (vocab rows j*65536 ..)
@@ -34,6 +34,7 @@
 #include <arm_neon.h>
 #include <sched.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/syscall.h>
 #include "gguf.h"
 #include "llama.h"
@@ -55,6 +56,7 @@ API(void *, VirtualDevice_GetBufferFactory, (void *))
 API(St, VirtualDevice_RegisterGraphWithExternalParameter, (void *, const void *, size_t, int, int, int, int, void **, size_t, void **))
 API(St, Graph_GetInputTensor, (void *, int, void **))
 API(St, Graph_GetOutputTensor, (void *, int, void **))
+API(St, Graph_SetExternalParameter, (void *, int, void *))
 API(size_t, TensorInfo_SizeBytes, (void *))
 API(void *, AllocateMemoryOptions2, (int, int, int, int))
 API(St, BufferFactory_ImportBufferByFd, (void *, void *, int, int, size_t, size_t, void **))
@@ -71,6 +73,7 @@ API(St, Request_Wait, (void *))
 API(void, Request_Free, (void *))
 API(St, VirtualDevice_CreateTpuAndMemoryWakeLock, (void *, int, int, void **))
 API(St, VirtualDevice_CreateAcquireWakeLockRequest, (void *, void *, void **))
+API(St, VirtualDevice_CreateReleaseWakeLockRequest, (void *, void *, void **))
 #define OK(call, what) do { St _s = (call); if (_s.code) { fprintf(stderr, "[npu] %s failed: %llu %s\n", what, \
   (unsigned long long)_s.code, _s.msg ? _s.msg : ""); exit(2); } } while (0)
 
@@ -124,24 +127,44 @@ static void *prog_load_shared(const char *base, const char *p0, void *p1buf) {
   return prog_reg(p0, d, p0, NULL, p2, p1buf, NULL, NULL);
 }
 static int file_exists(const char *p) { struct stat st; return stat(p, &st) == 0; }
+// Queue (BN_Q, default 1 with the NPU DeltaNet programs): requests of one client run in order, so layers can be submitted back to back
+// and chained through device buffers. Drain points: INV() = the CPU reads an NPU result.
+static int g_ps = 7;                                           // BN_PS: 6 = 1114, 7 = 1190, 24 = 1286 MHz (+~20 % TPU power)
+static int g_q, g_nrq; static void *g_rq[256]; static double g_sub_ms;
+static void q_drain(void) {
+  if (!g_nrq) return;
+  double t = now_ms(); for (int i = 0; i < g_nrq; ++i) { OK(Request_Wait(g_rq[i]), "Wait (queued)"); Request_Free(g_rq[i]); }
+  g_nrq = 0; t = now_ms() - t; g_npu_ms += t; g_wait_ms += t;
+}
+#define INV(b, what) do { q_drain(); OK(Buffer_InvalidateCache(b), what); } while (0)
+static int q_push(void *req, double t) {   // 1 = queued
+  if (!g_q || t_worker) return 0;
+  g_rq[g_nrq++] = req; g_calls++; g_sub_ms += now_ms() - t; if (g_nrq == 256) q_drain(); return 1;
+}
 static void npu_run(void *graph, Buf **in, int nin, Buf *out) {
   double t = now_ms(); void *req = NULL;
   OK(VirtualDevice_CreateInferenceRequest(g_vdev, graph, &req), "CreateInferenceRequest");
-  OK(InferenceRequest_SetPowerState(req, 7), "SetPowerState");
+  OK(InferenceRequest_SetPowerState(req, g_ps), "SetPowerState");
   OK(InferenceRequest_SetMemoryPowerState(req, 6), "SetMemoryPowerState");
   for (int i = 0; i < nin; ++i) OK(InferenceRequest_AddInput(req, i, in[i]->buf), "AddInput");
   OK(InferenceRequest_AddOutput(req, 0, out->buf), "AddOutput");
-  OK(VirtualDevice_Submit(g_vdev, req), "Submit"); OK(Request_Wait(req), "Wait"); Request_Free(req);
+  OK(VirtualDevice_Submit(g_vdev, req), "Submit"); if (q_push(req, t)) return; OK(Request_Wait(req), "Wait"); Request_Free(req);
   double dt = now_ms() - t; g_npu_ms += dt; g_calls++; if (!t_worker) g_wait_ms += dt;   // wait = host blocked on the NPU
 }
 static void npu_run_io(void *graph, Buf **in, int nin, Buf **out, int nout) {
   double t = now_ms(); void *req = NULL;
   OK(VirtualDevice_CreateInferenceRequest(g_vdev, graph, &req), "CreateInferenceRequest");
-  OK(InferenceRequest_SetPowerState(req, 7), "SetPowerState"); OK(InferenceRequest_SetMemoryPowerState(req, 6), "SetMemoryPowerState");
+  OK(InferenceRequest_SetPowerState(req, g_ps), "SetPowerState"); OK(InferenceRequest_SetMemoryPowerState(req, 6), "SetMemoryPowerState");
   for (int i = 0; i < nin; ++i) OK(InferenceRequest_AddInput(req, i, in[i]->buf), "AddInput");
   for (int i = 0; i < nout; ++i) OK(InferenceRequest_AddOutput(req, i, out[i]->buf), "AddOutput");
-  OK(VirtualDevice_Submit(g_vdev, req), "Submit"); OK(Request_Wait(req), "Wait"); Request_Free(req);
+  OK(VirtualDevice_Submit(g_vdev, req), "Submit"); if (q_push(req, t)) return; OK(Request_Wait(req), "Wait"); Request_Free(req);
   double dt = now_ms() - t; g_npu_ms += dt; g_calls++; if (!t_worker) g_wait_ms += dt;
+}
+static void *g_wl; static int g_awake;
+static void npu_wake(int on) {                                   // hold (1) / release (0) the NPU and memory power lock; every submitted program has to be done before a release
+  if (!g_wl || on == g_awake) return; void *r = NULL; if (!on) q_drain();
+  OK(on ? VirtualDevice_CreateAcquireWakeLockRequest(g_vdev, g_wl, &r) : VirtualDevice_CreateReleaseWakeLockRequest(g_vdev, g_wl, &r), "wake request"); OK(VirtualDevice_Submit(g_vdev, r), "wake submit"); OK(Request_Wait(r), "wake wait"); Request_Free(r); g_awake = on;
+  if (getenv("BN_WAKE_LOG")) fprintf(stderr, "[bonsai_npu] NPU power lock %s\n", on ? "held" : "released");
 }
 static void npu_init(void) {
   void *L = dlopen("/vendor/lib64/libedgetpu_util.so", RTLD_NOW | RTLD_LOCAL);
@@ -149,19 +172,20 @@ static void npu_init(void) {
 #define LOAD(name) name = (t_##name)dlsym(L, "DarwinnApi2_" #name); if (!name) name = (t_##name)dlsym(L, "DarwinnDelegate_" #name); \
   if (!name) { fprintf(stderr, "missing %s\n", #name); exit(1); }
   LOAD(GetDefaultDeviceSpec) LOAD(CreateVirtualDevice) LOAD(EdgeTpuDevice_GetVirtualDevice) LOAD(VirtualDevice_GetBufferFactory)
-  LOAD(VirtualDevice_RegisterGraphWithExternalParameter) LOAD(Graph_GetInputTensor) LOAD(Graph_GetOutputTensor)
+  LOAD(VirtualDevice_RegisterGraphWithExternalParameter) LOAD(Graph_GetInputTensor) LOAD(Graph_GetOutputTensor) LOAD(Graph_SetExternalParameter)
   LOAD(TensorInfo_SizeBytes) LOAD(AllocateMemoryOptions2) LOAD(BufferFactory_ImportBufferByFd) LOAD(Buffer_MapToDevice)
   LOAD(Buffer_FlushCache) LOAD(Buffer_InvalidateCache) LOAD(VirtualDevice_CreateInferenceRequest) LOAD(InferenceRequest_AddInput)
   LOAD(InferenceRequest_AddOutput) LOAD(InferenceRequest_SetPowerState) LOAD(InferenceRequest_SetMemoryPowerState)
   LOAD(VirtualDevice_Submit) LOAD(Request_Wait) LOAD(Request_Free) LOAD(VirtualDevice_CreateTpuAndMemoryWakeLock)
-  LOAD(VirtualDevice_CreateAcquireWakeLockRequest)
+  LOAD(VirtualDevice_CreateAcquireWakeLockRequest) LOAD(VirtualDevice_CreateReleaseWakeLockRequest)
+  if (getenv("BN_PS")) g_ps = atoi(getenv("BN_PS"));
   int fam = 0, dt = 0, cnt = 0, fl = 0; uint8_t ht = 0; const char *sp = NULL; void *edev = NULL, *wl = NULL, *wr = NULL;
   OK(GetDefaultDeviceSpec(&fam, &ht, &dt, &cnt, &sp, &fl), "GetDefaultDeviceSpec");
   OK(CreateVirtualDevice(fam, ht, dt, cnt, sp, fl, &edev), "CreateVirtualDevice");
   g_vdev = EdgeTpuDevice_GetVirtualDevice(edev); g_fac = VirtualDevice_GetBufferFactory(g_vdev);
   OK(VirtualDevice_CreateTpuAndMemoryWakeLock(g_vdev, 6, 6, &wl), "WakeLock");
   OK(VirtualDevice_CreateAcquireWakeLockRequest(g_vdev, wl, &wr), "AcquireReq");
-  OK(VirtualDevice_Submit(g_vdev, wr), "AcquireSubmit"); OK(Request_Wait(wr), "AcquireWait"); Request_Free(wr);
+  OK(VirtualDevice_Submit(g_vdev, wr), "AcquireSubmit"); OK(Request_Wait(wr), "AcquireWait"); Request_Free(wr); g_wl = wl; g_awake = 1;
   g_mem = AllocateMemoryOptions2(0, 1, 1, 0);
 }
 
@@ -187,6 +211,7 @@ static void embed_row(int tok, float *x) {                       // Q1_0: per 12
   }
 }
 
+#include "pics.inc"
 // ---------------- per-layer CPU state ----------------
 typedef struct { const float *conv, *a, *dt, *norm, *anorm; const uint8_t *wa, *wb; float *cst, *S, *cstn, *Sn; } Lin;   // cstn/Sn: speculative copies (verify writes them; commit swaps)   // conv [NCONV][4], a/dt [VH], norm [HD]; anorm/wa/wb (attn_norm, Q1_0 ssm_alpha/beta) for batched rows; state
 typedef struct { const float *qn, *kn; uint8_t *K, *V; } Att;              // K/V [KVH][ctx][row], row format per --ctk/--ctv
@@ -336,7 +361,7 @@ static void attention_b(Att *w, const float *Y, int pos0, int nb, float *O) {
   if (w >= g_att && w < g_att + NL && g_dumpa[w - g_att]) fwrite(Y, 4, (size_t)nb * NY_ATT, g_dumpa[w - g_att]);
   for (int t = 0; t < nb; ++t) {
     const int pos = pos0 + t; const float *y = Y + (size_t)t * NY_ATT; float cs[NROT / 2], sn[NROT / 2];
-    for (int i = 0; i < NROT / 2; ++i) { float th = pos * powf(ROPE_BASE, -2.0f * i / NROT); cs[i] = cosf(th); sn[i] = sinf(th); }
+    rope_row(pos, cs, sn);
     for (int g = 0; g < KVH; ++g) {
       float k[AHD]; memcpy(k, y + QH * 2 * AHD + g * AHD, AHD * 4); rmsnorm_w(k, w->kn, AHD); rope(k, cs, sn);
       kv_store(g_ctk, w->K + ((size_t)g * g_ctx + pos) * rk, k);
@@ -349,7 +374,7 @@ static void attention_b(Att *w, const float *Y, int pos0, int nb, float *O) {
     static __thread float q[MAXQ][AHD], acc[MAXQ][AHD], X[RB][AHD]; float mx[MAXQ], sum[MAXQ];
     for (int t = 0; t < nb; ++t) {
       const int pos = pos0 + t; const float *y = Y + (size_t)t * NY_ATT; float cs[NROT / 2], sn[NROT / 2];
-      for (int i = 0; i < NROT / 2; ++i) { float th = pos * powf(ROPE_BASE, -2.0f * i / NROT); cs[i] = cosf(th); sn[i] = sinf(th); }
+      rope_row(pos, cs, sn);
       for (int h = 0; h < GQ; ++h) {
         const int H = g * GQ + h, j = t * GQ + h; memcpy(q[j], y + H * 2 * AHD, AHD * 4); rmsnorm_w(q[j], w->qn, AHD); rope(q[j], cs, sn);
         if (is_turbo(g_ctk)) { wht_fwd(q[j]); wht_fwd(q[j] + 128); }
@@ -408,7 +433,7 @@ static void attention_b(Att *w, const float *Y, int pos0, int nb, float *O) {
     }
   }
 }
-// ---- attention over an int4 KV cache on the NPU (AICore-style; owner greenlit 2026-11-04). Programs $M/attn/T{1,4}_B<bucket>
+// ---- attention over an int4 KV cache on the NPU. Programs $M/attn/T{1,4}_B<bucket>
 // (scripts/attn_npu.py ATT_MODE=perhead_fc KVU4=1). Cache per layer and kv head: uint4 codes [pos][256] (+8 offset, nibbles
 // low-first) + f32 row scale, in the 256-point random-sign Hadamard basis (q gets the same rotation, the output the inverse).
 // Measured on real layer-31 data: total error vs f32 8.2% (turbo2/turbo3 ~25%); per layer at 32k: 6.6 ms (CPU turbo 12-24).
@@ -458,12 +483,14 @@ static long mem_avail_mb(void) {
   if (f) fclose(f); return v / 1024;
 }
 static int seg_mb(void) { int na = 0; for (int il = 0; il < NL; ++il) na += is_attn(il); return (int)((double)na * KVH * 2 * ((double)SEG * AHD / 2 + SEG * 4) / (1 << 20) + 1); }
+#include "att_frozen.inc"
 static int natt_reserve(int npos) {                              // KV segments for positions [0, npos); 0 = refused (memory floor)
   const int need = (npos + SEG - 1) / SEG;
   while (g_nseg < need) {
     if (g_nseg >= MAXSEG) return 0;
     const long av = mem_avail_mb(); if (av - seg_mb() < g_kvfloor) return 0;
     for (int il = 0; il < NL; ++il) if (is_attn(il)) {
+      if (g_w) { g_wseg[il][g_nseg] = w_new(); continue; }
       KSeg *c = calloc(1, sizeof *c);
       for (int g = 0; g < KVH; ++g) {
         c->kc[g] = buf_new((size_t)SEG * AHD / 2, NULL); c->vc[g] = buf_new((size_t)SEG * AHD / 2, NULL);
@@ -487,10 +514,12 @@ static int natt_init(const char *md) {                           // load program
   unsigned st = 0x5eed1234u; for (int i = 0; i < AHD; ++i) { st = st * 1664525u + 1013904223u; g_hs[i] = (st >> 31) ? -1.0f : 1.0f; }
   if (getenv("BN_SEG")) { const int v = atoi(getenv("BN_SEG")); for (int b = 0; b < NBK; ++b) if (g_bk[b] == v) { g_seg = v; g_bseg = b; }
                           if (g_seg != v) { fprintf(stderr, "BN_SEG must be one of 1024..16384 (a bucket)\n"); exit(1); } }
+  w_init(md);
   int chunks = 1;                                                // chunk programs AC* (all 10) -> used for every context length;
   for (int tv = 0; tv < 2; ++tv) for (int b = 0; b < NBK; ++b) { // otherwise the older full-softmax T* programs (context <= SEG;
     char p1[1024]; snprintf(p1, sizeof p1, "%s/attn/AC%d_B%d/p1.bin", md, tv ? 4 : 1, g_bk[b]); chunks &= file_exists(p1); }   // their exp flushes the tail)
   for (int tv = 0; tv < 2; ++tv) for (int b = 0; b < NBK; ++b) for (int pc = chunks; pc <= chunks; ++pc) {
+    if (g_w) continue;                                           // all lengths run on the live-weight programs
     char d[1024], p0[1024], p1[1024], p2[1024]; const char *k = pc ? "AC" : "T";
     snprintf(d, sizeof d, "%s/attn/%s%d_B%d/desc.bin", md, k, tv ? 4 : 1, g_bk[b]);
     snprintf(p0, sizeof p0, "%s/attn/%s%d_B%d/p0.bin", md, k, tv ? 4 : 1, g_bk[b]); snprintf(p1, sizeof p1, "%s/attn/%s%d_B%d/p1.bin", md, k, tv ? 4 : 1, g_bk[b]);
@@ -512,7 +541,7 @@ static int natt_init(const char *md) {                           // load program
     g_aq[tv] = buf_new((size_t)KVH * R * AHD * 4, NULL); g_ao[tv] = buf_new((size_t)KVH * R * AHD * 4, NULL); g_aml[tv] = buf_new((size_t)KVH * R * 2 * 4, NULL);
   }
   if (getenv("BN_KV_FLOOR_MB")) g_kvfloor = atoi(getenv("BN_KV_FLOOR_MB"));
-  return chunks ? MAXSEG * SEG : SEG;
+  return chunks || g_w ? MAXSEG * SEG : SEG;
 }
 static int g_natt_min = 0; static double g_cpuatt_ms;         // below this many cached positions the CPU kernel is cheaper than the call
 static inline void q4deq(const uint8_t *row, float s, float *x) {  // 128 B of nibbles (code + 8, low first) -> 256 floats, NEON
@@ -537,7 +566,7 @@ static void attention_q4cpu(int il, const float *Q, int R, int pos0, int nb, flo
     float *sc = malloc(sizeof(float) * nqp * (n + RB));
     for (int r0 = 0; r0 < n; r0 += RB) {
       const int m = n - r0 < RB ? n - r0 : RB, m4 = (m + 3) & ~3;
-      for (int r = 0; r < m; ++r) q4deq(KROW(il, kc, g, r0 + r), *KSC(il, ks, g, r0 + r), X[r]);   // (RB divides SEG)
+      for (int r = 0; r < m; ++r) { uint8_t rw[AHD / 2]; float sw; if (g_w) { w_get(il, g, r0 + r, rw, NULL, &sw, NULL); q4deq(rw, sw, X[r]); } else q4deq(KROW(il, kc, g, r0 + r), *KSC(il, ks, g, r0 + r), X[r]); }   // (RB divides SEG)
       for (int r = m; r < m4; ++r) memset(X[r], 0, sizeof X[r]);
       for (int r = 0; r < m4; r += 4) for (int j = 0; j < nqp; j += 4) {
         float32x4_t cc[4][4];
@@ -555,7 +584,7 @@ static void attention_q4cpu(int il, const float *Q, int R, int pos0, int nb, flo
       for (int j = 0; j < nqp; ++j) { float e = (j < nq && r <= pos0 + j / GQ) ? expf(s_[j] - mx[j]) : 0.0f; s_[j] = e; sum[j] += e; } }
     for (int r0 = 0; r0 < n; r0 += RB) {
       const int m = n - r0 < RB ? n - r0 : RB;
-      for (int r = 0; r < m; ++r) q4deq(KROW(il, vc, g, r0 + r), *KSC(il, vs, g, r0 + r), X[r]);
+      for (int r = 0; r < m; ++r) { uint8_t rw[AHD / 2]; float sw; if (g_w) { w_get(il, g, r0 + r, NULL, rw, NULL, &sw); q4deq(rw, sw, X[r]); } else q4deq(KROW(il, vc, g, r0 + r), *KSC(il, vs, g, r0 + r), X[r]); }
       for (int j = 0; j < nqp; j += 4) for (int i = 0; i < AHD; i += 16) {
         float32x4_t cc[4][4];
         for (int b = 0; b < 4; ++b) for (int e = 0; e < 4; ++e) cc[b][e] = vld1q_f32(acc[j + b] + i + 4 * e);
@@ -589,35 +618,62 @@ static Buf *amask_get(int tv, int b, int sl, int S, int len, int pos0, int nb, i
   return m;
 }
 static int g_npuatt_calls, g_natt_dbg;
-static void natt_call(void *prog, int il, int s, int b, int tv, Buf *mask, int nout) {
+static Buf g_aoS[2][MAXSEG], g_amlS[2][MAXSEG];                 // queued segments: one output pair per segment (0 = g_ao / g_aml)
+static Buf *seg_out(int tv, int s, int ml) {
+  if (!s) return ml ? &g_aml[tv] : &g_ao[tv];
+  Buf *b = ml ? &g_amlS[tv][s] : &g_aoS[tv][s]; if (!b->buf) *b = buf_new(ml ? g_aml[tv].n : g_ao[tv].n, NULL); return b;
+}
+static void natt_call(void *prog, int il, int s, int b, int tv, Buf *mask, int nout, int queued) {
   KSeg *c = g_kseg[il][s]; kseg_views(c, b);
-  Buf *ins[18], *outs[2] = { &g_ao[tv], &g_aml[tv] }; int k = 0; ins[k++] = &g_aq[tv];
+  Buf *ins[18], *outs[2] = { seg_out(tv, queued ? s : 0, 0), seg_out(tv, queued ? s : 0, 1) }; int k = 0; ins[k++] = &g_aq[tv];
   for (int g = 0; g < KVH; ++g) ins[k++] = &c->kcv[b][g];
   for (int g = 0; g < KVH; ++g) ins[k++] = &c->ksv[b][g];
   for (int g = 0; g < KVH; ++g) ins[k++] = &c->vcv[b][g];
   for (int g = 0; g < KVH; ++g) ins[k++] = &c->vsv[b][g];
   ins[k++] = mask; __asm__ volatile("dsb sy" ::: "memory");
-  double t0 = now_ms(); npu_run_io(prog, ins, k, outs, nout); g_npuatt_ms += now_ms() - t0; g_npuatt_calls++;
-  OK(Buffer_InvalidateCache(g_ao[tv].buf), "inval o"); if (nout > 1) OK(Buffer_InvalidateCache(g_aml[tv].buf), "inval ml");
+  double t0 = now_ms(); npu_run_io(prog, ins, k, outs, nout); g_npuatt_calls++; if (queued) return;
+  INV(g_ao[tv].buf, "inval o"); if (nout > 1) INV(g_aml[tv].buf, "inval ml");
+  g_npuatt_ms += now_ms() - t0;
 }
+#include "att_prep.inc"
+static int g_prep = -1;                                          // BN_PREP=0: plain loops
 static void attention_npu(int il, const float *Y, int pos0, int nb, float *O) {
+  if (g_prep < 0) { expf_init(); g_prep = !(getenv("BN_PREP") && !atoi(getenv("BN_PREP"))); }
   const Att *w = &g_att[il]; const int tv = nb > 1, T = tv ? MAXB : 1, R = T * GQ, n = pos0 + nb;
   if (!natt_reserve(n)) { fprintf(stderr, "\n[bonsai_npu] KV segment for position %d refused: MemAvailable %ld MB, segment %d MB, floor %d MB (BN_KV_FLOOR_MB)\n", n, mem_avail_mb(), seg_mb(), g_kvfloor); exit(4); }
-  for (int t = 0; t < nb; ++t) {                                 // new K/V rows -> cache (rotated, int4)
+  for (int t = 0; g_prep && t < nb; ++t) {                       // same as the two plain loops below, vectorized
+    const int pos = pos0 + t; const float *y = Y + (size_t)t * NY_ATT, *cs, *sn; rope_tab_row(pos, &cs, &sn);
+    float k[KVH][AHD], v[AHD], *p[4] = { k[0], k[1], k[2], k[3] }; memcpy(k, y + QH * 2 * AHD, sizeof k); norms4(p, w->kn);
+    for (int g = 0; g < KVH; ++g) {
+      rope(k[g], cs, sn); hrot_v(k[g], 1.0f); memcpy(v, y + QH * 2 * AHD + KVH * AHD + g * AHD, AHD * 4); hrot_v(v, 1.0f);
+      if (g_w) { uint8_t rk[AHD / 2], rv[AHD / 2]; float a, b; q4row_v(k[g], rk, &a); q4row_v(v, rv, &b); w_put(il, g, pos, rk, rv, a, b); continue; }
+      uint8_t *kr = KROW(il, kc, g, pos), *vr = KROW(il, vc, g, pos); float *ksp = KSC(il, ks, g, pos), *vsp = KSC(il, vs, g, pos);
+      q4row_v(k[g], kr, ksp); q4row_v(v, vr, vsp); dcclean(kr, AHD / 2); dcclean(vr, AHD / 2); dcclean(ksp, 4); dcclean(vsp, 4);
+    }
+  }
+  for (int t = 0; !g_prep && t < nb; ++t) {                      // new K/V rows -> cache (rotated, int4)
     const int pos = pos0 + t; const float *y = Y + (size_t)t * NY_ATT; float cs[NROT / 2], sn[NROT / 2];
-    for (int i = 0; i < NROT / 2; ++i) { float th = pos * powf(ROPE_BASE, -2.0f * i / NROT); cs[i] = cosf(th); sn[i] = sinf(th); }
+    rope_row(pos, cs, sn);
     for (int g = 0; g < KVH; ++g) {
       float k[AHD], v[AHD]; memcpy(k, y + QH * 2 * AHD + g * AHD, AHD * 4); rmsnorm_w(k, w->kn, AHD); rope(k, cs, sn); hrot(k);
       memcpy(v, y + QH * 2 * AHD + KVH * AHD + g * AHD, AHD * 4); hrot(v);
+      if (g_w) { uint8_t rk[AHD / 2], rv[AHD / 2]; float a, b; q4row(k, rk, &a); q4row(v, rv, &b); w_put(il, g, pos, rk, rv, a, b); continue; }
       uint8_t *kr = KROW(il, kc, g, pos), *vr = KROW(il, vc, g, pos); float *ksp = KSC(il, ks, g, pos), *vsp = KSC(il, vs, g, pos);
       q4row(k, kr, ksp); q4row(v, vr, vsp);
       dcclean(kr, AHD / 2); dcclean(vr, AHD / 2); dcclean(ksp, 4); dcclean(vsp, 4);
     }
   }
   float *Q = g_aq[tv].host; memset(Q, 0, g_aq[tv].n);
-  for (int t = 0; t < nb; ++t) {                                 // queries: norm, rope, rotate, scale; row (kvh, t*6 + h%6)
+  for (int t = 0; g_prep && t < nb; ++t) {
+    const float *y = Y + (size_t)t * NY_ATT, *cs, *sn; rope_tab_row(pos0 + t, &cs, &sn);
+    for (int H = 0; H < QH; H += 4) {
+      float *p[4]; for (int j = 0; j < 4; ++j) { p[j] = Q + ((size_t)((H + j) / GQ) * R + t * GQ + (H + j) % GQ) * AHD; memcpy(p[j], y + (H + j) * 2 * AHD, AHD * 4); }
+      norms4(p, w->qn); for (int j = 0; j < 4; ++j) { rope(p[j], cs, sn); hrot_v(p[j], 1.0f / 16); }
+    }
+  }
+  for (int t = 0; !g_prep && t < nb; ++t) {                      // queries: norm, rope, rotate, scale; row (kvh, t*6 + h%6)
     const int pos = pos0 + t; const float *y = Y + (size_t)t * NY_ATT; float cs[NROT / 2], sn[NROT / 2];
-    for (int i = 0; i < NROT / 2; ++i) { float th = pos * powf(ROPE_BASE, -2.0f * i / NROT); cs[i] = cosf(th); sn[i] = sinf(th); }
+    rope_row(pos, cs, sn);
     for (int H = 0; H < QH; ++H) {
       float *q = Q + ((size_t)(H / GQ) * R + t * GQ + H % GQ) * AHD; memcpy(q, y + H * 2 * AHD, AHD * 4);
       rmsnorm_w(q, w->qn, AHD); rope(q, cs, sn); hrot(q); for (int i = 0; i < AHD; ++i) q[i] *= 1.0f / 16;
@@ -625,8 +681,10 @@ static void attention_npu(int il, const float *Y, int pos0, int nb, float *O) {
   }
   const float *AO = natt_compute(il, tv, pos0, nb);
   for (int t = 0; t < nb; ++t) for (int H = 0; H < QH; ++H) {    // un-rotate + output gate
-    float o[AHD]; memcpy(o, AO + ((size_t)(H / GQ) * R + t * GQ + H % GQ) * AHD, AHD * 4); hunrot(o);
+    float o[AHD]; memcpy(o, AO + ((size_t)(H / GQ) * R + t * GQ + H % GQ) * AHD, AHD * 4);
     const float *gate = Y + (size_t)t * NY_ATT + H * 2 * AHD + AHD; float *dst = O + (size_t)t * NO + H * AHD;
+    if (g_prep) { fwht256_v(o); for (int i = 0; i < AHD; ++i) o[i] *= g_hs[i] / 16; gate_v(dst, o, gate); continue; }
+    hunrot(o);
     for (int i = 0; i < AHD; ++i) dst[i] = o[i] / (1.0f + expf(-gate[i]));
   }
 }
@@ -637,20 +695,33 @@ static const float *natt_compute(int il, int tv, int pos0, int nb) {
   const int R = (tv ? MAXB : 1) * GQ, n = pos0 + nb; float *Q = g_aq[tv].host;
   if (n < g_natt_min) {                                          // short context: same cache, CPU kernel (no NPU call)
     double t1 = now_ms(); attention_q4cpu(il, Q, R, pos0, nb, g_aoc[tv]); g_cpuatt_ms += now_ms() - t1; return g_aoc[tv];
+  } else if (g_w) { return natt_compute_w(il, tv, pos0, nb);
   } else if (n <= SEG && !g_apc[tv][NBK - 1]) {                  // one segment, no chunk programs: full-softmax program
     int b = 0; while (g_bk[b] < n) ++b;
     Buf *mk = amask_get(tv, b, 0, 0, n, pos0, nb, R); dcclean(Q, (size_t)KVH * R * AHD * 4);
-    natt_call(g_ap[tv][b], il, 0, b, tv, mk, 1); return g_ao[tv].host;
+    natt_call(g_ap[tv][b], il, 0, b, tv, mk, 1, 0); return g_ao[tv].host;
   } else {                                                       // chunk per segment + CPU merge (log-sum-exp)
     static float acc[KVH * MAXQ][AHD], M[KVH * MAXQ], L[KVH * MAXQ]; const int ns = (n + SEG - 1) / SEG, nq = nb * GQ;
     for (int g = 0; g < KVH; ++g) for (int j = 0; j < nq; ++j) { M[g * MAXQ + j] = -INFINITY; L[g * MAXQ + j] = 0; memset(acc[g * MAXQ + j], 0, AHD * 4); }
     dcclean(Q, (size_t)KVH * R * AHD * 4);
+    const int qs = g_q && ns > 1 && !g_natt_dbg;                 // submit every segment, then merge (a partial mask of an older segment
+    if (qs) { const double t1 = now_ms();                        // shares one buffer: wait before it is rewritten)
+      for (int s = 0; s < ns; ++s) {
+        const int S = s * SEG, len = n - S < SEG ? n - S : SEG; int b = 0; while (g_bk[b] < len) ++b;
+        if (s < ns - 1 && pos0 < S + SEG) q_drain();
+        Buf *mk = amask_get(tv, b, s == ns - 1 ? 0 : 1, S, len, pos0, nb, R); if (s < ns - 1 && b != g_bseg) { fprintf(stderr, "segment bucket\n"); exit(1); }
+        natt_call(g_apc[tv][b], il, s, b, tv, mk, 2, 1);
+      }
+      q_drain(); g_npuatt_ms += now_ms() - t1; }
     for (int s = 0; s < ns; ++s) {
       const int S = s * SEG, len = n - S < SEG ? n - S : SEG; int b = 0; while (g_bk[b] < len) ++b;
-      Buf *mk = amask_get(tv, b, s == ns - 1 ? 0 : 1, S, len, pos0, nb, R);
-      if (s < ns - 1 && b != g_bseg) { fprintf(stderr, "segment bucket\n"); exit(1); }
-      natt_call(g_apc[tv][b], il, s, b, tv, mk, 2);
-      const float *o = g_ao[tv].host, *ml = g_aml[tv].host;
+      if (qs) { INV(seg_out(tv, s, 0)->buf, "inval seg o"); INV(seg_out(tv, s, 1)->buf, "inval seg ml"); }
+      else {
+        Buf *mk = amask_get(tv, b, s == ns - 1 ? 0 : 1, S, len, pos0, nb, R);
+        if (s < ns - 1 && b != g_bseg) { fprintf(stderr, "segment bucket\n"); exit(1); }
+        natt_call(g_apc[tv][b], il, s, b, tv, mk, 2, 0);
+      }
+      const float *o = seg_out(tv, qs ? s : 0, 0)->host, *ml = seg_out(tv, qs ? s : 0, 1)->host;
       if (g_natt_dbg) for (int g = 0; g < KVH; ++g) for (int j = 0; j < nq; ++j) {   // per-segment CPU reference of (o, m, l)
         const int r = g * R + j, lim = pos0 + j / GQ + 1 - S; const int nv = lim < len ? lim : len; const float *q = Q + (size_t)r * AHD;
         double m = -1e30, l = 0; static float sc[16384], x[AHD]; double ov[AHD] = { 0 };
@@ -682,7 +753,8 @@ static const float *natt_compute(int il, int tv, int pos0, int nb) {
 // BN_NATT_TEST=n1,n2,...: layer-3 cache filled with n synthetic rows (Gaussian keys/values in the rotated basis, plus spiky "needle"
 // keys of different strengths in every segment); NPU (one program, or segments + merge) vs the CPU int4 kernel on the same cache
 static int natt_test(const char *list) {
-  const int il = 3; unsigned st = 777; g_natt_dbg = getenv("BN_NATT_DBG") != NULL;
+  if (getenv("BN_W_STRESS")) return w_stress(atoi(getenv("BN_W_STRESS")));
+  const int il = 3; unsigned st = 777; g_natt_dbg = getenv("BN_NATT_DBG") != NULL; g_q = getenv("BN_QTEST") != NULL;
   #define GAU() ({ float _a = 0; for (int _i = 0; _i < 4; ++_i) { st = st * 1664525u + 1013904223u; _a += (st >> 8) / 16777216.0f - 0.5f; } _a * 1.7320508f; })
   for (const char *p = list; *p; ) {
     const int n = atoi(p); while (*p && *p != ',') ++p; if (*p) ++p;
@@ -693,9 +765,10 @@ static int natt_test(const char *list) {
       float k[AHD], v[AHD]; const int spike = (pos % 4093 == 17) ? 1 + (pos / 4093) % 5 : 0;   // needles: score ~ 3..15 above the noise
       for (int i = 0; i < AHD; ++i) { k[i] = GAU() * (spike ? 0.3f : 1.0f) + spike * 3.0f * u[g][i]; v[i] = GAU(); }
       if (spike) { float nn = 0; for (int i = 0; i < AHD; ++i) nn += k[i] * k[i]; nn = 16 / sqrtf(nn); for (int i = 0; i < AHD; ++i) k[i] *= nn * (0.2f + 0.16f * spike); }
+      if (g_w) { uint8_t rk[AHD / 2], rv[AHD / 2]; float a, b; q4row(k, rk, &a); q4row(v, rv, &b); w_put(il, g, pos, rk, rv, a, b); continue; }
       q4row(k, KROW(il, kc, g, pos), KSC(il, ks, g, pos)); q4row(v, KROW(il, vc, g, pos), KSC(il, vs, g, pos));
     }
-    for (int s = 0; s < g_nseg; ++s) for (int g = 0; g < KVH; ++g) { KSeg *c = g_kseg[il][s];
+    for (int s = 0; !g_w && s < g_nseg; ++s) for (int g = 0; g < KVH; ++g) { KSeg *c = g_kseg[il][s];
       OK(Buffer_FlushCache(c->kc[g].buf), "f"); OK(Buffer_FlushCache(c->vc[g].buf), "f"); OK(Buffer_FlushCache(c->ks[g].buf), "f"); OK(Buffer_FlushCache(c->vs[g].buf), "f"); }
     fprintf(stderr, "natt_test n=%d: filled %d segments in %.1f s\n", n, g_nseg, (now_ms() - tf) / 1e3);
     for (int tv = 0; tv < 2; ++tv) {
@@ -752,7 +825,7 @@ static void attn_ref(Att *w, const float *Y, int pos0, int nb, float *O) {
   const size_t rk = kv_row(g_ctk), rv = kv_row(g_ctv); float kr[AHD], vr[AHD];
   for (int t = 0; t < nb; ++t) {
     const int pos = pos0 + t; const float *y = Y + (size_t)t * NY_ATT; float cs[NROT / 2], sn[NROT / 2];
-    for (int i = 0; i < NROT / 2; ++i) { float th = pos * powf(ROPE_BASE, -2.0f * i / NROT); cs[i] = cosf(th); sn[i] = sinf(th); }
+    rope_row(pos, cs, sn);
     for (int H = 0; H < QH; ++H) {
       const int g = H / GQ; float q[AHD]; memcpy(q, y + H * 2 * AHD, AHD * 4); rmsnorm_w(q, w->qn, AHD); rope(q, cs, sn);
       if (is_turbo(g_ctk)) { wht_fwd(q); wht_fwd(q + 128); }
@@ -887,7 +960,7 @@ static Dspark *g_ds; static int g_tapi[NL];                    // g_tapi[il] = c
 static float *g_feat4, *g_lnfeat[2], *g_feat1;                  // [rows][NCAP*D]
 static void tap_capture(Buf *h, int il, int nb, float *dst) {   // h = input of layer il = l_out(il - 1)
   if (!g_ds || il < 1 || g_tapi[il - 1] < 0) return;
-  OK(Buffer_InvalidateCache(h->buf), "inval tap"); const int c = g_tapi[il - 1];
+  INV(h->buf, "inval tap"); const int c = g_tapi[il - 1];
   for (int t = 0; t < nb; ++t) memcpy(dst + (size_t)t * NCAP * D + (size_t)c * D, h->host + (size_t)t * D, D * 4);
 }
 static Buf **ins_mlp(Buf *o, Buf *h) { static Buf *v[2]; v[0] = o; v[1] = h; return v; }
@@ -900,11 +973,22 @@ static void dn_npu(void *prog, int il, Buf *y, Buf *o) {      // one NPU DeltaNe
 }
 // dn/t4c: the T=4 DeltaNet program also computes alpha/beta = RMSNorm(h) * attn_norm @ [ssm_alpha | ssm_beta] (fp16) from the layer
 // input h, so the CPU does nothing for a full chunk; abm[nb] masks padding rows (alpha = beta = -30000); ab out [4,96] for verify saves
+// input buffer of layer il: ping-pong; queued passes: embeddings alternate per pass, drafter taps have their own buffers (read at the end of
+// the pass), a verify keeps every layer's h, y and alpha/beta (partial commit = rerun of the DeltaNet programs on them, no CPU copies)
+static Buf g_H4e[2], g_H4tap[NCAP], g_h1tap[NCAP], g_Hv[NL + 1], g_Yv[NL], g_Yr[NL], g_abv[NL]; static int g_ep, g_vq, g_redo_n;
+static void *g_dnprog4cm, *g_commit; static Buf g_cmK[NL], g_cmD[NL], g_cmC[NL], g_cmOn[MAXB], g_cmOff[MAXB];   // dn/t4d + dn/cm4: a partial commit is one rank-n update, not a rerun
+#define ABV(i) (g_vq ? &g_abv[i] : &g_abo)
+static Buf *hb4(int il) {
+  if (!g_q) return &g_H4[il & 1];
+  if (il == 0) return &g_H4e[g_ep]; if (g_vq) return &g_Hv[il];
+  return g_ds && g_tapi[il - 1] >= 0 ? &g_H4tap[g_tapi[il - 1]] : &g_H4[il & 1];
+}
+static Buf *hb1(int il) { return g_q && il && g_ds && g_tapi[il - 1] >= 0 ? &g_h1tap[g_tapi[il - 1]] : &g_h[il & 1]; }
 static void dn_npu_ab(void *prog, int il, Buf *y, Buf *h, int nb, Buf *o) {
   const int c = g_dncur[il];
   Buf *ins[11] = { y, &g_dnC[il][c], &g_dnS[il][c], &g_dnP[il][0], &g_dnP[il][1], &g_dnP[il][2], &g_dnP[il][3], h, &g_dnAB[il][0], &g_dnAB[il][1], &g_abm[nb] };
-  Buf *outs[4] = { o, &g_dnC[il][c ^ 1], &g_dnS[il][c ^ 1], &g_abo };
-  npu_run_io(prog, ins, 11, outs, 4); g_dncur[il] ^= 1;
+  Buf *outs[7] = { o, &g_dnC[il][c ^ 1], &g_dnS[il][c ^ 1], ABV(il), &g_cmK[il], &g_cmD[il], &g_cmC[il] }; const int cm = g_vq && g_commit;
+  npu_run_io(cm ? g_dnprog4cm : prog, ins, 11, outs, cm ? 7 : 4); g_dncur[il] ^= 1;
 }
 // rows nb..3 of a T=4 chunk are padding: alpha/beta -> -30000 (decay exp(0) = 1, beta 0: the state does not move). The program
 // still shifts them into the conv state, so rebuild that on the CPU: last 3 of [conv state before, qkv rows 0..nb-1].
@@ -912,42 +996,53 @@ static void dn_mask_rows(float *Y, int nb) {
   for (int t = nb; t < MAXB; ++t) for (int i = 0; i < 2 * VH; ++i) Y[(size_t)t * NY_LIN + AOFF + i] = -30000.0f;
 }
 static void dn_conv_fix(int il, const float *Y, int nb, int c_before) {
-  Buf *cp = &g_dnC[il][c_before], *cn = &g_dnC[il][g_dncur[il]]; OK(Buffer_InvalidateCache(cp->buf), "inval conv");
+  Buf *cp = &g_dnC[il][c_before], *cn = &g_dnC[il][g_dncur[il]]; INV(cp->buf, "inval conv");
   for (int r = 0; r < 3; ++r) {                                  // sequence [cp0 cp1 cp2 x0 .. x(nb-1)]: row r of the result = seq[nb + r]
     const int k = nb + r; const float *src = k < 3 ? cp->host + (size_t)k * NCONV : Y + (size_t)(k - 3) * NY_LIN;
     memcpy(cn->host + (size_t)r * NCONV, src, NCONV * 4);
   }
   OK(Buffer_FlushCache(cn->buf), "flush conv");
 }
+static void redo_finish(void) {                                 // queued partial-commit redo: conv states, after the programs ran
+  if (!g_redo_n) return;
+  const int n = g_redo_n; g_redo_n = 0; double t0 = now_ms(); q_drain();
+  for (int il = 0; il < NL; ++il) if (!is_attn(il)) { dn_conv_fix(il, g_Yr[il].host, n, g_dncom[il]); }
+  extern double g_redo_ms_; g_redo_ms_ += now_ms() - t0;
+}
+double g_redo_ms_;
 static void forward(int tok, int pos, float *logits) {
-  int cur = 0; embed_row(tok, g_h[0].host); OK(Buffer_FlushCache(g_h[0].buf), "flush h"); dbg("x", g_h[0].host, D);
+  redo_finish();
+  int cur = 0; embed_in(tok, pos, g_h[0].host); OK(Buffer_FlushCache(g_h[0].buf), "flush h"); dbg("x", g_h[0].host, D);
   for (int il = 0; il < g_nl; ++il) {
-    Buf *hin = &g_h[cur], *y = is_attn(il) ? &g_yatt : YLIN(il), *ins[2] = { &g_o, hin };
-    tap_capture(hin, il, 1, g_feat1);
+    Buf *hin = hb1(il), *hout = hb1(il + 1), *y = is_attn(il) ? &g_yatt : YLIN(il), *ins[2] = { &g_o, hin };
+    if (!g_q) tap_capture(hin, il, 1, g_feat1);
     npu_pre(il, hin, y, 0);
     if (g_fused && !is_attn(il)) {                               // fused DeltaNet + mlp + next inproj: one call, device buffers only
       const int c = g_dncur[il];
       Buf *ins[8] = { y, hin, &g_dnC[il][c], &g_dnS[il][c], &g_dnP[il][0], &g_dnP[il][1], &g_dnP[il][2], &g_dnP[il][3] };
-      Buf *outs[4] = { &g_h[cur ^ 1], is_attn(il + 1) ? &g_yatt : YLIN(il + 1), &g_dnC[il][c ^ 1], &g_dnS[il][c ^ 1] };
+      Buf *outs[4] = { hout, is_attn(il + 1) ? &g_yatt : YLIN(il + 1), &g_dnC[il][c ^ 1], &g_dnS[il][c ^ 1] };
       npu_run_io(g_fu[il], ins, 8, outs, 4); g_dncur[il] ^= 1; cur ^= 1; continue;
     }
     if (g_dnprog && !is_attn(il)) {                              // y -> NPU DeltaNet -> g_o -> next program, all on device buffers
       dn_npu(g_dnprog, il, y, &g_o);
-      npu_post(il, &g_o, hin, &g_h[cur ^ 1], il + 1 < NL ? (is_attn(il + 1) ? &g_yatt : YLIN(il + 1)) : NULL, 0); cur ^= 1; continue;
+      npu_post(il, &g_o, hin, hout, il + 1 < NL ? (is_attn(il + 1) ? &g_yatt : YLIN(il + 1)) : NULL, 0); cur ^= 1; continue;
     }
-    OK(Buffer_InvalidateCache(y->buf), "inval y");
+    INV(y->buf, "inval y");
     double t = now_ms();
     if (il == 0) dbg("y0", y->host, is_attn(il) ? NY_ATT : NY_LIN);
     if (is_attn(il)) attention_any(il, y->host, pos, 1, g_o.host); else deltanet(&g_lin[il], y->host, g_o.host);
     if (il == 0) dbg("o0", g_o.host, NO);
     double dt = now_ms() - t; g_cpu_ms += dt; if (is_attn(il)) g_att_ms += dt;
     OK(Buffer_FlushCache(g_o.buf), "flush o"); (void)ins;
-    npu_post(il, &g_o, hin, &g_h[cur ^ 1], il + 1 < NL ? (is_attn(il + 1) ? &g_yatt : YLIN(il + 1)) : NULL, 0); cur ^= 1;
+    npu_post(il, &g_o, hin, hout, il + 1 < NL ? (is_attn(il + 1) ? &g_yatt : YLIN(il + 1)) : NULL, 0); cur ^= 1;
   }
   Buf *hf = &g_h[cur]; int off = 0;
-  if (g_nl < NL) { OK(Buffer_InvalidateCache(hf->buf), "inval h"); memcpy(logits, hf->host, D * 4); return; }
+  if (g_q && g_nl == NL) for (int j = 0; j < NHEAD_PROG; ++j) npu_run(g_head[j], &hf, 1, &g_lg[j]);
+  if (g_q) for (int il = 1; il < g_nl; ++il) tap_capture(hb1(il), il, 1, g_feat1);
+  if (g_nl < NL) { INV(hf->buf, "inval h"); memcpy(logits, hf->host, D * 4); return; }
   for (int j = 0; j < NHEAD_PROG; ++j) {
-    npu_run(g_head[j], &hf, 1, &g_lg[j]); OK(Buffer_InvalidateCache(g_lg[j].buf), "inval logits");
+    if (!g_q) npu_run(g_head[j], &hf, 1, &g_lg[j]);
+    INV(g_lg[j].buf, "inval logits");
     memcpy(logits + off, g_lg[j].host, g_head_n[j] * 4); off += g_head_n[j];
   }
 }
@@ -955,35 +1050,38 @@ static void forward(int tok, int pos, float *logits) {
 // logits (if not NULL) = the last token's, from the M=1 head programs.
 // mode 0: prefill (logits = last row via the M=1 head, if not NULL). mode 1: verify (DeltaNet writes the speculative copies, inproj
 // rows + alpha/beta saved for a partial commit, T=4 heads -> g_L4[t] for every row). mode 2: prefill + T=4 heads for every row (dump).
+static int g_pbase;                                             // prompt taps are kept for positions g_pbase .. (the drafter window)
 static float *g_L4, *g_ysave[NL], *g_absave[NL]; static void *g_head4[NHEAD_PROG]; static Buf g_lg4[NHEAD_PROG];
 static void head4_all(Buf *h, int nb) {
-  int off = 0;
+  int off = 0; if (g_q) for (int j = 0; j < NHEAD_PROG; ++j) npu_run(g_head4[j], &h, 1, &g_lg4[j]);
   for (int j = 0; j < NHEAD_PROG; ++j) {
-    npu_run(g_head4[j], &h, 1, &g_lg4[j]); OK(Buffer_InvalidateCache(g_lg4[j].buf), "inval logits4");
+    if (!g_q) npu_run(g_head4[j], &h, 1, &g_lg4[j]);
+    INV(g_lg4[j].buf, "inval logits4");
     for (int t = 0; t < nb; ++t) memcpy(g_L4 + (size_t)t * g_nv + off, g_lg4[j].host + (size_t)t * g_head_n[j], g_head_n[j] * 4);
     off += g_head_n[j];
   }
 }
 static void forward4m(const int *tok, int pos0, int nb, float *logits, int mode) {
-  int cur = 0; for (int t = 0; t < MAXB; ++t) embed_row(tok[t < nb ? t : nb - 1], g_H4[0].host + (size_t)t * D);
-  OK(Buffer_FlushCache(g_H4[0].buf), "flush H4");
+  redo_finish(); g_ep ^= 1; g_vq = g_q && mode == 1 && nb == MAXB && g_dnprog4ab && g_hyb;
+  int cur = 0; Buf *he = hb4(0); for (int t = 0; t < MAXB; ++t) { const int k = t < nb ? t : nb - 1; embed_in(tok[k], pos0 + k, he->host + (size_t)t * D); }
+  OK(Buffer_FlushCache(he->buf), "flush H4");
   for (int il = 0; il < NL; ++il) {
-    Buf *hin = &g_H4[cur], *y = is_attn(il) ? &g_Y4att : Y4LIN(il), *ins[2] = { &g_O4, hin };
-    tap_capture(hin, il, nb, g_feat4);
+    Buf *hin = hb4(il), *hout = hb4(il + 1), *yn = il + 1 < NL ? (is_attn(il + 1) ? &g_Y4att : g_vq ? &g_Yv[il + 1] : Y4LIN(il + 1)) : NULL, *y = is_attn(il) ? &g_Y4att : g_vq ? &g_Yv[il] : Y4LIN(il), *ins[2] = { &g_O4, hin };
+    if (!g_q) tap_capture(hin, il, nb, g_feat4);
     npu_pre(il, hin, y, 1);
     const int abp = g_dnprog4ab && !is_attn(il) && g_hyb;        // alpha/beta in the DeltaNet program: the CPU reads Y only for
-    if (!abp || nb < MAXB || mode == 1) OK(Buffer_InvalidateCache(y->buf), "inval Y4");   // partial chunks / verify saves
+    if (!abp || nb < MAXB || (mode == 1 && !g_vq)) INV(y->buf, "inval Y4");   // partial chunks / verify saves
     double t0 = now_ms();
     if (abp) {
       const int c0 = g_dncur[il]; g_dncom[il] = c0; double tn = now_ms(); dn_npu_ab(g_dnprog4ab, il, y, hin, nb, &g_O4); tn = now_ms() - tn; g_dn_ms += tn; t0 += tn;
-      if (nb < MAXB) { dn_conv_fix(il, y->host, nb, c0); OK(Buffer_InvalidateCache(g_O4.buf), "inval O4"); }
-      if (mode == 1 || g_abchk) OK(Buffer_InvalidateCache(g_abo.buf), "inval ab");
-      if (mode == 1) {                                           // saved rows for a partial-commit redo (dn/t4b reads alpha/beta from Y)
+      if (nb < MAXB) { dn_conv_fix(il, y->host, nb, c0); INV(g_O4.buf, "inval O4"); }
+      if ((mode == 1 && !g_vq) || g_abchk) INV(g_abo.buf, "inval ab");
+      if (mode == 1 && !g_vq) {                                  // saved rows for a partial-commit redo (dn/t4b reads alpha/beta from Y)
         memcpy(g_ysave[il], y->host, (size_t)nb * NY_LIN * 4); memcpy(g_absave[il], g_abo.host, (size_t)nb * 2 * VH * 4);
         for (int t = 0; t < nb; ++t) memcpy(g_ysave[il] + (size_t)t * NY_LIN + AOFF, g_abo.host + (size_t)t * 2 * VH, 2 * VH * 4);
       }
       if (g_abchk) {                                             // BN_AB_CHECK=1: CPU alpha/beta vs the program's
-        Lin *l = &g_lin[il]; if (il) OK(Buffer_InvalidateCache(hin->buf), "inval H4");
+        Lin *l = &g_lin[il]; if (il) INV(hin->buf, "inval H4");
         for (int t = 0; t < nb; ++t) { memcpy(g_n4[t], hin->host + (size_t)t * D, D * 4); rmsnorm_w(g_n4[t], l->anorm, D); }
         q1_rows(l->wa, VH, g_n4[0], nb, g_ab4[0], 2 * VH); q1_rows(l->wb, VH, g_n4[0], nb, g_ab4[0] + VH, 2 * VH);
         for (int t = 0; t < nb; ++t) { double mx = 1e-30, e = 0;
@@ -992,11 +1090,11 @@ static void forward4m(const int *tok, int pos0, int nb, float *logits, int mode)
       }
       g_cpu_ms += now_ms() - t0;
       if (nb < MAXB) { for (int t = nb; t < MAXB; ++t) memcpy(g_O4.host + (size_t)t * NO, g_O4.host + (size_t)(nb - 1) * NO, NO * 4); OK(Buffer_FlushCache(g_O4.buf), "flush O4"); }
-      (void)ins; npu_post(il, &g_O4, hin, &g_H4[cur ^ 1], il + 1 < NL ? (is_attn(il + 1) ? &g_Y4att : Y4LIN(il + 1)) : NULL, 1); cur ^= 1; continue;
+      (void)ins; npu_post(il, &g_O4, hin, hout, yn, 1); cur ^= 1; continue;
     }
     if (is_attn(il)) { attention_any(il, y->host, pos0, nb, g_O4.host); g_att_ms += now_ms() - t0; }
     else {                                                       // alpha/beta on the CPU (the T=4 program's 96 alpha/beta columns are not valid)
-      Lin *l = &g_lin[il]; if (il) OK(Buffer_InvalidateCache(hin->buf), "inval H4");
+      Lin *l = &g_lin[il]; if (il) INV(hin->buf, "inval H4");
       for (int t = 0; t < nb; ++t) { memcpy(g_n4[t], hin->host + (size_t)t * D, D * 4); rmsnorm_w(g_n4[t], l->anorm, D); }
       q1_rows(l->wa, VH, g_n4[0], nb, g_ab4[0], 2 * VH); q1_rows(l->wb, VH, g_n4[0], nb, g_ab4[0] + VH, 2 * VH); g_ab_ms += now_ms() - t0;
       if (g_fused && !g_hyb) {                                   // fused DeltaNet + mlp + next inproj (alpha/beta from the CPU into Y)
@@ -1014,7 +1112,7 @@ static void forward4m(const int *tok, int pos0, int nb, float *logits, int mode)
         for (int t = 0; t < nb; ++t) memcpy(y->host + (size_t)t * NY_LIN + AOFF, g_ab4[t], 2 * VH * 4);
         dn_mask_rows(y->host, nb); OK(Buffer_FlushCache(y->buf), "flush Y4");
         const int c0 = g_dncur[il]; g_dncom[il] = c0; double tn = now_ms(); dn_npu(g_dnprog4, il, y, &g_O4); tn = now_ms() - tn; g_dn_ms += tn; t0 += tn;
-        if (nb < MAXB) { dn_conv_fix(il, y->host, nb, c0); OK(Buffer_InvalidateCache(g_O4.buf), "inval O4"); }
+        if (nb < MAXB) { dn_conv_fix(il, y->host, nb, c0); INV(g_O4.buf, "inval O4"); }
       } else
       deltanet_b(l, y->host, nb, g_ab4[0], 2 * VH, g_O4.host, mode == 1);
       if (mode == 1) { memcpy(g_ysave[il], y->host, (size_t)nb * NY_LIN * 4); memcpy(g_absave[il], g_ab4[0], (size_t)nb * 2 * VH * 4); }
@@ -1022,14 +1120,15 @@ static void forward4m(const int *tok, int pos0, int nb, float *logits, int mode)
     for (int t = nb; t < MAXB; ++t) memcpy(g_O4.host + (size_t)t * NO, g_O4.host + (size_t)(nb - 1) * NO, NO * 4);
     g_cpu_ms += now_ms() - t0;
     OK(Buffer_FlushCache(g_O4.buf), "flush O4");
-    (void)ins; npu_post(il, &g_O4, hin, &g_H4[cur ^ 1], il + 1 < NL ? (is_attn(il + 1) ? &g_Y4att : Y4LIN(il + 1)) : NULL, 1); cur ^= 1;
+    (void)ins; npu_post(il, &g_O4, hin, hout, yn, 1); cur ^= 1;
   }
-  if (mode) { head4_all(&g_H4[cur], nb); return; }
-  if (!logits) return;
-  OK(Buffer_InvalidateCache(g_H4[cur].buf), "inval H4"); memcpy(g_h[0].host, g_H4[cur].host + (size_t)(nb - 1) * D, D * 4);
+  if (mode) head4_all(hb4(NL), nb);
+  if (g_q && g_ds && (mode || pos0 + nb > g_pbase)) for (int il = 1; il < NL; ++il) tap_capture(hb4(il), il, nb, g_feat4);
+  if (mode || !logits) return;
+  INV(g_H4[cur].buf, "inval H4"); memcpy(g_h[0].host, g_H4[cur].host + (size_t)(nb - 1) * D, D * 4);
   OK(Buffer_FlushCache(g_h[0].buf), "flush h"); int off = 0; Buf *h0 = &g_h[0];
   for (int j = 0; j < NHEAD_PROG; ++j) {
-    npu_run(g_head[j], &h0, 1, &g_lg[j]); OK(Buffer_InvalidateCache(g_lg[j].buf), "inval logits");
+    npu_run(g_head[j], &h0, 1, &g_lg[j]); INV(g_lg[j].buf, "inval logits");
     memcpy(logits + off, g_lg[j].host, g_head_n[j] * 4); off += g_head_n[j];
   }
 }
@@ -1039,6 +1138,51 @@ static void forward4(const int *tok, int pos0, int nb, float *logits) { forward4
 static double g_redo_ms;
 static void spec_commit(int n, int nverified) {
   double t0 = now_ms(); static float Oscratch[MAXB * NO];
+  static int rmode = -1; if (rmode < 0) rmode = getenv("BN_REDO") ? atoi(getenv("BN_REDO")) : 0;   // 1 = old redo (dn/t4b, rows from the CPU), 2 = both + compare
+  if (g_vq && rmode && n < nverified) {
+    for (int il = 0; il < NL; ++il) if (!is_attn(il)) {
+      INV(g_Yv[il].buf, "inval Yv"); INV(g_abv[il].buf, "inval abv"); memcpy(g_ysave[il], g_Yv[il].host, (size_t)nverified * NY_LIN * 4);
+      for (int t = 0; t < nverified; ++t) memcpy(g_ysave[il] + (size_t)t * NY_LIN + AOFF, g_abv[il].host + (size_t)t * 2 * VH, 2 * VH * 4);
+      if (rmode == 2) {
+        const size_t ns = (size_t)VH * HD * HD; static uint16_t *A; if (!A) A = malloc(ns * 2); static float Oa[MAXB * NO];
+        g_vq = 0; g_dncur[il] = g_dncom[il]; dn_npu_ab(g_dnprog4ab, il, &g_Yv[il], il ? &g_Hv[il] : &g_H4e[g_ep], n, &g_dnOr);
+        INV(g_dnS[il][g_dncur[il]].buf, "S"); memcpy(A, g_dnS[il][g_dncur[il]].host, ns * 2); INV(g_dnOr.buf, "O"); memcpy(Oa, g_dnOr.host, sizeof Oa);
+        g_dncur[il] = g_dncom[il]; float *Y = g_dnYr.host; for (int t = 0; t < MAXB; ++t) memcpy(Y + (size_t)t * NY_LIN, g_ysave[il] + (size_t)(t < n ? t : n - 1) * NY_LIN, NY_LIN * 4);
+        dn_mask_rows(Y, n); OK(Buffer_FlushCache(g_dnYr.buf), "flush Yr"); dn_npu(g_dnprog4, il, &g_dnYr, &g_dnOr); INV(g_dnS[il][g_dncur[il]].buf, "S"); INV(g_dnOr.buf, "O");
+        const uint16_t *Bs = (const uint16_t *)g_dnS[il][g_dncur[il]].host; double e = 0, r = 0, eo = 0, ro = 0;
+        for (size_t i = 0; i < ns; ++i) { uint32_t ua = (uint32_t)A[i] << 16, ub = (uint32_t)Bs[i] << 16; float fa, fb; memcpy(&fa, &ua, 4); memcpy(&fb, &ub, 4); e += (double)(fa - fb) * (fa - fb); r += (double)fb * fb; }
+        for (int i = 0; i < n * NO; ++i) { double d = Oa[i] - g_dnOr.host[i]; eo += d * d; ro += (double)g_dnOr.host[i] * g_dnOr.host[i]; }
+        static int cnt; if (cnt++ < 96 || il == 0) fprintf(stderr, "[redo cmp] L%02d n %d: state rel diff %.2e, outputs rel diff %.2e\n", il, n, sqrt(e / (r + 1e-30)), sqrt(eo / (ro + 1e-30)));
+        g_dncur[il] = g_dncom[il]; g_vq = 1;
+      }
+    }
+    g_vq = 0;                                                    // falls through to the old redo
+  }
+  if (g_vq) {                                                    // queued: rerun the DeltaNet programs from the committed state, rows >= n masked
+    if (n < nverified && g_commit) {                             // S' = P_n S + sum dl k^T from the verify's own factors; it already swapped to its buffer
+      for (int il = 0; il < NL; ++il) if (!is_attn(il)) {
+        const int c0 = g_dncom[il]; Buf *ins[6] = { &g_dnS[il][c0], &g_cmK[il], &g_cmD[il], &g_cmC[il], &g_cmOn[n], &g_cmOff[n] }, *o1[1] = { &g_dnS[il][c0 ^ 1] };
+        npu_run_io(g_commit, ins, 6, o1, 1);
+      }
+      for (int il = 0; il < NL; ++il) if (!is_attn(il)) {        // conv state (not touched by the commit program) while the NPU works
+        const int c0 = g_dncom[il]; Buf *cp = &g_dnC[il][c0], *cn = &g_dnC[il][c0 ^ 1]; OK(Buffer_InvalidateCache(cp->buf), "inval conv"); OK(Buffer_InvalidateCache(g_Yv[il].buf), "inval Yv");
+        for (int r = 0; r < 3; ++r) { const int k = n + r; memcpy(cn->host + (size_t)r * NCONV, k < 3 ? cp->host + (size_t)k * NCONV : g_Yv[il].host + (size_t)(k - 3) * NY_LIN, NCONV * 4); }
+        OK(Buffer_FlushCache(cn->buf), "flush conv");
+      }
+    } else if (n < nverified) {
+      // same math as the waiting version (dn/t4b, saved alpha/beta in Y): text identical. dn/t4c with a row mask changes near-ties.
+      // The verify is fully drained here, so its buffers can be read while the redo programs of earlier layers already run.
+      for (int il = 0; il < NL; ++il) if (!is_attn(il)) {
+        OK(Buffer_InvalidateCache(g_Yv[il].buf), "inval Yv"); OK(Buffer_InvalidateCache(g_abv[il].buf), "inval abv");
+        float *Y = g_Yr[il].host; const float *V = g_Yv[il].host, *ab = g_abv[il].host;
+        for (int t = 0; t < MAXB; ++t) { const int r = t < n ? t : n - 1; memcpy(Y + (size_t)t * NY_LIN, V + (size_t)r * NY_LIN, AOFF * 4); memcpy(Y + (size_t)t * NY_LIN + AOFF, ab + (size_t)r * 2 * VH, 2 * VH * 4); }
+        dn_mask_rows(Y, n); OK(Buffer_FlushCache(g_Yr[il].buf), "flush Yr");
+        g_dncur[il] = g_dncom[il]; dn_npu(g_dnprog4, il, &g_Yr[il], &g_dnOr);
+      }
+      g_redo_n = n;
+    }
+    g_vq = 0; g_redo_ms += now_ms() - t0; return;
+  }
   if (g_dnprog4) {                                               // NPU DeltaNet: the verify already advanced the state to its other buffer
     if (n < nverified) for (int il = 0; il < NL; ++il) if (!is_attn(il)) {   // partial: redo n rows from the committed state (rows >= n masked)
       g_dncur[il] = g_dncom[il]; float *Y = g_dnYr.host;
@@ -1060,8 +1204,8 @@ static void spec_commit(int n, int nverified) {
 // DSpark round: trunk (CPU) -> shared LM head (NPU T=4 head; it applies the TARGET output_norm, so feed rows / w_t and rescale
 // the logits by rms(rows / w_t)) -> Markov chain -> nd draft tokens
 static Buf g_dh; static const float *g_wt_onorm; static double g_dtrunk_ms, g_dhead_ms, g_dmark_ms, g_dctx_ms; static int g_dwin = 512;
-static float *g_pfeat; static int g_pbase;                      // prompt taps for positions g_pbase .. (the drafter window)
-// NPU drafter (AICore style, 2 graphs): $M/dspark/ctx = taps F [4,25600] -> fc -> RMSNorm -> raw k|v for 6 layers [4,6144];
+static float *g_pfeat;                      // prompt taps for positions g_pbase .. (the drafter window)
+// NPU drafter (2 graphs): $M/dspark/ctx = taps F [4,25600] -> fc -> RMSNorm -> raw k|v for 6 layers [4,6144];
 // $M/dspark/trunk{0,1,2} = layers 0-1, 2-3, 4-5 (a 6- or 3-layer program needs more compile RAM than the phone has free) with attention in-graph over the 512-slot context ring (K/V inputs, slot = pos % 512, mask
 // marks filled slots) + the 4 block rows -> RMSNorm(output_norm) rows [4,5120]. Weights: Q4_1 re-quantized to INT4 g128 (sb8).
 // The CPU keeps the embedding/log-SNR rows, k head-norm + rope at ingest, the rope tables and the Markov chain.
@@ -1104,7 +1248,7 @@ static void dsn_ctx(const float *F, int n, int pos0) {          // = dspark_add_
     memcpy(g_dsF.host, F + (size_t)i * NCAP * D, sizeof(float) * m * NCAP * D);
     if (m < MAXB) memset(g_dsF.host + (size_t)m * NCAP * D, 0, sizeof(float) * (MAXB - m) * NCAP * D);
     OK(Buffer_FlushCache(g_dsF.buf), "flush dsF"); Buf *in1[1] = { &g_dsF }, *o1[1] = { &g_dsKV }; npu_run_io(g_dsp_ctx, in1, 1, o1, 1);
-    OK(Buffer_InvalidateCache(g_dsKV.buf), "inval dsKV");
+    INV(g_dsKV.buf, "inval dsKV");
     for (int r = 0; r < m; ++r) {
       const int pos = pos0 + i + r, slot = pos % DSW; const float *row = g_dsKV.host + (size_t)r * DSL * 2 * DSKV;
       for (int l = 0; l < DSL; ++l) {
@@ -1130,8 +1274,10 @@ static void dsn_trunk(int anchor, int start, float *rows) {     // = dspark_trun
     for (int l = 0; l < DSLP; ++l) { ins[4 + 2 * l] = &g_dsK[DSLP * p + l]; ins[5 + 2 * l] = &g_dsV[DSLP * p + l]; }
     npu_run_io(g_dsp_tr[p], ins, 4 + 2 * DSLP, o1, 1);
   }
-  OK(Buffer_InvalidateCache(g_dsY.buf), "inval dsY"); memcpy(rows, g_dsY.host, sizeof(float) * MAXB * D);
+  INV(g_dsY.buf, "inval dsY"); memcpy(rows, g_dsY.host, sizeof(float) * MAXB * D);
 }
+void dspark_markov_biases(const Dspark *d, const int *v, int n, const float *a, float *y);
+#include "draft_pick.inc"
 static int ds_draft(int anchor, int pos, int *d, int nd) {
   static float rows[MAXB * D]; float rsc[MAXB]; double t0 = now_ms();
   if (g_ds_npu) dsn_trunk(anchor, pos, rows); else dspark_trunk(g_ds, anchor, pos, rows); double t1 = now_ms();
@@ -1143,19 +1289,21 @@ static int ds_draft(int anchor, int pos, int *d, int nd) {
   for (int r = 0; r < MAXB; ++r) {
     float *x = g_dh.host + (size_t)r * D, ss = 0;
     for (int i = 0; i < D; ++i) { x[i] = rows[(size_t)r * D + i] / g_wt_onorm[i]; ss += x[i] * x[i]; }
-    rsc[r] = sqrtf(ss / D + EPS);
+    g_ds_rsc[r] = rsc[r] = sqrtf(ss / D + EPS);
   }
   OK(Buffer_FlushCache(g_dh.buf), "flush dh");
   if (g_mk_prog && !getenv("BN_DS_CMP")) {                       // all on the NPU: head -> Markov steps on the head's buffers
     Buf *h = &g_dh; for (int j = 0; j < NHEAD_PROG; ++j) npu_run(g_head4[j], &h, 1, &g_lg4[j]);
-    double t2 = now_ms(); int prev = anchor;
+    double t2 = now_ms(); int prev = anchor, pp = anchor;
     for (int k = 0; k < nd; ++k) {
       dspark_markov_a(g_ds, prev, g_mkA.host); for (int r = 0; r < 4; ++r) g_mkSel.host[r] = r == k ? rsc[k] : 0.0f;
       OK(Buffer_FlushCache(g_mkA.buf), "flush mkA"); OK(Buffer_FlushCache(g_mkSel.buf), "flush mksel");
       Buf *ins[6] = { &g_mkA, &g_mkSel, &g_lg4[0], &g_lg4[1], &g_lg4[2], &g_lg4[3] }, *o1[1] = { &g_mkOut };
-      npu_run_io(g_mk_prog, ins, 6, o1, 1); OK(Buffer_InvalidateCache(g_mkOut.buf), "inval mk");
-      prev = d[k] = ((const int32_t *)g_mkOut.host)[0];
+      npu_run_io(g_mk_prog, ins, 6, o1, 1); if (k && g_ad == 1) { g_ad_p[k - 1] = conf_row(k - 1, pp, d[k - 1]); pp = d[k - 1]; }   // while step k runs
+      INV(g_mkOut.buf, "inval mk"); prev = d[k] = ((const int32_t *)g_mkOut.host)[0];
+      if (!k && g_ad == 1) for (int j = 0; j < NHEAD_PROG; ++j) INV(g_lg4[j].buf, "inval conf");
     }
+    if (nd && g_ad == 1) g_ad_p[nd - 1] = conf_row(nd - 1, pp, d[nd - 1]);
     g_dtrunk_ms += t1 - t0; g_dhead_ms += t2 - t1; g_dmark_ms += now_ms() - t2; return nd;
   }
   head4_all(&g_dh, MAXB);
@@ -1172,10 +1320,10 @@ static void pfeat_store(const float *F, int n, int pos0) {      // keep prompt t
 static int draft_ngram(const int *h, int n, int *out, int maxd) {
   for (int ng = 3; ng >= 2; --ng) {
     if (n < ng + 1) continue;
-    const int *suf = h + n - ng;
+    const int *suf = h + n - ng; if (suf[0] < 0 || suf[1] < 0) continue;   // -1 = picture row
     for (int i = n - ng - 1; i >= 0; --i) {
       if (h[i] != suf[0] || memcmp(h + i, suf, ng * sizeof(int))) continue;
-      int k = 0; while (k < maxd && i + ng + k < n) { out[k] = h[i + ng + k]; ++k; }
+      int k = 0; while (k < maxd && i + ng + k < n && h[i + ng + k] >= 0) { out[k] = h[i + ng + k]; ++k; }
       if (k) return k;
     }
   }
@@ -1206,10 +1354,10 @@ static void job_post(int il, Buf *o, Buf *h, Buf *hn, Buf *ynext) {   // npu_pos
 static Buf *lane_y(Lane *x, int il) { return is_attn(il) ? &x->Yatt : &x->Ylin; }
 static void cpu_step(Lane *x, int il) {                          // layer il of lane x, after its inproj ran
   tap_capture(&x->H[x->cur], il, x->nb, g_lnfeat[x - g_ln]);
-  double t0 = now_ms(); Buf *y = lane_y(x, il); OK(Buffer_InvalidateCache(y->buf), "inval Y");
+  double t0 = now_ms(); Buf *y = lane_y(x, il); INV(y->buf, "inval Y");
   if (is_attn(il)) { attention_any(il, y->host, x->pos0, x->nb, x->O.host); g_att_ms += now_ms() - t0; }
   else {
-    Lin *l = &g_lin[il]; Buf *h = &x->H[x->cur]; OK(Buffer_InvalidateCache(h->buf), "inval H");
+    Lin *l = &g_lin[il]; Buf *h = &x->H[x->cur]; INV(h->buf, "inval H");
     for (int t = 0; t < x->nb; ++t) { memcpy(g_n4[t], h->host + (size_t)t * D, D * 4); rmsnorm_w(g_n4[t], l->anorm, D); }
     q1_rows(l->wa, VH, g_n4[0], x->nb, g_ab4[0], 2 * VH); q1_rows(l->wb, VH, g_n4[0], x->nb, g_ab4[0] + VH, 2 * VH); g_ab_ms += now_ms() - t0;
     deltanet_b(l, y->host, x->nb, g_ab4[0], 2 * VH, x->O.host, 0);
@@ -1222,10 +1370,10 @@ static void lane_embed(Lane *x, const int *tok) {
   OK(Buffer_FlushCache(x->H[0].buf), "flush H"); x->cur = 0;
 }
 static void head_last(Lane *x, float *logits) {
-  OK(Buffer_InvalidateCache(x->H[x->cur].buf), "inval H"); memcpy(g_h[0].host, x->H[x->cur].host + (size_t)(x->nb - 1) * D, D * 4);
+  INV(x->H[x->cur].buf, "inval H"); memcpy(g_h[0].host, x->H[x->cur].host + (size_t)(x->nb - 1) * D, D * 4);
   OK(Buffer_FlushCache(g_h[0].buf), "flush h"); int off = 0; Buf *h0 = &g_h[0];
   for (int j = 0; j < NHEAD_PROG; ++j) {
-    npu_run(g_head[j], &h0, 1, &g_lg[j]); OK(Buffer_InvalidateCache(g_lg[j].buf), "inval logits");
+    npu_run(g_head[j], &h0, 1, &g_lg[j]); INV(g_lg[j].buf, "inval logits");
     memcpy(logits + off, g_lg[j].host, g_head_n[j] * 4); off += g_head_n[j];
   }
 }
@@ -1245,6 +1393,7 @@ static void forward_pair(const int *tok, int pos0, int nbB, float *logits) {
   job_post(NL - 1, &B->O, &B->H[B->cur], &B->H[B->cur ^ 1], NULL); B->cur ^= 1; jobs_post(); jobs_join();
   if (logits) head_last(B, logits);
 }
+static float g_topp = 1;                                       // nucleus cut on the top-k set (server: top_p)
 static int sample(const float *lg, int n, float temp, int topk, unsigned *seed) {
   int best = 0; for (int i = 1; i < n; ++i) if (lg[i] > lg[best]) best = i;
   if (temp <= 0) return best;
@@ -1255,7 +1404,8 @@ static int sample(const float *lg, int n, float temp, int topk, unsigned *seed) 
     }
   }
   float s = 0; for (int i = 0; i < m; ++i) { pr[i] = expf((lg[idx[i]] - lg[idx[0]]) / temp); s += pr[i]; }
-  float r = (float)rand_r(seed) / RAND_MAX * s; for (int i = 0; i < m; ++i) { r -= pr[i]; if (r <= 0) return idx[i]; }
+  if (g_topp < 1) { float c = 0; int j = 0; while (j < m && c < g_topp * s) c += pr[j++]; if (!j) c = pr[j++]; m = j; s = c; }
+  float r = (float)rand_r(seed) / (float)RAND_MAX * s; for (int i = 0; i < m; ++i) { r -= pr[i]; if (r <= 0) return idx[i]; }
   return idx[m - 1];
 }
 
@@ -1268,17 +1418,105 @@ static int set_uclamp(int umin) {
   a.sched_flags = 0x08 | 0x10 | 0x20;                            // KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN
   a.sched_util_min = umin; return (int)syscall(SYS_sched_setattr, 0, &a, 0);
 }
+// ---- persistent chat: the model state (DeltaNet, KV, drafter ring) stays valid for tk[0..pos); a turn reads only its own new tokens
+static volatile sig_atomic_t g_stop; static void on_int(int s) { (void)s; g_stop = 1; }
+static void chat_reset(void) {                                   // back to position 0 (KV rows are overwritten, masks follow the position)
+  q_drain(); g_redo_n = 0; pics_cut(0);
+  for (int il = 0; il < NL; ++il) if (!is_attn(il)) for (int x = 0; x < 2; ++x) {
+    memset(g_dnS[il][x].host, 0, g_dnS[il][x].n); OK(Buffer_FlushCache(g_dnS[il][x].buf), "flush S0"); memset(g_dnC[il][x].host, 0, g_dnC[il][x].n); OK(Buffer_FlushCache(g_dnC[il][x].buf), "flush C0");
+    g_dncur[il] = g_dncom[il] = 0;
+  }
+}
+static void (*g_tick)(int done, int total); static int g_pf_ok;    // g_tick: called before every chunk (server: has the client left? how far is it?); g_pf_ok: g_pfeat belongs to the last finished prompt
+static int chat_prefill(const llama_token *tk, int from, int to, float *lg) {   // 0 = ok, -1 = no memory for the KV segment, -2 = stopped, -3 = a picture is missing
+  if (g_natt > 0 && !natt_reserve(to + MAXB)) return -1;
+  g_pbase = to - from > g_dwin ? to - g_dwin : from;             // the drafter only needs the last window
+  for (int k = 0; k < g_npic; ++k) { const int e = g_pic[k].row + g_pic[k].n; if (g_pic[k].row < to && e > g_pbase && e <= to) g_pbase = e; }   // and only text: it starts again after the last picture
+  if (!pics_ready(from, to)) return -3; g_pf_ok = 0;
+  for (int i = from; i < to && !g_stop; i += MAXB) { if (g_tick) { g_tick(i - from, to - from); if (g_stop) break; } const int nb = to - i < MAXB ? to - i : MAXB; forward4(tk + i, i, nb, i + nb == to ? lg : NULL); pfeat_store(g_feat4, nb, i); }
+  if (g_stop) return -2;
+  if (g_ds) { if (from == 0) { dspark_reset(g_ds, g_pbase); if (g_ds_npu) dsn_reset(g_pbase); } ds_ctx(g_pfeat, to - g_pbase, g_pbase); }
+  g_pf_ok = 1; return 0;
+}
+typedef void (*emit_fn)(const char *s, int n, void *u);
+typedef struct { int ngen, nverify, nsingle, ndraft, nacc, why; } GenStat;   // why: 1 end token, 2 length, 3 stopped, 4 memory
+// writes tokens from lg on; afterwards tk[0..*pos) is in the model state and tk[*pos..*nh) (0 or 1 token) is not yet
+static GenStat chat_gen(const struct llama_vocab *vocab, llama_token *tk, int *pnh, int *ppos, float *lg, int npred, float temp, int topk, unsigned *seed, emit_fn emit, void *u) {
+  GenStat r = { 0 }; if (g_ad < 0) ad_init(); int pos = *ppos, nh = *pnh; char piece[256]; int t = sample(lg, g_nv, temp, topk, seed);
+  for (;;) {
+    if (llama_vocab_is_eog(vocab, t)) { r.why = 1; break; }
+    if (r.ngen >= npred) { r.why = 2; break; }
+    int k = llama_token_to_piece(vocab, t, piece, sizeof piece, 0, false); if (k > 0) emit(piece, k, u);
+    tk[nh++] = t; r.ngen++;
+    if (pos + MAXB + 1 >= g_ctx) { r.why = 2; break; }
+    if (g_stop) { r.why = 3; break; }
+    if (g_natt > 0 && !natt_reserve(pos + MAXB + 1)) { r.why = 4; break; }
+    int d[MAXB], nd = 0, maxd = g_spec; if (maxd > npred - r.ngen) maxd = npred - r.ngen;
+    int src = 0; if (g_ad > 0) nd = ad_draft(t, pos, tk, nh, d, maxd, &src); else
+    if (maxd > 0) { nd = draft_ngram(tk, nh, d, maxd); if (nd < maxd && g_ds) nd = ds_draft(t, pos, d, maxd); }
+    if (!nd) { forward(t, pos, lg); if (g_ds) ds_ctx(g_feat1, 1, pos); pos++; r.nsingle++; if (g_ad > 0) ad_note(AD_ONE, 1); t = sample(lg, g_nv, temp, topk, seed); continue; }
+    int ch[MAXB]; ch[0] = t; for (int i = 0; i < nd; ++i) ch[i + 1] = d[i];
+    forward4m(ch, pos, nd + 1, NULL, 1); r.nverify++; r.ndraft += nd;
+    int a = 0, x; for (;;) { x = sample(g_L4 + (size_t)a * g_nv, g_nv, temp, topk, seed); if (a < nd && x == d[a]) { ++a; continue; } break; }
+    for (int i = 0; i < a; ++i) if (llama_vocab_is_eog(vocab, d[i])) { a = i; x = d[i]; break; }   // never commit past an end token
+    if (g_ad > 0) ad_note(src == 1 ? AD_N : nd == 1 ? AD_TWO : AD_FOUR, a + 1);
+    spec_commit(a + 1, nd + 1); if (g_ds) ds_ctx(g_feat4, a + 1, pos); pos += a + 1; r.nacc += a;
+    for (int i = 0; i < a; ++i) { k = llama_token_to_piece(vocab, d[i], piece, sizeof piece, 0, false); if (k > 0) emit(piece, k, u); tk[nh++] = d[i]; r.ngen++; }
+    t = x;
+  }
+  *ppos = pos; *pnh = nh; return r;
+}
+#include "bonsai_state_w.inc"
+static void emit_stdout(const char *s, int n, void *u) { (void)u; fwrite(s, 1, n, stdout); fflush(stdout); }
+// --repl: one line = one message ("\n" typed as backslash-n = line break); /reset /think /save NAME /load NAME /file PATH /quit, Ctrl-C stops the reply
+static int repl(const struct llama_vocab *vocab, int npred, float temp, int topk, unsigned seed, int think) {
+  llama_token *tk = malloc(sizeof(llama_token) * (g_ctx + 64)); float *lg = malloc(sizeof(float) * g_nv); int nh = 0, pos = 0; static char line[1 << 18];
+  struct sigaction sa = { .sa_handler = on_int }; sigaction(SIGINT, &sa, NULL);
+  const int tty = isatty(0); if (getenv("BN_FAKE_POS")) {         // speed test only: pretend that many positions are filled (zero K/V rows)
+    pos = nh = atoi(getenv("BN_FAKE_POS")); memset(tk, 0, sizeof(llama_token) * nh); if (!natt_reserve(pos + 1)) { fprintf(stderr, "no memory for %d positions (MemAvailable %ld MB)\n", pos, mem_avail_mb()); return 1; }
+    fprintf(stderr, "[test] starting at position %d, %d KV segments (%d MB), MemAvailable %ld MB\n", pos, g_nseg, g_nseg * seg_mb(), mem_avail_mb()); }
+  fputs("READY\n", stdout);
+  for (;;) {
+    if (tty) { fputs("\n\033[1;32m> \033[0m", stdout); } fflush(stdout); g_stop = 0;
+    npu_wake(0); char *got = fgets(line, sizeof line, stdin); npu_wake(1);
+    if (!got) { if (g_stop && !feof(stdin)) { clearerr(stdin); continue; } break; }
+    line[strcspn(line, "\n")] = 0; if (!*line) continue;
+    if (!strcmp(line, "/quit") || !strcmp(line, "/exit")) break;
+    if (!strcmp(line, "/reset")) { chat_reset(); nh = pos = 0; puts("[new conversation]"); continue; }
+    if (!strcmp(line, "/think")) { think = !think; printf("[thinking %s]\n", think ? "on" : "off"); continue; }
+    if (!strncmp(line, "/save ", 6) || !strncmp(line, "/load ", 6)) {
+      const double t0 = now_ms(); const char *e = line[1] == 's' ? state_save(line + 6, tk, nh, pos, NULL, 0) : state_load(line + 6, tk, &nh, &pos, NULL, NULL);
+      if (e) printf("[%s]\n", e); else printf("[%s: %d tokens, %.1f s]\n", line[1] == 's' ? "saved" : "loaded", pos, (now_ms() - t0) / 1e3); continue;
+    }
+    char *ftext = NULL; if (!strncmp(line, "/file ", 6)) {       // the next message is this file's text, then a question typed after it
+      size_t fn; if (!file_exists(line + 6)) { puts("[no such file]"); continue; } ftext = read_all(line + 6, &fn); if (!ftext) { puts("[cannot read this file]"); continue; } ftext = realloc(ftext, fn + 1); ftext[fn] = 0;
+    }
+    char *w = line; for (char *r = line; *r; ++r) { if (r[0] == '\\' && r[1] == 'n') { *w++ = '\n'; ++r; } else *w++ = *r; } *w = 0;
+    const char *msg = ftext ? ftext : line; const size_t cap = strlen(msg) + 256; char *text = malloc(cap);
+    snprintf(text, cap, "%s<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n%s", nh ? "<|im_end|>\n" : "", msg, think ? "<think>\n" : "<think>\n\n</think>\n\n");
+    const int n = llama_tokenize(vocab, text, strlen(text), tk + nh, g_ctx - nh, false, true); free(text); free(ftext);
+    if (n < 0 || nh + n + MAXB >= g_ctx) { puts("[context full: /reset]"); continue; }
+    nh += n; const int from = pos; double t0 = now_ms(); const int rc = chat_prefill(tk, from, nh, lg);
+    if (rc) { puts(rc == -1 ? "[no memory for more context]" : "[stopped]"); chat_reset(); nh = pos = 0; puts("[new conversation]"); continue; }
+    pos = nh; double t1 = now_ms(); GenStat g = chat_gen(vocab, tk, &nh, &pos, lg, npred, temp, topk, &seed, emit_stdout, NULL); double t2 = now_ms();
+    fputs("\n", stdout); fflush(stdout);
+    fprintf(stderr, "[turn] read %d new tokens in %.2f s (%.1f tok/s), wrote %d in %.2f s (%.2f tok/s), drafts %d of %d accepted, position %d%s\n", nh - g.ngen - from, (t1 - t0) / 1e3, 1e3 * (nh - g.ngen - from) / (t1 - t0),
+            g.ngen, (t2 - t1) / 1e3, 1e3 * g.ngen / (t2 - t1), g.nacc, g.ndraft, pos, g.why == 4 ? ", stopped: memory floor" : g.why == 2 ? ", stopped: length" : "");
+  }
+  return 0;
+}
+#include "bonsai_serve.inc"
 int main(int argc, char **argv) {
   if (argc < 3) { fprintf(stderr, "usage: %s <gguf> <model_dir> [-p prompt] [-n n] [-c ctx] [--ctk f32|f16|turbo3|turbo2] [--ctv ..] [-f prompt_file] [--chat] [--think] [--temp t] [--top-k k] [--seed s] [--dump-logits f] [--tokens \"ids\"] [--pb 4|1] [--no-pipe] [--spec N] [-t threads]\n", argv[0]); return 1; }
   const char *gp = argv[1], *md = argv[2], *prompt = "The capital of France is", *dump = NULL, *toks = NULL, *dsp = NULL;
-  int npred = 32, chat = 0, think = 0, topk = 40, threads = 4; float temp = 0; unsigned seed = 1;
+  int npred = 32, chat = 0, do_repl = 0, port = 0, think = 0, topk = 40, threads = 4; float temp = 0; unsigned seed = 1;
   for (int a = 3; a < argc; ++a) {
     if (!strcmp(argv[a], "-p") && a + 1 < argc) prompt = argv[++a]; else if (!strcmp(argv[a], "-n") && a + 1 < argc) npred = atoi(argv[++a]);
     else if (!strcmp(argv[a], "-c") && a + 1 < argc) g_ctx = atoi(argv[++a]);
     else if ((!strcmp(argv[a], "--ctk") || !strcmp(argv[a], "--ctv")) && a + 1 < argc) {
       int t = kv_parse(argv[a + 1]); if (t < 0) { fprintf(stderr, "KV type must be f32, f16, turbo3 or turbo2\n"); return 1; }
       if (argv[a][4] == 'k') g_ctk = t; else g_ctv = t; ++a; }
-    else if (!strcmp(argv[a], "-f") && a + 1 < argc) { size_t pn; char *pt = read_all(argv[++a], &pn); pt = realloc(pt, pn + 1); pt[pn] = 0; prompt = pt; } else if (!strcmp(argv[a], "--chat")) chat = 1;
+    else if (!strcmp(argv[a], "-f") && a + 1 < argc) { size_t pn; char *pt = read_all(argv[++a], &pn); pt = realloc(pt, pn + 1); pt[pn] = 0; prompt = pt; } else if (!strcmp(argv[a], "--chat")) chat = 1; else if (!strcmp(argv[a], "--repl")) do_repl = 1; else if (!strcmp(argv[a], "--serve") && a + 1 < argc) port = atoi(argv[++a]);
     else if (!strcmp(argv[a], "--think")) think = 1; else if (!strcmp(argv[a], "--temp") && a + 1 < argc) temp = atof(argv[++a]);
     else if (!strcmp(argv[a], "--top-k") && a + 1 < argc) topk = atoi(argv[++a]); else if (!strcmp(argv[a], "--seed") && a + 1 < argc) seed = atoi(argv[++a]);
     else if (!strcmp(argv[a], "--dump-logits") && a + 1 < argc) dump = argv[++a]; else if (!strcmp(argv[a], "--tokens") && a + 1 < argc) toks = argv[++a];
@@ -1431,8 +1669,8 @@ int main(int argc, char **argv) {
       if (g_ctx > cmax) { fprintf(stderr, "[bonsai_npu] NPU attention: context capped at %d (%s)\n", cmax, cmax == SEG ? "chunk programs attn/AC* missing" : "model max"); g_ctx = cmax; }
       if (!natt_reserve(1)) { fprintf(stderr, "[bonsai_npu] NPU attention: no memory for the first KV segment\n"); return 1; }
       if (getenv("BN_NATT_TEST")) return natt_test(getenv("BN_NATT_TEST"));
-      fprintf(stderr, "[bonsai_npu] NPU attention: int4 Hadamard KV in %d-position segments of %d MB, allocated as the context grows (floor MemAvailable %d MB); context up to %d; init %.1f s\n",
-              SEG, seg_mb(), g_kvfloor, g_ctx, (now_ms() - t0n) / 1e3);
+      fprintf(stderr, "[bonsai_npu] NPU attention: int4 Hadamard KV in %d-position segments of %d MB, allocated as the context grows (floor MemAvailable %d MB); context up to %d; init %.1f s%s\n",
+              SEG, seg_mb(), g_kvfloor, g_ctx, (now_ms() - t0n) / 1e3, g_w ? "; cache = live program weights (attn_w)" : "");
       // the pair pipeline then issues attention NPU calls from the main thread while the worker runs layer programs: verified
       // bit-identical to the non-pipelined path (2026-11-04)
     } }
@@ -1493,6 +1731,25 @@ int main(int argc, char **argv) {
   }
   fprintf(stderr, "[bonsai_npu] loaded in %.1f s: %d NPU programs%s%s, weights %.0f MB, dma-buf %.0f MB, CPU state %.0f MB at full ctx %d (KV %s), %d threads\n",
           (now_ms() - t0) / 1e3, g_merged ? NL + 1 + NHEAD_PROG : 2 * NL + NHEAD_PROG, g_hyb ? " (fused DeltaNet+mlp+inproj T=1; T=4 = chunked DeltaNet + merged mlp+inproj on the fused weights)" : g_fused ? " (fused DeltaNet+mlp+inproj / merged mlp+inproj)" : g_merged ? " (merged mlp+inproj)" : "", g_pb > 1 ? (g_merged ? " + 65 T=4 programs (shared weights)" : " + 128 T=4 prefill programs (shared weights)") : "", p1tot / 1e6, g_dma / 1e6, cpu_bytes / 1e6, g_ctx, g_natt > 0 ? "int4 NPU segments, dma-buf allocated as used" : g_ctk == g_ctv ? kv_name(g_ctk) : "CPU turbo, pages touched as used", threads);
+  { char d[1024], p0[1024], p1[1024]; snprintf(p1, sizeof p1, "%s/dn/cm4/p1.bin", md); const char *e = getenv("BN_COMMIT");
+    if (g_dnprog4ab && g_spec && file_exists(p1) && !(e && !atoi(e))) {   // default (BN_COMMIT=0 = rerun by dn/t4b): faster on hard text; ten prompts vs exact CPU math: 9 of 10 identical, the rerun 7 of 10
+      snprintf(d, sizeof d, "%s/dn/cm4/desc.bin", md); snprintf(p0, sizeof p0, "%s/dn/cm4/p0.bin", md); g_commit = prog_reg("npu deltanet commit", d, p0, p1, "/nonexistent", NULL, NULL, NULL);
+      snprintf(d, sizeof d, "%s/dn/t4d/desc.bin", md); snprintf(p0, sizeof p0, "%s/dn/t4d/p0.bin", md); snprintf(p1, sizeof p1, "%s/dn/t4d/p1.bin", md); g_dnprog4cm = prog_reg("npu deltanet T4 + factors", d, p0, p1, "/nonexistent", NULL, NULL, NULL);
+      for (int il = 0; il < NL; ++il) if (!is_attn(il)) { g_cmK[il] = buf_new((size_t)MAXB * VH * HD * 4, NULL); g_cmD[il] = buf_new((size_t)MAXB * VH * HD * 4, NULL); g_cmC[il] = buf_new((size_t)MAXB * VH * 4, NULL); }
+      for (int n = 1; n < MAXB; ++n) { float a[MAXB], b[MAXB]; for (int t = 0; t < MAXB; ++t) { a[t] = t < n; b[t] = t >= n; } g_cmOn[n] = buf_new(sizeof a, a); g_cmOff[n] = buf_new(sizeof b, b); }
+    } }
+  g_q = g_dnprog4ab && !g_pipe && !g_abchk && !g_dbg && !(getenv("BN_Q") && !atoi(getenv("BN_Q")));
+  if (g_q) {
+    for (int k = 0; k < 2; ++k) g_H4e[k] = buf_new((size_t)MAXB * D * 4, NULL);
+    for (int c = 0; c < NCAP && g_ds; ++c) { g_H4tap[c] = buf_new((size_t)MAXB * D * 4, NULL); g_h1tap[c] = buf_new(D * 4, NULL); }
+    for (int il = 0; il < NL && g_spec; ++il) { g_Hv[il + 1] = buf_new((size_t)MAXB * D * 4, NULL); if (!is_attn(il)) { g_Yv[il] = buf_new((size_t)MAXB * NY_LIN * 4, NULL); g_Yr[il] = buf_new((size_t)MAXB * NY_LIN * 4, NULL); g_abv[il] = buf_new((size_t)MAXB * 2 * VH * 4, NULL); } }
+    fprintf(stderr, "[bonsai_npu] queued NPU submits on (BN_Q=0 -> wait after every program)%s\n", g_commit ? "; partial commits by dn/cm4" : "");
+  }
+  if (do_repl || port) {
+    if (!g_q || !g_natt) { fprintf(stderr, "--repl / --serve need the queued NPU path (fused programs + NPU attention)\n"); return 1; }
+    if (port) vis_init(gp);
+    return port ? serve(vocab, port, temp, topk) : repl(vocab, npred, temp, topk, seed, think);
+  }
   // prompt
   llama_token *tk = malloc(sizeof(llama_token) * (g_ctx + 8)); int nt = 0;
   if (toks) { for (char *s = (char *)toks, *e; *s; s = e) { long v = strtol(s, &e, 10); if (e == s) break; tk[nt++] = (llama_token)v; } }
@@ -1548,11 +1805,13 @@ int main(int argc, char **argv) {
     int d[MAXB], nd = 0, maxd = g_spec;
     if (maxd > npred - ngen) maxd = npred - ngen;
     if (maxd > g_ctx - pos - 1) maxd = g_ctx - pos - 1;
+    int src = 0; if (g_ad < 0) ad_init();
+    if (g_ad > 0) { nd = ad_draft(t, pos, tk, nh, d, maxd, &src); nds += src == 2; nng += src == 1; } else
     if (maxd > 0) {                                              // tiered drafter: free prompt-lookup first (needs a full-length match),
       nd = draft_ngram(tk, nh, d, maxd);                         // DSpark (~100 ms/round) only when it finds nothing
       if (nd < maxd && g_ds) { nd = ds_draft(t, pos, d, maxd); nds++; } else if (nd) nng++;
     }
-    if (!nd) { forward(t, pos, lg); if (g_ds) ds_ctx(g_feat1, 1, pos); pos++; if (df) fwrite(lg, 4, g_nv, df); t = sample(lg, g_nv, temp, topk, &seed); nsingle++; continue; }
+    if (!nd) { forward(t, pos, lg); if (g_ds) ds_ctx(g_feat1, 1, pos); pos++; if (df) fwrite(lg, 4, g_nv, df); if (g_ad > 0) ad_note(AD_ONE, 1); t = sample(lg, g_nv, temp, topk, &seed); nsingle++; continue; }
     int ch[MAXB]; ch[0] = t; for (int i = 0; i < nd; ++i) ch[i + 1] = d[i];
     forward4m(ch, pos, nd + 1, NULL, 1); nverify++; ndrafted += nd;
     int a = 0, x;                                                // exact for a deterministic draft: sample row i, accept while it equals d[i]
@@ -1562,6 +1821,7 @@ int main(int argc, char **argv) {
       fprintf(stderr, " | target"); for (int i = 0; i <= nd; ++i) { int b = 0; const float *l = g_L4 + (size_t)i * g_nv; for (int v = 1; v < g_nv; ++v) if (l[v] > l[b]) b = v; fprintf(stderr, " %d", b); }
       fprintf(stderr, " | accepted %d\n", a);
     }
+    if (g_ad > 0) ad_note(src == 1 ? AD_N : nd == 1 ? AD_TWO : AD_FOUR, a + 1);
     spec_commit(a + 1, nd + 1); if (g_ds) ds_ctx(g_feat4, a + 1, pos); pos += a + 1; nacc += a;
     int stop = 0;
     for (int i = 0; i < a && !stop; ++i) {                       // accepted drafts
@@ -1575,6 +1835,8 @@ int main(int argc, char **argv) {
   double gen = now_ms() - tg, gen_proc = proc_cpu_ms() - cg0; printf("\n"); g_cpu_ms -= g_npuatt_ms; g_att_ms -= g_npuatt_ms;   // host time only (see prefill)
   if (g_ds && nverify) fprintf(stderr, "[bonsai_npu] DSpark per round: trunk %.1f ms, head (NPU) %.1f ms, markov %.1f ms (%.0f of %d tokens scored per step); context ingest %.0f ms total (prompt window + accepted rows)\n",
                                g_dtrunk_ms / nverify, g_dhead_ms / nverify, g_dmark_ms / nverify, dspark_markov_cand(g_ds), g_nv, g_dctx_ms);
+  g_redo_ms += g_redo_ms_;
+  ad_print();
   if (g_spec && g_ds) fprintf(stderr, "[bonsai_npu] drafts: %d rounds from prompt lookup, %d from DSpark\n", nng, nds);
   if (g_spec) fprintf(stderr, "[bonsai_npu] speculative (%s, up to %d drafts): %d verify passes (%d drafted, %d accepted = %.0f%%), %d single-token passes, %.1f tokens per pass; partial-commit redo %.0f ms\n",
                       g_ds ? "prompt lookup + DSpark" : "prompt lookup", g_spec, nverify, ndrafted, nacc, ndrafted ? 100.0 * nacc / ndrafted : 0.0, nsingle, (double)(ngen - 1) / (nverify + nsingle > 0 ? nverify + nsingle : 1), g_redo_ms);

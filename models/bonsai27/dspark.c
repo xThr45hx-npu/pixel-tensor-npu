@@ -278,3 +278,18 @@ float dspark_rope_base(const Dspark *d) { return d->rope_base; }
 int dspark_window(const Dspark *d) { return d->W; }
 void dspark_markov_a(const Dspark *d, int tok, float *a) { for (int i = 0; i < RANK; ++i) a[i] = bf(d->ma[(size_t)tok * RANK + i]); }   // A[tok] (256)
 int dspark_vocab(const Dspark *d) { return d->vocab; }
+#include <arm_neon.h>
+void dspark_markov_biases(const Dspark *d, const int *v, int n, const float *a, float *y) {   // y[i] = B[v[i]] . a on the dequantized Q4_1 rows
+  const size_t br = rs41(RANK); float sa[RANK / 32]; for (int k = 0; k < RANK / 32; ++k) { sa[k] = 0; for (int j = 0; j < 32; ++j) sa[k] += a[k * 32 + j]; }
+  for (int i = 0; i < n; ++i) {                                  // block = {fp16 d, fp16 m, 32 nibbles}: sum = d * (n . a) + m * sum(a)
+    const uint8_t *row = d->mb + br * v[i]; float s = 0; if (i + 8 < n) __builtin_prefetch(d->mb + br * v[i + 8]);
+    for (int k = 0; k < RANK / 32; ++k) {
+      const uint8_t *b = row + k * 20; const uint8x16_t q = vld1q_u8(b + 4), h[2] = { vandq_u8(q, vdupq_n_u8(15)), vshrq_n_u8(q, 4) }; const float *x = a + k * 32; float32x4_t t = vdupq_n_f32(0);
+      for (int g = 0; g < 2; ++g) { const uint16x8_t l = vmovl_u8(vget_low_u8(h[g])), u = vmovl_u8(vget_high_u8(h[g]));
+        t = vfmaq_f32(t, vcvtq_f32_u32(vmovl_u16(vget_low_u16(l))), vld1q_f32(x + 16 * g)); t = vfmaq_f32(t, vcvtq_f32_u32(vmovl_u16(vget_high_u16(l))), vld1q_f32(x + 16 * g + 4));
+        t = vfmaq_f32(t, vcvtq_f32_u32(vmovl_u16(vget_low_u16(u))), vld1q_f32(x + 16 * g + 8)); t = vfmaq_f32(t, vcvtq_f32_u32(vmovl_u16(vget_high_u16(u))), vld1q_f32(x + 16 * g + 12)); }
+      s += h16((uint16_t)(b[0] | b[1] << 8)) * vaddvq_f32(t) + h16((uint16_t)(b[2] | b[3] << 8)) * sa[k];
+    }
+    y[i] = s;
+  }
+}
