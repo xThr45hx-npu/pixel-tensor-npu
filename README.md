@@ -19,6 +19,10 @@ own device. (The Tensor G4 runtime in `g4/` goes one step further: raw ioctls, n
 templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6)
 (compiled NPU programs for `models/bonsai27`).
 
+**New: Gemma 4 E4B for Pixel 8, 9, 10 and 11:** [`xThr45hx/Gemma4-E4B-IT-Tensor-NPU`](https://huggingface.co/xThr45hx/Gemma4-E4B-IT-Tensor-NPU).
+Text, pictures and sound on the NPU, 18 to 22 tok/s on a Pixel 11 Pro XL. These are `.litertlm` files for Google's Edge Gallery and
+LiteRT-LM, so they don't need this runtime. The Pixel 8 and Pixel 10 files still need someone to try them.
+
 ## What works (measured on a Pixel 11 Pro XL)
 - **LLM on the NPU through llama.cpp.** `backends/ggml` (`GGML_G6NPU`) runs every weight matmul of LFM2.5-8B-A1B on the
   NPU (MoE experts fused, a token's 4 experts in one NPU call; dense layers grouped; 128k-vocab head included), and attention
