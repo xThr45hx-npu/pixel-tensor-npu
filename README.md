@@ -139,7 +139,7 @@ LiteRT-LM, so they don't need this runtime. The Pixel 8 and Pixel 10 files still
   bits/weight (132 per-layer programs on 2026-11-04; the published set uses the later fused layout, 69 programs + 65 T=4
   variants on the same weights), logits match llama.cpp (cos ≥ 0.99997, identical greedy text); decode 4.88 tok/s; 5,462-token needle with
   prefill 13.3 tok/s, ~10 tok/s generation with speculative drafting, 0.49 J per prompt token, 0.13 CPU cores.
-  **It reads pictures too**, on its own chat page (`bonsai-web`) or through an OpenAI-style server.
+  **It has vision too**: ask about a photo on its own chat page (`bonsai-web`) or through an OpenAI-style server.
 - **Tensor G4 (Pixel 9) too** (`g4/`): `libnpu_g4` drives the G4 NPU with no vendor libraries at all (raw ioctls + VII
   commands, own descriptors; outputs and descriptors byte-identical to Google's library), plus a llama.cpp backend that
   runs LFM2.5-8B-A1B with every matmul and attention on the NPU: ~11.4 tok/s flat decode, 112–142 tok/s prompts, KLD
@@ -214,7 +214,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | `backends/ggml/` | llama.cpp backend (`GGML_G6NPU`): claims the weight matmuls, fuses known patterns into single programs | C++ |
 | `backends/litert_plugin/` | LiteRT compiler plugin serving precompiled programs to unchanged LiteRT apps | C |
 | `llama/` | llama.cpp build/wiring scripts (CPU + Vulkan PowerVR + OpenCL + G6NPU), turbo3 KV CPU fast path patch | scripts |
-| `models/` | `bonsai27/` Bonsai-27B 1-bit engine (own NPU programs; chat page, server, pictures); `lfm2/` decode runner + chat template; `lfm2_onecall/` LFM2.5 one-call engine + OpenAI server (`lfm_serve`); `embeddinggemma/` embeddings server | C / C++ |
+| `models/` | `bonsai27/` Bonsai-27B 1-bit engine (own NPU programs; chat page, server, vision); `lfm2/` decode runner + chat template; `lfm2_onecall/` LFM2.5 one-call engine + OpenAI server (`lfm_serve`); `embeddinggemma/` embeddings server | C / C++ |
 | `apps/` | `agentc` (terminal agent harness over the local NPU model: shell/file/memory tools with a risk-checked approval gate), `g6rag` (RAG index/query/MCP), `lfm3_omni` (speech generator NPU port), `imggen` (text-to-image: `sd_gen`, `qwen_gen`, `qwen-te`) | C, C++ (qwen-te) |
 | `g4/` | Tensor G4 (Pixel 9): `libnpu_g4` raw runtime, `ggml-g4npu` llama.cpp backend, layout tools, scripts — see `g4/README.md` | C / C++ |
 | `common/` | shared C: SentencePiece BPE tokenizer, JSON | C |
@@ -230,7 +230,7 @@ programs and weights for the two models above are on Hugging Face:
 | model | Hugging Face | runs with |
 |---|---|---|
 | LFM2.5-8B-A1B (Tensor_G6) | [`xThr45hx/LFM2.5-8B-A1B-Tensor_G6`](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6): `LFM2.5-8B-A1B-Tensor_G6.gguf` + `Tensor_G6_kernels/` | llama.cpp + `backends/ggml` |
-| Bonsai-27B 1-bit (Tensor_G6) | [`xThr45hx/Bonsai-27B-Tensor_G6`](https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6): `Bonsai-27B-Tensor_G6/` (+ PrismML's `Bonsai-27B-Q1_0.gguf`, drafter and picture model) | `models/bonsai27` (`bonsai_npu`) |
+| Bonsai-27B 1-bit (Tensor_G6) | [`xThr45hx/Bonsai-27B-Tensor_G6`](https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6): `Bonsai-27B-Tensor_G6/` (+ PrismML's `Bonsai-27B-Q1_0.gguf`, drafter and vision model) | `models/bonsai27` (`bonsai_npu`) |
 
 - Library path first: `LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:$PREFIX/lib`.
 - Memory speed: full memory power is the default since 2026-12-23 (`G6_MPS`, `G6_WL_TPU`, `G6_WL_MEM` = 6). On a Pixel 11 Pro XL weights stream at
@@ -260,7 +260,7 @@ programs and weights for the two models above are on Hugging Face:
   the best int4). Decode with `-t 1`: with more threads an idle OpenMP worker spins through every NPU call (~2 W) and the phone
   heats as if the CPU did the work; `OMP_WAIT_POLICY=passive` still matters for the 4 prompt threads. With the kernel set's
   `tile4cmd` lines, hidden-2048 and hidden-3072 models are chained automatically (one NPU call per layer; `G6NPU_CHAIN=0` = off). Packed tiles go to `$HOME/.cache/g6npu` (`G6NPU_PACK_CACHE=<dir>`, `=0` off).
-- Bonsai-27B: `bonsai_npu <dir>/Bonsai-27B-Q1_0.gguf <dir>/Bonsai-27B-Tensor_G6 --chat -p "..."` (root), or `bonsai-web <dir>` for the chat page with pictures.
+- Bonsai-27B: `bonsai_npu <dir>/Bonsai-27B-Q1_0.gguf <dir>/Bonsai-27B-Tensor_G6 --chat -p "..."` (root), or `bonsai-web <dir>` for the chat page with vision.
 - Device access: root or an app uid on the EdgeTPU allowlist (direct path), or any app uid through the Tachyon service
   (automatic when the device cannot be opened; `G6_TRANSPORT=tachyon` forces it). Keep `/system/lib64` before `/vendor/lib64`.
   The G3/G4 library (`g4/`) does the same since 2026-12-23: see "Without root" in [`g4/README.md`](g4/README.md).

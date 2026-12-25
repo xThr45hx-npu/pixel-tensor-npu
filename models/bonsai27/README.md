@@ -1,8 +1,8 @@
 # bonsai_npu — Bonsai-27B (1-bit) on the Tensor G6 NPU
 
 A C engine that runs PrismML's Bonsai-27B (qwen35 hybrid: 48 DeltaNet + 16 attention layers, `Q1_0_g128` weights) with every
-weight matmul on the G6 NPU. It chats in the terminal, as an OpenAI-style server, or on its own chat page, and it can read
-**pictures**. llama.cpp is used for the vocabulary (tokenizer / detokenizer) and for the picture encoder.
+weight matmul on the G6 NPU. It chats in the terminal, as an OpenAI-style server, or on its own chat page, and it has
+**vision**. llama.cpp is used for the vocabulary (tokenizer / detokenizer) and for the vision encoder.
 
 ## Results (Pixel 11 Pro XL)
 - **132 NPU programs** (64 × input projections + 64 × MLP, 4 LM-head parts), **3.76 GB of weights at ~1.17 bits/weight**
@@ -20,10 +20,10 @@ weight matmul on the G6 NPU. It chats in the terminal, as an OpenAI-style server
 
 - **With the drafter** (2026-12-24, greedy, same text every run): a story 6.2 tok/s, code 11.8 tok/s.
 
-## Chat page and pictures
+## Chat page and vision
 ```sh
 # in the llama.cpp (turboquant) tree, once:
-git apply /path/to/pixel-tensor-npu/llama/patches/turbo3-cpu-fast.patch    # picture encoder about 2x faster
+git apply /path/to/pixel-tensor-npu/llama/patches/turbo3-cpu-fast.patch    # vision encoder about 2x faster
 cmake -B build -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release && cmake --build build -j4 --target llama mtmd
 # here:
 LLAMA_DIR=/path/to/llama.cpp ./build.sh
@@ -38,15 +38,15 @@ The server needs root (`su`) and listens on the phone only (127.0.0.1).
   27B reading the rows on the NPU. The encoder itself runs on the CPU, in its own process without root rights.
 - In our tests it read a receipt, told left from right, and kept two pictures apart. It misread small, odd lettering, and
   llama.cpp misread the same picture.
-- Memory: about 6.5 GB free for text, about 8 GB for pictures. If there is not enough, the page says so.
+- Memory: about 6.5 GB free for text, about 8 GB with vision. If there is not enough, the page says so.
 - Don't switch the encoder to the GPU: this graph hung our phone's GPU until a reboot.
 
 ## Files
 | file | what |
 |---|---|
 | `bonsai_npu.c` | the engine: DarwinnApi2 device/buffers/graphs, per-layer program chaining, DeltaNet + attention host side, KV segments, chat/sampling, speculative decode |
-| `bonsai_serve.inc`, `webui.html` | the server (`--serve PORT`: `/v1/chat/completions` with streaming, tools, pictures) and the chat page it contains |
-| `vision.inc`, `pics.inc`, `bnv_enc.cpp`, `bnv_proto.h`, `img_head.h` | pictures: checks, positions, and the encoder process (llama.cpp's Qwen3-VL graph on the CPU) |
+| `bonsai_serve.inc`, `webui.html` | the server (`--serve PORT`: `/v1/chat/completions` with streaming, tools, vision) and the chat page it contains |
+| `vision.inc`, `pics.inc`, `bnv_enc.cpp`, `bnv_proto.h`, `img_head.h` | vision: checks, positions, and the encoder process (llama.cpp's Qwen3-VL graph on the CPU) |
 | `att_frozen.inc`, `att_prep.inc` | KV cache as live NPU weights; attention prep on the CPU |
 | `draft_pick.inc` | which drafts to check next |
 | `bonsai_state_w.inc` | save and load a whole chat (`BN_STATE` = folder, default `~/.bonsai27`) |

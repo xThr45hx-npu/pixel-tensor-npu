@@ -1,16 +1,16 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Chat with Bonsai-27B in the browser, with pictures.   bonsai-web MODEL_DIR      (or BONSAI_DIR=MODEL_DIR bonsai-web)
-# MODEL_DIR holds Bonsai-27B-Q1_0.gguf, Bonsai-27B-dspark-Q4_1.gguf (drafter), Bonsai-27B-mmproj-Q8_0.gguf (pictures) and Bonsai-27B-Tensor_G6/ (the NPU programs).
+# Chat with Bonsai-27B in the browser, with vision.   bonsai-web MODEL_DIR      (or BONSAI_DIR=MODEL_DIR bonsai-web)
+# MODEL_DIR holds Bonsai-27B-Q1_0.gguf, Bonsai-27B-dspark-Q4_1.gguf (drafter), Bonsai-27B-mmproj-Q8_0.gguf (vision) and Bonsai-27B-Tensor_G6/ (the NPU programs).
 # Starts the server as root (needs su), opens the page, ends with Ctrl-C or by itself 10 minutes after the page was last open (BN_QUIT_MS). Chats stay in the browser.
 # The server belongs to `guard`: it ends with this script, however the script ends.   BONSAI_PORT=8127, BONSAI_CTX=65536
 H=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); D=${1:-$BONSAI_DIR}; P=${BONSAI_PORT:-8127}; CTX=${BONSAI_CTX:-65536}; MIN=6500; T=${TMPDIR:-$PREFIX/tmp}; LOG=$T/bonsai-web.$P.log; PF=$T/bonsai-web.$P.pid
 [ -d "$D" ] || { sed -n '2,3s/^# //p' "$0"; exit 1; }; D=$(cd "$D" && pwd); U=http://127.0.0.1:$P/
 for f in Bonsai-27B-Q1_0.gguf Bonsai-27B-Tensor_G6; do [ -e "$D/$f" ] || { echo "missing: $D/$f"; exit 1; }; done; for f in bonsai_npu guard; do [ -x "$H/$f" ] || { echo "missing: $H/$f (run build.sh)"; exit 1; }; done
-[ -x "$H/bnv_enc" ] && [ -e "$D/Bonsai-27B-mmproj-Q8_0.gguf" ] || echo "[no pictures: bnv_enc or Bonsai-27B-mmproj-Q8_0.gguf is missing, text works]"
+[ -x "$H/bnv_enc" ] && [ -e "$D/Bonsai-27B-mmproj-Q8_0.gguf" ] || echo "[no vision: bnv_enc or Bonsai-27B-mmproj-Q8_0.gguf is missing, text works]"
 up() { curl -s -m 2 "${U}health" 2>/dev/null | grep -q '"ok"'; }; show() { "${BROWSER:-termux-open-url}" "$U"; echo "Open in your browser: $U"; }; mem() { awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo; }
 if up; then show; exit 0; fi
 [ "$(mem)" -ge $MIN ] || { echo "only $(mem) MB of memory free, $MIN needed: close big apps and try again"; exit 1; }
-[ "$(mem)" -ge 8000 ] || echo "[$(mem) MB free: enough for text. Pictures need about 8000 at the start; the page says so if there is not enough]"
+[ "$(mem)" -ge 8000 ] || echo "[$(mem) MB free: enough for text. Vision needs about 8000 at the start; the page says so if there is not enough]"
 echo "Loading Bonsai-27B on the NPU..."
 ask_stop() { g=$(cut -d' ' -f1 "$PF" 2>/dev/null); [ -n "$g" ] && su 0 -c "kill -TERM $g" 2>/dev/null; }; trap 'echo; echo "stopping"; ask_stop' INT TERM HUP
 alive() { [ -n "$(jobs -rp)" ]; }   # not kill -0: the server is root's, so that fails with "not permitted"

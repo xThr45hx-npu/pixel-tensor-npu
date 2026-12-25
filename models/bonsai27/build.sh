@@ -1,7 +1,7 @@
 #!/bin/sh
-# build bonsai_npu (engine + chat page), bnv_enc (picture encoder, CPU) and guard.
+# build bonsai_npu (engine + chat page), bnv_enc (vision encoder, CPU) and guard.
 # LLAMA_DIR = a static llama.cpp build with the turbo-quant KV types (we use AtomicBot-ai/atomic-llama-cpp-turboquant), build/ inside:
-# Apply llama/patches/turbo3-cpu-fast.patch of this repository there first (git apply): it makes the picture encoder about twice as fast. Then:
+# Apply llama/patches/turbo3-cpu-fast.patch of this repository there first (git apply): it makes the vision encoder about twice as fast. Then:
 #   cmake -B build -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release && cmake --build build -j4 --target llama mtmd
 set -e; cd "$(dirname "$0")"; LT=$(cd "${LLAMA_DIR:?set LLAMA_DIR to your built llama.cpp (turboquant) tree}" && pwd); J=../../apps/agentc
 CC=${CC:-clang}; CXX=${CXX:-clang++}; O=$(mktemp -d); trap 'rm -rf "$O"' EXIT; I="-I$LT/include -I$LT/ggml/include -I$J -I."
@@ -15,5 +15,5 @@ $CXX -O2 -fopenmp $O/bonsai_npu.o $O/dspark.o $O/cjson.o $O/santafe_stub.o $O/tu
 $CC -O2 -Wall guard.c -o guard
 if [ -f "$LT/build/tools/mtmd/libmtmd.a" ]; then
   $CXX -std=c++17 -O3 -mcpu=native -fopenmp -static-openmp -Wall $I -I$LT/tools/mtmd -I$LT/vendor bnv_enc.cpp $O/santafe_stub.o -o bnv_enc $LT/build/tools/mtmd/libmtmd.a $LT/build/src/libllama.a $G -lm -ldl -llog
-else rm -f bnv_enc; echo "no libmtmd.a in $LT/build: built without pictures (cmake --build build --target mtmd adds them)"; fi
+else rm -f bnv_enc; echo "no libmtmd.a in $LT/build: built without vision (cmake --build build --target mtmd adds it)"; fi
 ls -la bonsai_npu guard bnv_enc 2>/dev/null || true
