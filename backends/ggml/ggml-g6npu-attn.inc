@@ -45,7 +45,7 @@ float HS[HDM];                                               // mirror Hadamard 
 float hk(int hd) { return hd == 64 ? 0.125f : 0.088388347648f; }   // 1 / sqrt(hd)
 void h_fwd(float * x, int hd) { for (int i = 0; i < hd; ++i) x[i] *= HS[i]; fwht(x, hd); const float k = hk(hd); for (int i = 0; i < hd; ++i) x[i] *= k; }
 void h_inv(float * x, int hd) { fwht(x, hd); const float k = hk(hd); for (int i = 0; i < hd; ++i) x[i] *= k * HS[i]; }
-bool is_turbo(ggml_type t) { return t == GGML_TYPE_TURBO2_0 || t == GGML_TYPE_TURBO3_0 || t == GGML_TYPE_TURBO4_0; }
+bool is_turbo(ggml_type t) { const char * n = ggml_type_name(t); return n && strncmp(n, "turbo", 5) == 0; }
 void tw128_in(const float * x, float * y) {                  // == h_fwd(first 64 of tw_inv(x, 128), 64) with HS = TW_S1[0..63]
     const float32x4_t r = vdupq_n_f32(0.70710678f);
     for (int i = 0; i < 64; i += 4) vst1q_f32(y + i, vmulq_f32(vfmaq_f32(vmulq_f32(vld1q_f32(TW_S2 + i), vld1q_f32(x + i)),
