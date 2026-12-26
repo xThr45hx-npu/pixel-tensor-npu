@@ -11,7 +11,10 @@ already uses. Underneath is `libnpu_g4`: no LiteRT, no root needed.
 | `common/` | - | `g4_program.h`: the same thing as a small C library, without any runtime | |
 | `ggml/` | llama.cpp | something else: it runs GGUF models piece by piece, see [`g4/README.md`](../README.md) | |
 
-**They do not compile models.** A model that is not compiled for the NPU yet has to go through Google's compiler first
+**Two ways in.** A whole model as one NPU program is the fast way, and that needs Google's compiler, see below. ONNX Runtime can also put the matrices of an
+ordinary, uncompiled model on the NPU: see "Without a compiler".
+
+**A whole model in one program:** a model that is not compiled for the NPU yet has to go through Google's compiler first
 (`ai_edge_litert.aot` in the public package `ai-edge-litert`, target Tensor G4). The result has to be a `.tflite` with exactly **one** compiled
 step. That step may hold several NPU programs, but then it only runs through Google's service (without root, or `G4_TRANSPORT=tachyon`) and is
 slower. The usual reasons for a split are a lookup in a big table (word embeddings) and whole-number math (counting positions): do those outside
@@ -46,6 +49,27 @@ session = ort.InferenceSession("model.onnx", so)
 **In your own app:** ONNX Runtime loads the library as above. MNN: load the library before the model and call
 `setExternalPath(folder, MNN::Interpreter::EXTERNAL_NPU_FILE_DIR)`. ExecuTorch: compile `et_npu_g4.cpp`, `common/g4_program.c` and
 `../src/npu_g4.c` into it.
+
+## Without a compiler (ONNX Runtime)
+The plug-in can take the `MatMul` steps of any ordinary `.onnx` file whose matrix is fixed. It pours the numbers into ready programs of standard sizes, the
+same way the llama.cpp backend does. Download the folder `g4npu_kernels16` from
+[Tensor_G4-NPU-kernels](https://huggingface.co/xThr45hx/Tensor_G4-NPU-kernels) (49 MB) and pass it as an option:
+```python
+so.add_provider_for_devices(npu, {"kernels": "/path/g4npu_kernels16", "bits": "8"})   # "4": half the NPU time, less exact
+```
+Everything else in the model stays on ONNX Runtime's CPU provider. **This is for big matrices, as in language models.** The ready programs are 2,048 wide or more, so
+a small matrix wastes most of one. Pixel 9 Pro XL with root, short tests, ONNX Runtime's CPU provider with 4 threads:
+
+| | CPU, f32 | NPU, 8 bit | NPU, 4 bit |
+|---|---|---|---|
+| 2048 x 7168, 1 row | 3.1 ms | 1.1 ms | 0.7 ms |
+| 2048 x 7168, 128 rows | 49 ms | 7.6 ms | 4.8 ms |
+| 2048 x 2048, 128 rows | 24 ms | 2.7 ms | 1.9 ms |
+| **all-MiniLM-L6-v2 (384 wide), 20 tokens** | **14 ms** | 61 ms | not measured |
+
+So a small model like MiniLM is right (0.9997 the same as on the CPU, 8 of 8 sentences) but **slower**. Error of one random matrix against plain math: about 1 %
+with 8 bit, 11 % with 4 bit (4 bit is meant for models trained for it). One process holds about 150 programs, a matrix up to 2048 x 7168 takes two with
+8 bit and one with 4; what does not fit stays on the CPU. `common/test_matmul.c` checks the math on your phone.
 
 **Without root** the programs run through Google's NPU service, whose client library only loads if `/system/lib64` comes before `/vendor/lib64` in
 `LD_LIBRARY_PATH`. With root none of that is needed.

@@ -1,6 +1,6 @@
 // g4_program.c — see g4_program.h
 #include "g4_program.h"
-#include "npu_g4.h"
+#include "g4_shared.h"
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -15,7 +15,13 @@ struct g4p { g4_model *m; int nin, nout; g4p_io in[G4_MAX_IO], out[G4_MAX_IO]; g
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static g4_dev *dev; static int users;   // one connection per process
 static _Thread_local char err[320];
 const char *g4p_error(void) { return err; }
-static int bad(const char *f, ...) { va_list a; va_start(a, f); vsnprintf(err, sizeof err, f, a); va_end(a); return -1; }
+int g4p_fail(const char *f, ...) { va_list a; va_start(a, f); vsnprintf(err, sizeof err, f, a); va_end(a); return -1; }
+#define bad g4p_fail
+void g4p_lock(void) { pthread_mutex_lock(&mu); }
+void g4p_unlock(void) { pthread_mutex_unlock(&mu); }
+g4_dev *g4p_device(void) { return dev; }
+g4_dev *g4p_hold(void) { g4p_lock(); if (!dev && !(dev = g4_open())) { g4p_unlock(); bad("cannot open the NPU (the reason is on stderr)"); return NULL; } users++; return dev; }
+void g4p_drop(void) { if (!--users) { g4_close(dev); dev = NULL; } }
 static const size_t TS[] = { [G4P_F32] = 4, [G4P_F16] = 2, [G4P_I8] = 1, [G4P_U8] = 1, [G4P_I32] = 4, [G4P_I16] = 2 };
 
 // ---- the little of a .tflite that is needed: inputs and outputs of the first graph, with names, shapes and types
@@ -55,17 +61,15 @@ static void drop(g4p *p) {   // with the lock held
   for (int i = 0; i < p->nin; i++) g4_buf_free(dev, p->bi[i]);
   for (int i = 0; i < p->nout; i++) g4_buf_free(dev, p->bo[i]);
   if (p->m) g4_unload(dev, p->m);
-  if (!--users) { g4_close(dev); dev = NULL; }
-  free(p);
+  g4p_drop(); free(p);
 }
 g4p *g4p_load(const void *data, size_t n) {
   if (!data || n < 64) { bad("no program"); return NULL; }
   g4p *p = calloc(1, sizeof *p); if (!p) { bad("out of memory"); return NULL; }
   int tfl = !memcmp((const char *)data + 4, "TFL3", 4), a = 0, b = 0;
   if (tfl && ((a = graph_io(data, n, 0, p->in)) < 0 || (b = graph_io(data, n, 1, p->out)) < 0)) { free(p); bad("not a finished NPU program: the .tflite has to hold exactly one compiled step"); return NULL; }
-  pthread_mutex_lock(&mu);
-  if (!dev && !(dev = g4_open())) { pthread_mutex_unlock(&mu); free(p); bad("cannot open the NPU (the reason is on stderr)"); return NULL; }
-  users++; p->m = g4_load(dev, data, n);
+  if (!g4p_hold()) { free(p); return NULL; }
+  p->m = g4_load(dev, data, n);
   if (!p->m) { bad("%s", g4_last_error(dev)); goto fail; }
   const g4_info *I = g4_model_info(p->m);
   if (!tfl) {   // a bare program knows sizes only
