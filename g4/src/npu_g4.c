@@ -619,6 +619,7 @@ static int transport_open(g4_dev *d) {
 
 int g4_no_root(const g4_dev *d) { return d->t != NULL; }
 int g4_view(g4_dev *d, const g4_buf *b, size_t off, size_t len, g4_buf *v) {
+  if (!len || off > b->len || len > b->len - off) { seterr(d, "g4_view: bytes %zu..+%zu are not in a buffer of %zu", off, len, (size_t)b->len); return -1; }
 #ifdef __ANDROID__
   if (d->t) return t_view(d, b, off, len, v);
 #endif

@@ -47,6 +47,7 @@ static inline g6_prog *g6_load(g6_dev *d, const char *dir) {
   snprintf(p, sizeof p, "%s/tokemb.bin", dir); FILE *f = fopen(p, "rb"); int hd[2];
   if (f) {
     if (fread(hd, 4, 2, f) != 2) return NULL;
+    if (hd[0] <= 0 || hd[1] <= 0 || hd[0] > 1 << 24 || hd[1] > 1 << 16) { fprintf(stderr, "%s: not a word table\n", p); return NULL; }
     P->voc = hd[0]; P->dim = hd[1]; size_t n = (size_t)P->voc * P->dim; P->es = malloc(4 * (size_t)P->voc); P->eq = malloc(n);
     if (fread(P->es, 4, P->voc, f) != (size_t)P->voc || fread(P->eq, 1, n, f) != n || !(P->eb = g4_alloc(d, P->xs[0]))) return NULL;
     fclose(f); P->xs[0] = P->xs[0] / P->dim;   // the caller passes int32 token IDs
@@ -64,6 +65,7 @@ static inline void *g6_submit(g6_dev *d, void *g, g6_buf **in, int nin, g6_buf *
   g6_prog *P = g; (void)nin; (void)nout; g4_buf *ein[1];
   if (P->eq) {
     const int *id = in[0]->host; float *o = P->eb->host;
+    for (size_t k = 0; k < P->xs[0] / 4; k++) if (id[k] < 0 || id[k] >= P->voc) { fprintf(stderr, "word %d is not in tokemb.bin (%d words)\n", id[k], P->voc); return NULL; }
     for (size_t k = 0; k < P->xs[0] / 4; k++) for (int j = 0; j < P->dim; j++) o[k * P->dim + j] = P->eq[(size_t)id[k] * P->dim + j] * P->es[id[k]];
     g4_flush(P->eb); ein[0] = P->eb; in = ein;
   }

@@ -82,6 +82,7 @@ static int bind(prog *p, const char *pfx) {
 }
 
 static void embed(float *dst, int tok) {
+  if (tok < 0 || tok >= vocab) { fprintf(stderr, "word %d is not in the model's table of %d: wrong tokenizer file?\n", tok, vocab); exit(1); }
   float s = emb_s[tok] * sqrtf((float)DIM);
   if (emb_bits == 4) {
     const uint8_t *b = (const uint8_t *)emb_q + (size_t)tok * (DIM / 2);
@@ -182,8 +183,8 @@ static int sample(const float *lg) {
 
 // the embedder's [vocab, DIM] table: INT8 (9) or INT4 (17)
 static int find_table(const void *tfl, size_t n, g4_tfl_tensor *t) {
-  if (!g4_tfl_find_const(tfl, n, 0, 9, 2, t) && t->shape[1] == DIM) return 8;
-  if (!g4_tfl_find_const(tfl, n, 0, 17, 2, t) && t->shape[1] == DIM && t->size >= (size_t)t->shape[0] * DIM / 2) return 4;
+  if (!g4_tfl_find_const(tfl, n, 0, 9, 2, t) && t->shape[0] > 0 && t->shape[1] == DIM && t->size >= (size_t)t->shape[0] * DIM) return 8;
+  if (!g4_tfl_find_const(tfl, n, 0, 17, 2, t) && t->shape[0] > 0 && t->shape[1] == DIM && t->size >= (size_t)t->shape[0] * DIM / 2) return 4;
   return 0;
 }
 
