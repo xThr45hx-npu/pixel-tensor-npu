@@ -35,10 +35,10 @@ LLAMA_DIR=/path/to/llama.cpp ./build.sh
 The server needs root (`su`) and listens on the phone only (127.0.0.1).
 
 - PNG and JPEG, several per chat. Programs send them as `data:` URLs in `image_url`, like with OpenAI's API.
-- The first word takes about 35 s with 256 rows per picture (`"detail": "low"`) and about 75 s with 576. Most of that is the
+- The first word takes about 35 s with 256 rows per image (`"detail": "low"`) and about 75 s with 576. Most of that is the
   27B reading the rows on the NPU. The encoder itself runs on the CPU, in its own process without root rights.
-- In our tests it read a receipt, told left from right, and kept two pictures apart. It misread small, odd lettering, and
-  llama.cpp misread the same picture.
+- In our tests it read a receipt, told left from right, and kept two images apart. It misread small, odd lettering, and
+  llama.cpp misread the same image.
 - Memory: about 6.5 GB free for text, about 8 GB with vision. If there is not enough, the page says so.
 - Don't switch the encoder to the GPU: this graph hung our phone's GPU until a reboot.
 

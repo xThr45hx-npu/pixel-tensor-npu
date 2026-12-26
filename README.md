@@ -20,7 +20,7 @@ templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://hug
 (compiled NPU programs for `models/bonsai27`).
 
 **New: Gemma 4 E4B for Pixel 8, 9, 10 and 11:** [`litert-community/Gemma4-E4B-IT-Tensor-NPU`](https://huggingface.co/litert-community/Gemma4-E4B-IT-Tensor-NPU).
-Text, pictures and sound on the NPU, 18 to 22 tok/s on a Pixel 11 Pro XL. These are `.litertlm` files for Google's Edge Gallery and
+Text, vision and audio on the NPU, 18 to 22 tok/s on a Pixel 11 Pro XL. These are `.litertlm` files for Google's Edge Gallery and
 LiteRT-LM, so they don't need this runtime. The Pixel 8 and Pixel 10 files still need someone to try them.
 
 ## What works (measured on a Pixel 11 Pro XL)
