@@ -74,7 +74,6 @@ no:
 #define MIN_SIZE 65536   // smaller matrices are not worth a call
 static OrtStatus *ORT_API_CALL capability(OrtEp *e, const OrtGraph *g, OrtEpGraphSupportInfo *info) {
   const char *dir = ((provider *)e)->kernels; int left = 140 / ((provider *)e)->passes, big = 0, on = 0; size_t n = 0;
-  if (dir[0] && !g4mm_fits(dir, 1, 1)) return fail("option kernels", g4p_error());   // never fall back to the CPU without a word
    TRY(A->Graph_GetNumNodes(g, &n)); const OrtNode **v = calloc(n + 1, sizeof *v); if (!v) return fail("out of memory", NULL);
   OrtStatus *s = A->Graph_GetNodes(g, v, n);
   for (size_t i = 0; i < n && !s; i++) if (ours(v[i])) { OrtNodeFusionOptions o = { .ort_version_supported = ORT_API_VERSION }; s = E->EpGraphSupportInfo_AddNodesToFuse(info, &v[i], 1, &o); }
@@ -137,6 +136,7 @@ static OrtStatus *ORT_API_CALL f_create(OrtEpFactory *f, const OrtHardwareDevice
   (void)f; (void)d; (void)m; (void)n; (void)l; provider *p = calloc(1, sizeof *p); if (!p) return fail("out of memory", NULL);
   size_t z = sizeof p->kernels; const char *env = getenv("TENSOR_NPU_KERNELS"); char bits[8] = "8"; OrtStatus *s = A->GetSessionConfigEntry(o, "ep.tensornpug4.kernels", p->kernels, &z); if (s) { A->ReleaseStatus(s); snprintf(p->kernels, sizeof p->kernels, "%s", env ? env : ""); }
   z = sizeof bits; if ((s = A->GetSessionConfigEntry(o, "ep.tensornpug4.bits", bits, &z))) A->ReleaseStatus(s);
+  if (p->kernels[0] && !g4mm_fits(p->kernels, 1, 1)) { s = fail("option kernels", g4p_error()); free(p); return s; }   // here, because ONNX Runtime ignores errors of GetCapability and would quietly use the CPU
   p->passes = atoi(bits) == 4 ? 1 : 2; OrtEp *e = &p->base;
   e->ort_version_supported = ORT_API_VERSION; e->GetName = ep_name; e->GetCapability = capability; e->Compile = compile; e->ReleaseNodeComputeInfos = release_infos; *ep = e; return NULL;
 }

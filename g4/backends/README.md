@@ -44,8 +44,9 @@ import onnxruntime as ort
 ort.register_execution_provider_library("TensorNpuG4", "/full/path/libort_npu_g4.so")
 so = ort.SessionOptions()
 so.add_provider_for_devices([d for d in ort.get_ep_devices() if d.ep_name == "TensorNpuG4"], {})
-session = ort.InferenceSession("model.onnx", so)
+session = ort.InferenceSession("model.onnx", so, enable_fallback=0)
 ```
+`enable_fallback=0` matters: without it the Python package answers any problem with the NPU by quietly running everything on the CPU.
 **In your own app:** ONNX Runtime loads the library as above. MNN: load the library before the model and call
 `setExternalPath(folder, MNN::Interpreter::EXTERNAL_NPU_FILE_DIR)`. ExecuTorch: compile `et_npu_g4.cpp`, `common/g4_program.c` and
 `../src/npu_g4.c` into it.
@@ -57,7 +58,7 @@ same way the llama.cpp backend does. Download the folder `g4npu_kernels16` from
 ```python
 so.add_provider_for_devices(npu, {"kernels": "/path/g4npu_kernels16", "bits": "8"})   # "4": half the NPU time, less exact
 ```
-Everything else in the model stays on ONNX Runtime's CPU provider. **This is for big matrices, as in language models.** The ready programs are 2,048 wide or more, so
+Everything else in the model stays on ONNX Runtime's CPU provider, and the plug-in prints how many matrices went to the NPU. **This is for big matrices, as in language models.** The ready programs are 2,048 wide or more, so
 a small matrix wastes most of one. Pixel 9 Pro XL with root, short tests, ONNX Runtime's CPU provider with 4 threads:
 
 | | CPU, f32 | NPU, 8 bit | NPU, 4 bit |
