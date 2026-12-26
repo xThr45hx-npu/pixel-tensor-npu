@@ -29,8 +29,8 @@ LiteRT-LM, so they don't need this runtime. The Pixel 8 and Pixel 10 files still
 
 ## What works (measured on a Pixel 11 Pro XL)
 - **LLM on the NPU through llama.cpp.** `backends/ggml` (`GGML_G6NPU`) runs every weight matmul of LFM2.5-8B-A1B on the
-  NPU (MoE experts fused, a token's 4 experts in one NPU call; dense layers grouped; 128k-vocab head included), and attention
-  from 1,024 cached tokens (`G6NPU_ATTN=1`); norms, the KV cache and short-context attention stay on the CPU. Weights are packed at load by C packers that are byte-identical to the compiler's own layouts.
+  NPU (MoE experts fused, a token's 4 experts in one NPU call; dense layers grouped; 128k-vocab head included), and all
+  attention (`G6NPU_ATTN=1`); norms and the KV cache stay on the CPU. Weights are packed at load by C packers that are byte-identical to the compiler's own layouts.
   - Needle-in-a-haystack, SELinux **enforcing**, inference server **without root**, thermal-gated, same model as stock CPU
     llama.cpp (upstream fd27b20, Q4_0, repack on), every answer correct:
 
@@ -211,6 +211,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | 2026-12-10 | tail chain (last layer + final norm + vocab head in one call: 29 matmul calls/token) and the attention mirror sync fast path (KV writes recorded by the backend, sentinel fallback to the full scan; 0.63 ms/token less at ~1k context, more at long context) | `backends/ggml/ggml-g6npu.cpp`, `ggml-g6npu-attn.inc` |
 | 2026-12-08 | LFM2.5 MoE: a token's 4 experts in one NPU call (looped expert program, 88 → 22 expert calls per token); compiled models published on Hugging Face | `kernels/exprot_m16_loop/`, [Hugging Face](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6) |
 | 2026-12-12 | LFM2.5 one-call engine: the whole token as one chain of 47 NPU calls (decode ~31 tok/s), batched prefill, segmented attention to 131,072 cells; OpenAI server `lfm_serve` | `models/lfm2_onecall/`, [Hugging Face](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6) `onecall/` |
+| 2026-12-26 | LFM2.5 attention on the NPU at every length, short chats included (`G6NPU_ATTN_MIN` default 1024 → 0): same score as CPU attention on 48 short questions, 6 calls of 0.35 ms per token, writing 4–9 % slower than with CPU attention in short tests (not solved yet: fewer calls) | `backends/ggml/ggml-g6npu-attn.inc` |
 
 
 ## Layout

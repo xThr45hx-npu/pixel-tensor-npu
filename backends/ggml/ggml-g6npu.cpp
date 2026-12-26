@@ -64,7 +64,7 @@ namespace {
 double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 bool verbose() { static int v = getenv("G6NPU_VERBOSE") ? 1 : 0; return v; }
 // The NPU does the work. Where it cannot, stop and say why: a run that slips onto the CPU looks healthy, and is slow and hot.
-// Not meant by this: the glue between programs (norms, RoPE, KV cache, small matrices) and attention below G6NPU_ATTN_MIN cached tokens.
+// Not meant by this: the glue between programs (norms, RoPE, KV cache, small matrices), and attention below G6NPU_ATTN_MIN cached tokens when someone sets that.
 bool allow_cpu() { static const bool a = getenv("G6NPU_ALLOW_CPU") && atoi(getenv("G6NPU_ALLOW_CPU")) != 0; return a; }
 __attribute__((format(printf, 1, 2))) void no_npu(const char * fmt, ...) {   // returns only with G6NPU_ALLOW_CPU=1
     char why[1200]; va_list ap; va_start(ap, fmt); vsnprintf(why, sizeof why, fmt, ap); va_end(ap);
