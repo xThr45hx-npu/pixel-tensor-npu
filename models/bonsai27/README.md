@@ -5,11 +5,11 @@ weight matmul on the G6 NPU. It chats in the terminal, as an OpenAI-style server
 **vision**. llama.cpp is used for the vocabulary (tokenizer / detokenizer) and for the vision encoder.
 
 ## Results (Pixel 11 Pro XL)
-- **132 NPU programs** (64 × input projections + 64 × MLP, 4 LM-head parts), **3.76 GB of weights at ~1.17 bits/weight**
-  (1-bit weights + fp16 scales, Huffman-compressed parameters), all resident in dma-buf. Load 5.7 s.
+- **69 NPU programs**, plus 65 for four tokens at a time that share their weights. **3.76 GB of weights at
+  ~1.17 bits/weight** (1-bit weights + fp16 scales, Huffman-compressed parameters), all resident in dma-buf. Load about 5 s.
 - **Matches llama.cpp** (2026-11-04): "The capital of France is" + 12 greedy tokens (17 positions) vs llama.cpp CPU
   (`ref_logits.c`): same top-1 and top-5 at every position, logit cos ≥ 0.99997, KL ≤ 0.0002, identical greedy text.
-- **Decode 4.88 tok/s** (2026-11-04, plain decode): per token NPU 187 ms over 132 calls (~20 GB/s weight streaming), DeltaNet
+- **Decode 4.88 tok/s** (2026-11-04, plain decode, then still 132 programs): per token NPU 187 ms over 132 calls (~20 GB/s weight streaming), DeltaNet
   13 ms, attention 2 ms.
 - **Prefill / long context** (by 2026-11-07): prompts in 4-token chunks through T=4 programs that share the decode weight
   buffers; DeltaNet alpha/beta on the NPU; int4 Hadamard-rotated KV attention on the NPU, KV in segments (0.27 GB per 16k,
@@ -22,7 +22,8 @@ weight matmul on the G6 NPU. It chats in the terminal, as an OpenAI-style server
 
 ## Chat page and vision
 ```sh
-# in the llama.cpp (turboquant) tree, once:
+git clone https://github.com/AtomicBot-ai/atomic-llama-cpp-turboquant llama.cpp && cd llama.cpp
+git checkout 8d93507        # the version we built and tested with
 git apply /path/to/pixel-tensor-npu/llama/patches/turbo3-cpu-fast.patch    # vision encoder about 2x faster
 cmake -B build -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release && cmake --build build -j4 --target llama mtmd
 # here:
