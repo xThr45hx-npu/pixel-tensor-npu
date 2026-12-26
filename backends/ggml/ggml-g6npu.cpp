@@ -26,6 +26,7 @@
 // are re-run with more headroom), G6NPU_T8_MATCH=<regex> (those weights use int8 tiles even with int4 tiles available),
 // G6NPU_ONESHOT=1 (free each packed weight after its single use: a one-pass encoder holds ~one layer on the NPU),
 // G6NPU_PACK_CACHE_MIN_FREE_MB (free-disk margin for pack-cache writes, 4096; int4 = <key>.g6t4, int8 tiles = <key>.g6t8).
+// G6NPU_ALLOW_CPU=1 (default off): where the NPU cannot do a layer, go on on the CPU with a warning instead of stopping (see no_npu).
 // Env: G6NPU_KERNELS (template dir), G6NPU_EXPERTS=rot, G6NPU_DISABLE=1, G6NPU_VERBOSE=1, G6NPU_UCLAMP_MIN (850; 0 = off), G6NPU_MAX_SLICES (4), G6NPU_IDLE_MS (wake-lock
 // release after idle, default 500). Needs root (NPU device) and LD_LIBRARY_PATH=/system/lib64:/vendor/lib64 first.
 #include "ggml-g6npu.h"
@@ -36,12 +37,14 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <regex>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -60,6 +63,21 @@ namespace {
 
 double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 bool verbose() { static int v = getenv("G6NPU_VERBOSE") ? 1 : 0; return v; }
+// The NPU does the work. Where it cannot, stop and say why: a run that slips onto the CPU looks healthy, and is slow and hot.
+// Not meant by this: the glue between programs (norms, RoPE, KV cache, small matrices) and attention below G6NPU_ATTN_MIN cached tokens.
+bool allow_cpu() { static const bool a = getenv("G6NPU_ALLOW_CPU") && atoi(getenv("G6NPU_ALLOW_CPU")) != 0; return a; }
+__attribute__((format(printf, 1, 2))) void no_npu(const char * fmt, ...) {   // returns only with G6NPU_ALLOW_CPU=1
+    char why[1200]; va_list ap; va_start(ap, fmt); vsnprintf(why, sizeof why, fmt, ap); va_end(ap);
+    static std::mutex mu; std::lock_guard<std::mutex> lk(mu);
+    if (allow_cpu()) {
+        static std::set<std::string> said; if (said.insert(why).second) GGML_LOG_WARN("g6npu: on the CPU: %s\n", why);
+        return;
+    }
+    fflush(stdout);
+    fprintf(stderr, "\ng6npu: STOPPED, this would run on the CPU: %s\n"
+                    "g6npu: G6NPU_ALLOW_CPU=1 allows the CPU where the NPU cannot do it, G6NPU_DISABLE=1 leaves the NPU out.\n", why);
+    fflush(stderr); _exit(1);                                  // no abort(): its backtrace would bury the message
+}
 #define G6LOG(...) do { if (verbose()) { fprintf(stderr, "[g6npu] " __VA_ARGS__); } } while (0)
 
 struct tpl_fc { int N, K, rows, chunk; std::string dir; g6_prog * prog = nullptr; };
@@ -209,7 +227,7 @@ bool init_state() {
     setenv("G6_MPS", "6", 0); setenv("G6_WL_TPU", "6", 0); setenv("G6_WL_MEM", "6", 0); setenv("G6_NOLOCK", "1", 0);
     if (const char * e = getenv("G6NPU_IDLE_MS")) s.idle_ms = atoi(e);
     std::string kd = kernels_dir(); FILE * f = fopen((kd + "/manifest.txt").c_str(), "r");
-    if (!f) { GGML_LOG_WARN("g6npu: no %s/manifest.txt — backend disabled\n", kd.c_str()); return false; }
+    if (!f) { no_npu("cannot read %s/manifest.txt (set G6NPU_KERNELS to the folder with the NPU programs)", kd.c_str()); return false; }
     char line[512];
     while (fgets(line, sizeof line, f)) {
         if (line[0] == '#') continue; char kind[16], a[256], b[256]; int N, K, R, C, M;
@@ -224,7 +242,7 @@ bool init_state() {
     }
     fclose(f);
     s.dev = g6_open(6);
-    if (!s.dev) { GGML_LOG_WARN("g6npu: g6_open failed (root + LD_LIBRARY_PATH=/system/lib64:/vendor/lib64 needed) — backend disabled\n"); return false; }
+    if (!s.dev) { no_npu("the NPU cannot be opened, the [g6eng] lines above say why (LD_LIBRARY_PATH must start with /system/lib64:/vendor/lib64)"); return false; }
     {   // G6NPU_UCLAMP_MIN (0..1024, default 850; 0 = off): uclamp.min on this thread (the one that loads the model and, in llama.cpp's
         // tools, decodes), inherited by every thread created after it. Decode sleeps in NPU waits for most of each token, so without a
         // floor schedutil drops cpu2-5 to ~0.5 GHz and the CPU work between NPU calls runs ~3x slower at -t 1 (LFM2.5: 12.4 vs 15.3-17.3
@@ -234,9 +252,9 @@ bool init_state() {
         sa.size = sizeof sa; sa.flags = 0x08 | 0x10 | 0x20; sa.umin = (uint32_t) std::min(std::max(um, 0), 1024);   // KEEP_POLICY|KEEP_PARAMS|UTIL_CLAMP_MIN
         if (um > 0 && syscall(__NR_sched_setattr, 0, &sa, 0) == 0) GGML_LOG_INFO("g6npu: uclamp.min %u on the decode thread\n", sa.umin);
     }
-    for (auto & t : s.fcs) { t.prog = g6_load(s.dev, t.dir.c_str()); if (!t.prog) { GGML_LOG_WARN("g6npu: cannot load %s\n", t.dir.c_str()); return false; } }
+    for (auto & t : s.fcs) { t.prog = g6_load(s.dev, t.dir.c_str()); if (!t.prog) { no_npu("cannot load the NPU program %s", t.dir.c_str()); return false; } }
     { const char * e = getenv("G6NPU_TILES"); if (e && !strcmp(e, "0")) s.tiles.clear(); }
-    for (auto & t : s.tiles) { t.prog = g6_load(s.dev, t.dir.c_str()); if (!t.prog) { GGML_LOG_WARN("g6npu: cannot load tile program %s — tiles off\n", t.dir.c_str()); s.tiles.clear(); break; } }
+    for (auto & t : s.tiles) { t.prog = g6_load(s.dev, t.dir.c_str()); if (!t.prog) { no_npu("cannot load the NPU program %s", t.dir.c_str()); s.tiles.clear(); break; } }
     { const char * e = getenv("G6NPU_TILE_BITS"); if ((e && !strcmp(e, "8")) || (getenv("G6NPU_TILES") && !strcmp(getenv("G6NPU_TILES"), "0"))) s.tiles4.clear(); }
     {   // int4 tiles: 1024 x 1024, 2048 and/or 3072 (the map gives the width); programs of one width share one map/layout
         std::map<std::string, g6_i4map *> maps; std::vector<tpl_tile4> ok;
@@ -265,10 +283,11 @@ bool init_state() {
     }
     { unsigned st = 0x7e57a11u; for (int i = 0; i < 2048; ++i) { st = st * 1664525u + 1013904223u; s.d1[i] = (st >> 31) ? -1.0f : 1.0f; } }
     const char * ex = getenv("G6NPU_EXPERTS");
+    if (ex && !strcmp(ex, "rot") && s.ex.dir.empty()) no_npu("G6NPU_EXPERTS=rot, but %s/manifest.txt lists no expert program", kd.c_str());
     if (ex && !strcmp(ex, "rot") && !s.ex.dir.empty()) {
         s.ex.rmap = g6_rotmap_load(s.ex.map.c_str()); s.ex.prog = g6_load(s.dev, s.ex.dir.c_str());
         s.experts = s.ex.rmap && s.ex.prog;
-        if (!s.experts) GGML_LOG_WARN("g6npu: expert template/map not loaded — experts stay on CPU\n");
+        if (!s.experts) no_npu("the MoE experts: cannot load %s or %s", s.ex.map.c_str(), s.ex.dir.c_str());
         const char * el = getenv("G6NPU_EXLOOP");
         if (s.experts && s.ex.M == 16 && !s.ex.loop_dir.empty() && !(el && !strcmp(el, "0"))) {
             s.ex.loop = g6_load(s.dev, s.ex.loop_dir.c_str()); s.ex_loop = s.ex.loop != nullptr;
@@ -1344,12 +1363,25 @@ ggml_backend_t dev_init_backend(ggml_backend_dev_t dev, const char *) {
 }
 ggml_backend_buffer_type_t dev_get_buffer_type(ggml_backend_dev_t) { return ggml_backend_cpu_buffer_type(); }
 ggml_backend_buffer_t dev_buffer_from_host_ptr(ggml_backend_dev_t, void * ptr, size_t size, size_t) { return ggml_backend_cpu_buffer_from_ptr(ptr, size); }
+// a weight matrix or MoE expert the NPU does not take. Asked while llama.cpp plans a graph, so a stop comes at start, not in the middle of a chat
+void layer_on_cpu(const ggml_tensor * op) {
+    const ggml_tensor * w = op->src[0], * x = op->src[1]; if (!is_weight(w) || !ggml_backend_buffer_is_host(w->buffer)) return;   // (not a weight, or a GPU has it)
+    const long long N = w->ne[1], K = w->ne[0]; const char * why;
+    if (op->op == GGML_OP_MUL_MAT_ID) why = !S().experts ? "MoE experts need G6NPU_EXPERTS=rot and a model file made for it" : "no NPU program for experts of this size";
+    else if (N < 256 || K < 512) return;                       // small: glue
+    else if (w->ne[2] != 1 || w->ne[3] != 1 || !ggml_is_contiguous(w)) why = "not a plain matrix";
+    else if (x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(x)) why = "its input or output is not plain f32";
+    else if (w->type != GGML_TYPE_F32 && !ggml_get_type_traits(w->type)->to_float) why = "weight type not known";
+    else why = "no NPU program for this size";
+    no_npu("%s, %lld x %lld %s: %s", w->name, N, K, ggml_type_name(w->type), why);
+}
 bool dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
     if (!ready()) return false;
     switch (op->op) {
         case GGML_OP_NONE: case GGML_OP_RESHAPE: case GGML_OP_VIEW: case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE: return true;
-        case GGML_OP_MUL_MAT: { const bool ok = supports_mul_mat(op); if (ok) { note_group_member(op->src[0]); S().wnames[op->src[0]->name] = op->src[0]; } return ok; }
-        case GGML_OP_MUL_MAT_ID: return supports_moe_node(op);
+        case GGML_OP_MUL_MAT: { const bool ok = supports_mul_mat(op); if (ok) { note_group_member(op->src[0]); S().wnames[op->src[0]->name] = op->src[0]; } else layer_on_cpu(op); return ok; }
+        case GGML_OP_MUL_MAT_ID: { const bool ok = supports_moe_node(op); if (!ok) layer_on_cpu(op); return ok; }
+        case GGML_OP_SOFT_MAX: att::plain(op); return false;
         case GGML_OP_GLU: return supports_moe_node(op) || glue_ok(op);
         case GGML_OP_ADD: case GGML_OP_RMS_NORM: case GGML_OP_MUL: case GGML_OP_GET_ROWS: return glue_ok(op);
         case GGML_OP_FLASH_ATTN_EXT: return att::supports(op);
@@ -1379,7 +1411,9 @@ const ggml_backend_device_i dev_iface = {
     /* .event_synchronize    = */ nullptr,
 };
 const char * reg_get_name(ggml_backend_reg_t) { return "G6NPU"; }
-size_t reg_get_device_count(ggml_backend_reg_t) { return getenv("G6NPU_DISABLE") ? 0 : 1; }
+size_t reg_get_device_count(ggml_backend_reg_t) {              // llama.cpp gives up when a device it was shown does not start, so with G6NPU_ALLOW_CPU=1 look first
+    return getenv("G6NPU_DISABLE") || (allow_cpu() && !ready()) ? 0 : 1;
+}
 ggml_backend_dev_t reg_get_device(ggml_backend_reg_t reg, size_t index) {
     GGML_ASSERT(index == 0); static ggml_backend_device dev = { dev_iface, reg, nullptr }; return &dev;
 }

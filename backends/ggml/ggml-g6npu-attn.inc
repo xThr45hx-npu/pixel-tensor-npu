@@ -141,12 +141,15 @@ bool load_set(const std::string & dir) {                     // probe one progra
 bool init() {                                                // programs + I/O buffers; once
     st & a = A(); if (a.tried) return a.on; a.tried = true;
     for (int i = 0; i < HDM; ++i) HS[i] = TW_S1[i];          // makes the turbo round trip collapse for 64-dim heads (see header)
-    const char * e = getenv("G6NPU_ATTN"); if (!e || atoi(e) <= 0 || attn_dirs().empty()) return false;
+    const char * e = getenv("G6NPU_ATTN");
+    if (!e || !*e) { no_npu("attention: set G6NPU_ATTN=1 for the NPU, or G6NPU_ATTN=0 to keep only attention on the CPU"); return false; }
+    if (atoi(e) <= 0) return false;                          // asked for the CPU
+    if (attn_dirs().empty()) { no_npu("attention: %s/manifest.txt lists no attention programs", kernels_dir().c_str()); return false; }
     if (const char * m = getenv("G6NPU_ATTN_MIN")) a.min_kv = atoll(m);
     if (const char * m = getenv("G6NPU_ATTN_MAX")) a.max_kv = atoll(m);
     if (const char * m = getenv("G6NPU_ATTN_SEG")) for (int b = 0; b < NBK; ++b) if (BK[b] == atoi(m)) { SEG = BK[b]; BSEG = b; }
     for (const auto & d : attn_dirs()) a.on |= load_set(d);
-    if (!a.on) { GGML_LOG_WARN("g6npu: no usable attention programs — attention stays on CPU\n"); return false; }
+    if (!a.on) { no_npu("attention: none of the attention programs in %s could be used, the lines above say why", kernels_dir().c_str()); return false; }
     GGML_LOG_INFO("g6npu: attention on the NPU for n_kv %lld..%lld, segments %d\n", (long long) a.min_kv, (long long) a.max_kv, SEG);
     if (getenv("G6NPU_PROF")) atexit([] { st & x = A();
         fprintf(stderr, "[g6npu] prof attention: %ld nodes, %ld calls (%ld skipped), %ld cells synced; total %.1f ms (sync %.1f, mask %.1f, npu %.1f)\n",
@@ -311,7 +314,13 @@ bool supports(const ggml_tensor * op) {
                   (long long) k->ne[2], (long long) k->ne[3], ggml_type_name(k->type), ggml_type_name(v->type), m ? ggml_type_name(m->type) : "-",
                   m ? (long long) m->ne[0] : 0LL, m ? (long long) m->ne[1] : 0LL, m ? (long long) m->ne[2] : 0LL);
     }
+    if (why && strcmp(why, "n_kv range"))                       // too few cached tokens for the NPU is a setting (G6NPU_ATTN_MIN), the rest is not
+        no_npu("attention (%s): %s, q [%lld %lld %lld], k [%lld %lld %lld] %s, v %s", op->name, why, (long long) q->ne[0], (long long) q->ne[1], (long long) q->ne[2],
+               (long long) k->ne[0], (long long) k->ne[1], (long long) k->ne[2], ggml_type_name(k->type), ggml_type_name(v->type));
     return !why;
+}
+void plain(const ggml_tensor * op) {                         // SOFT_MAX with a mask = attention without flash attention: no NPU program
+    if (op->src[1] && init()) no_npu("attention (%s) without flash attention: start llama.cpp with -fa on", op->name);
 }
 void check(const ggml_tensor * dst, int hd) {                // G6NPU_ATTN_CHECK=n: exact f32 attention over the original cache rows
     const ggml_tensor * q = dst->src[0], * k = dst->src[1], * v = dst->src[2], * msk = dst->src[3];   // for the first n nodes

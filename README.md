@@ -1,5 +1,9 @@
 # pixel-tensor-npu — llama.cpp NPU backend + C runtime for Pixel 11 (Tensor G6) and Pixel 9 (Tensor G4)
 
+> **Security fix, Dec 26 2026: please update if you run `lfm_serve` or `egemma_server`.** Started with `localhost` as the address, they listened on every
+> network the phone was on, not just on the phone. `127.0.0.1`, which is also `lfm_serve`'s default, was never affected. `git pull` and build again. The same
+> update refuses damaged model files instead of crashing on them, and the llama.cpp backend for the G6 now stops with a reason instead of slipping onto the CPU.
+
 > **Looking for FreeTPU?** [freesilicon/freetpu](https://github.com/freesilicon/freetpu) is a separate, clean-room project for the same family of
 > chips (Tensor G5 and G6). It builds NPU programs from scratch and documents how the hardware works. This repo takes the other road: it runs real
 > models today (LFM2.5 8B, Bonsai 27B, Gemma 3 and more) with programs made by Google's compiler, and was worked out by reverse engineering on our
@@ -246,6 +250,8 @@ programs and weights for the two models above are on Hugging Face:
   round trip instead of one per program. 12 dependent programs: 3.2 ms instead of 11.6 (about 2 with root), 0 of 5,100 chains wrong. The LFM2 one-call engine
   (`models/lfm2_onecall`) sends the 47 programs of a token this way: **LFM2.5-8B decodes at 25-30 tok/s without root**, 28-32 with.
   A program that waits for work should call `g6_wake(dev, 0)` when idle and `g6_wake(dev, 1)` before the next request.
+  **No silent CPU runs:** when the NPU cannot be opened, or a weight matrix, the MoE experts or attention would land on the CPU, the llama.cpp backend stops at start and
+  says which and why. `G6NPU_ALLOW_CPU=1` allows the CPU for those (off by default), `G6NPU_DISABLE=1` leaves the NPU out. `G6NPU_ATTN` has to be set, 1 or 0.
   With root, `g6_open` takes `/data/local/tmp/.npu_lock` (flock), so that test runs and benchmarks wait for each other. `G6_NOLOCK=1` leaves it out; the llama.cpp
   backend and the embedding server do that on purpose, so they can run next to another model.
 - LLM: `G6NPU_EXPERTS=rot G6NPU_ATTN=1 G6NPU_KERNELS=<dir>/Tensor_G6_kernels llama-server -m LFM2.5-8B-A1B-Tensor_G6.gguf
