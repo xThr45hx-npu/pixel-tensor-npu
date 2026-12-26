@@ -144,9 +144,11 @@ static int respond(int fd, int code, const sb *body, int keep) {
   return send_all(fd, h, n) || send_all(fd, body->s ? body->s : "", body->n);
 }
 static void err_body(sb *b, const char *m) { b->n = 0; sb_printf(b, "{\"error\":{\"message\":\"%s\"}}", m); }
+enum { MAX_INPUTS = 2048 };   // like OpenAI's API; other requests wait while one is running
 static void handle_embeddings(const char *body, size_t len, sb *out, int *code) {
   ereq r; if (parse_req(body, len, &r)) { free_req(&r); *code = 400; err_body(out, "invalid JSON body"); return; }
   if (r.token_input) { free_req(&r); *code = 400; err_body(out, "token-array input not supported"); return; }
+  if (r.n > MAX_INPUTS) { free_req(&r); *code = 400; err_body(out, "too many inputs in one request (2048 at most)"); return; }
   float *v = malloc(sizeof(float) * DIM); long total = 0; *code = 200;
   sb_put(out, "{\"object\":\"list\",\"data\":[", 25);
   pthread_mutex_lock(&MU); ST_REQ++; g6_wake(DEV, 1);
@@ -221,7 +223,9 @@ int main(int argc, char **argv) {
   // bind before loading the model: a second on-demand start fails here at once instead of loading the NPU program twice,
   // and clients that connect during the ~0.5 s load wait in the listen backlog
   int s = socket(AF_INET, SOCK_STREAM, 0), one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-  struct sockaddr_in ad = {0}; ad.sin_family = AF_INET; ad.sin_port = htons(port); inet_pton(AF_INET, host, &ad.sin_addr);
+  struct sockaddr_in ad = {0}; ad.sin_family = AF_INET; ad.sin_port = htons(port);
+  if (!strcmp(host, "localhost")) host = "127.0.0.1";
+  if (inet_pton(AF_INET, host, &ad.sin_addr) != 1) { fprintf(stderr, "%s is not an IPv4 address\n", host); return 1; }   // unchecked, it meant 0.0.0.0: every network
   if (bind(s, (struct sockaddr *)&ad, sizeof ad) || listen(s, 64)) { perror("bind/listen"); return 8; }
   setenv("G6_NOLOCK", "1", 1);
   SP = spm_load(argv[1]); if (!SP) return 2;

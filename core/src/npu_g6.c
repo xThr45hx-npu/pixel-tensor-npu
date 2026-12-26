@@ -56,8 +56,8 @@ static int bad(St s, const char *what) {
 double g6_now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
 static void *read_file(const char *p, size_t *n) {
   FILE *f = fopen(p, "rb"); if (!f) return NULL;
-  fseek(f, 0, SEEK_END); *n = ftell(f); fseek(f, 0, SEEK_SET);
-  void *b = malloc(*n); if (fread(b, 1, *n, f) != *n) { free(b); b = NULL; }
+  fseek(f, 0, SEEK_END); const long l = ftell(f); fseek(f, 0, SEEK_SET); if (l < 0) { fclose(f); return NULL; }
+  *n = (size_t)l; void *b = malloc(*n ? *n : 1); if (b && fread(b, 1, *n, f) != *n) { free(b); b = NULL; }
   fclose(f); return b;
 }
 #include "npu_g6_tachyon.inc"
@@ -317,6 +317,8 @@ g6_buf *g6_import_fd(g6_dev *d, int fd, size_t size, int map_host) {
   return b;
 }
 g6_buf *g6_view(g6_dev *d, g6_buf *b, size_t off, size_t size) {   // [off, off+size) of b as its own device buffer (same memory)
+  const size_t have = (b->size + 4095) & ~(size_t)4095;                 // what is mapped
+  if (off > have || size > have - off) { fprintf(stderr, "[g6eng] view [%zu, +%zu) is outside its buffer of %zu bytes\n", off, size, b->size); return NULL; }
   int fd = dup(b->fd); if (fd < 0) return NULL;
   g6_buf *v = calloc(1, sizeof *v); v->size = size; v->fd = fd; v->host = b->host ? (char *)b->host + off : NULL;
   if (tach) { if (t_reg(v, off)) { close(fd); free(v); return NULL; } return v; }

@@ -276,10 +276,13 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--long-progs") && i + 1 < argc) snprintf(lp, sizeof lp, "%s", argv[++i]); else if (!strcmp(argv[i], "--long-pf") && i + 1 < argc) snprintf(lpf, sizeof lpf, "%s", argv[++i]);
     else { fprintf(stderr, "usage: lfm_serve [--host H] [--port P] [--progs DIR] [--pf DIR|none] [--assets DIR] [--alias NAME] [--template 8b|24b] [--reuse canonical|max] [--ctx N --long-progs DIR --long-pf DIR] [--pf-fused]\n"); return 1; }
   }
+  struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port); if (!strcmp(host, "localhost")) host = "127.0.0.1";
+  if (inet_pton(AF_INET, host, &a.sin_addr) != 1) { fprintf(stderr, "--host %s: not an IPv4 address\n", host); return 1; }   // unchecked, it meant 0.0.0.0: every network
   snprintf(tk, sizeof tk, "%s/tok.bin", as); TK = tok_load(tk); if (!TK) { fprintf(stderr, "tokenizer %s\n", tk); return 2; }
-  lfm_opts o = { pr, strcmp(pf, "none") ? pf : NULL, as, NULL, 8, 8, CTXW, lp, lpf, PFCH }; E = lfm_open(&o); if (!E) return 2; NVOC = lfm_n_vocab(E); WORK = malloc(sizeof(float) * NVOC);
+  lfm_opts o = { pr, strcmp(pf, "none") ? pf : NULL, as, NULL, 8, 8, CTXW, lp, lpf, PFCH }; E = lfm_open(&o); if (!E) return 2; NVOC = lfm_n_vocab(E);
+  if (tok_n_vocab(TK) > NVOC) { fprintf(stderr, "%s: %d tokens, the model has %d\n", tk, tok_n_vocab(TK), NVOC); return 2; }   // token ids index the logits
+  WORK = malloc(sizeof(float) * NVOC);
   int s = socket(AF_INET, SOCK_STREAM, 0), one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-  struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port); inet_pton(AF_INET, host, &a.sin_addr);
   if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 16)) { perror("bind/listen"); return 3; }
   // sigaction WITHOUT SA_RESTART: bionic's signal() restarts accept(), so SIGTERM only set the flag and the server never exited
   // (2026-12-12: pkill and timeout 900 both left a root lfm_serve holding the NPU buffers for 5.7 h)

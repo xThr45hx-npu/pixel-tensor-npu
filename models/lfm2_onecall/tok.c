@@ -68,15 +68,23 @@ static int cmp_special(const void *a, const void *b) { return cmp_len_desc(a, b,
 
 lfm_tok *tok_load(const char *path) {
   FILE *f = fopen(path, "rb"); if (!f) return NULL; fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-  lfm_tok *t = calloc(1, sizeof *t); t->buf = malloc(n); if (fread(t->buf, 1, n, f) != (size_t)n || (memcmp(t->buf, "LFMTOK1", 8) && memcmp(t->buf, "QWNTOK1", 8))) { fclose(f); return NULL; } fclose(f);
+  lfm_tok *t = calloc(1, sizeof *t); if (!t || n < 20 || !(t->buf = malloc((size_t)n))) { fclose(f); free(t); return NULL; }
+  const int whole = fread(t->buf, 1, (size_t)n, f) == (size_t)n; fclose(f);
+  if (!whole || (memcmp(t->buf, "LFMTOK1", 8) && memcmp(t->buf, "QWNTOK1", 8))) goto bad;
   t->qwen = t->buf[0] == 'Q';
-  const char *p = t->buf + 8; uint32_t nt; memcpy(&nt, p, 4); p += 4; t->n = (int)nt;
-  t->text = malloc(sizeof(char *) * nt); t->len = malloc(2 * nt); t->type = malloc(nt); t->piece = malloc(sizeof(char *) * nt); t->plen = malloc(sizeof(int) * nt);
-  if (hinit(&t->vocab, nt)) return NULL;
-  for (uint32_t i = 0; i < nt; ++i) { t->type[i] = (uint8_t)*p++; memcpy(&t->len[i], p, 2); p += 2; t->text[i] = p; p += t->len[i]; hput(&t->vocab, t->text[i], t->len[i], (int32_t)i); }
-  uint32_t nm; memcpy(&nm, p, 4); p += 4; if (hinit(&t->merges, nm)) return NULL;
-  for (uint32_t i = 0; i < nm; ++i) { uint16_t l; memcpy(&l, p, 2); p += 2; hput(&t->merges, p, l, (int32_t)i); p += l; }
-  memcpy(&t->bos, p, 4);
+  const char *p = t->buf + 8, *const end = t->buf + n; uint32_t nt, nm;
+#define LEFT(k) ((size_t)(end - p) >= (size_t)(k))    // a cut-off or damaged file is refused, not read past its end
+  memcpy(&nt, p, 4); p += 4; if (!nt || nt > (size_t)n / 3) goto bad;   // a token takes at least 3 bytes
+  t->text = malloc(sizeof(char *) * nt); t->len = malloc(2 * (size_t)nt); t->type = malloc(nt); t->piece = calloc(nt, sizeof(char *)); t->plen = malloc(sizeof(int) * nt);
+  if (!t->text || !t->len || !t->type || !t->piece || !t->plen || hinit(&t->vocab, nt)) goto bad;
+  for (uint32_t i = 0; i < nt; ++i) {
+    if (!LEFT(3)) goto bad; t->type[i] = (uint8_t)*p++; memcpy(&t->len[i], p, 2); p += 2;
+    if (!LEFT(t->len[i])) goto bad; t->text[i] = p; p += t->len[i]; hput(&t->vocab, t->text[i], t->len[i], (int32_t)i);
+  }
+  if (!LEFT(4)) goto bad; memcpy(&nm, p, 4); p += 4; if (nm > (size_t)n / 2 || hinit(&t->merges, nm)) goto bad;
+  for (uint32_t i = 0; i < nm; ++i) { uint16_t l; if (!LEFT(2)) goto bad; memcpy(&l, p, 2); p += 2; if (!LEFT(l)) goto bad; hput(&t->merges, p, l, (int32_t)i); p += l; }
+  if (!LEFT(4)) goto bad; memcpy(&t->bos, p, 4); t->n = (int)nt;
+#undef LEFT
   // gpt2 bytes_to_unicode
   int bs[256], nb = 0, cs[256]; uint8_t isb[256] = { 0 };
   for (int b = 33; b < 127; ++b) isb[b] = 1; for (int b = 161; b < 173; ++b) isb[b] = 1; for (int b = 174; b < 256; ++b) isb[b] = 1;
@@ -85,7 +93,8 @@ lfm_tok *tok_load(const char *path) {
   for (int i = 0; i < 256; ++i) { t->blen[bs[i]] = (uint8_t)utf8_put((uint32_t)cs[i], t->benc[bs[i]]); dec[cs[i]] = bs[i]; }
   for (uint32_t i = 0; i < nt; ++i) {                 // decoded pieces
     if (t->type[i] != T_NORMAL) { t->piece[i] = (char *)t->text[i]; t->plen[i] = t->len[i]; continue; }
-    char *o = malloc(t->len[i] + 1); int k = 0; size_t q = 0;
+    char *o = malloc(3 * (size_t)t->len[i] + 1); int k = 0;   // an invalid byte becomes U+FFFD, 3 bytes
+    size_t q = 0;
     while (q < t->len[i]) { size_t a; uint32_t c = utf8_get((const unsigned char *)t->text[i] + q, t->len[i] - q, &a); q += a; if (c < 512 && dec[c] >= 0) o[k++] = (char)dec[c]; else k += utf8_put(c, o + k); }
     t->piece[i] = o; t->plen[i] = k;
   }
@@ -93,6 +102,8 @@ lfm_tok *tok_load(const char *path) {
   for (uint32_t i = 0; i < nt; ++i) if (t->type[i] == T_CONTROL || t->type[i] == T_USER || t->type[i] == T_UNKNOWN) t->special[t->nspecial++] = (int32_t)i;
   g_sort_tok = t; qsort(t->special, t->nspecial, sizeof(int32_t), cmp_special);
   return t;
+bad:
+  tok_free(t); return NULL;                           // t->n is still 0: no pieces to free
 }
 void tok_free(lfm_tok *t) {
   if (!t) return; for (int i = 0; i < t->n; ++i) if (t->type[i] == T_NORMAL) free(t->piece[i]);

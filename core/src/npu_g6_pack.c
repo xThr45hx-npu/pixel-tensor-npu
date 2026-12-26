@@ -44,17 +44,27 @@ void g6_quant_i8_rows(const float *w, int N, int K, int8_t *q, float *s) {
 // row scale = f32 max(s, FLT_MIN) at word scale_word[n]; fixed template bytes; d1 = input rotation signs.
 #include <stdio.h>
 #include <stdlib.h>
+enum { MAP_DIM = 1 << 20 };                                     // no layer has more rows or columns
+static int map_run(uint32_t p1, uint32_t off, uint32_t len) { return off <= p1 && len <= p1 - off; }   // a piece of a map lies inside the weights
+static int map_scale(uint32_t p1, int32_t w) { return w >= 0 && 4 * (int64_t)w + 4 <= (int64_t)p1; }                  // and so does a row's scale (word w)
 struct g6_rotmap { uint32_t p1; struct { uint32_t N, K; int64_t p00; int32_t *B, *S, *W; } m[2]; uint32_t nruns; uint32_t *roff, *rlen; uint8_t **rdat; int8_t d1[2048]; };
 g6_rotmap *g6_rotmap_load(const char *path) {
   FILE *f = fopen(path, "rb"); if (!f) { perror(path); return NULL; } char mg[8]; uint32_t v[2]; g6_rotmap *r = calloc(1, sizeof *r);
   if (fread(mg, 1, 8, f) != 8 || memcmp(mg, "G6MAPROT", 8) || fread(v, 4, 2, f) != 2) goto bad; r->p1 = v[1];
   for (int i = 0; i < 2; ++i) {
     if (fread(&r->m[i].N, 4, 1, f) != 1 || fread(&r->m[i].K, 4, 1, f) != 1 || fread(&r->m[i].p00, 8, 1, f) != 1) goto bad;
-    uint32_t N = r->m[i].N, K = r->m[i].K; r->m[i].B = malloc(4 * N); r->m[i].S = malloc(4 * K); r->m[i].W = malloc(4 * N);
+    uint32_t N = r->m[i].N, K = r->m[i].K; if (!N || !K || N > MAP_DIM || K > MAP_DIM) goto bad;
+    r->m[i].B = malloc(4 * (size_t)N); r->m[i].S = malloc(4 * (size_t)K); r->m[i].W = malloc(4 * (size_t)N); if (!r->m[i].B || !r->m[i].S || !r->m[i].W) goto bad;
     if (fread(r->m[i].B, 4, N, f) != N || fread(r->m[i].S, 4, K, f) != K || fread(r->m[i].W, 4, N, f) != N) goto bad;
   }
-  if (fread(&r->nruns, 4, 1, f) != 1) goto bad; r->roff = calloc(r->nruns, 4); r->rlen = calloc(r->nruns, 4); r->rdat = calloc(r->nruns, sizeof(uint8_t *));
-  for (uint32_t i = 0; i < r->nruns; ++i) { if (fread(&r->roff[i], 4, 1, f) != 1 || fread(&r->rlen[i], 4, 1, f) != 1) goto bad; r->rdat[i] = malloc(r->rlen[i]); if (fread(r->rdat[i], 1, r->rlen[i], f) != r->rlen[i]) goto bad; }
+  if (fread(&r->nruns, 4, 1, f) != 1 || r->nruns > r->p1) goto bad; r->roff = calloc(r->nruns + 1u, 4); r->rlen = calloc(r->nruns + 1u, 4); r->rdat = calloc(r->nruns + 1u, sizeof(uint8_t *));
+  if (!r->roff || !r->rlen || !r->rdat) goto bad;
+  for (uint32_t i = 0; i < r->nruns; ++i) { if (fread(&r->roff[i], 4, 1, f) != 1 || fread(&r->rlen[i], 4, 1, f) != 1 || !map_run(r->p1, r->roff[i], r->rlen[i])) goto bad;
+    r->rdat[i] = malloc(r->rlen[i] + 1u); if (!r->rdat[i] || fread(r->rdat[i], 1, r->rlen[i], f) != r->rlen[i]) goto bad; }
+  for (int i = 0; i < 2; ++i) {                                    // every weight (half bytes) and every scale lands inside the weights
+    int64_t lo = r->m[i].S[0], hi = lo; for (uint32_t k = 1; k < r->m[i].K; ++k) { const int64_t v = r->m[i].S[k]; if (v < lo) lo = v; if (v > hi) hi = v; }
+    for (uint32_t n = 0; n < r->m[i].N; ++n) { int64_t b; if (__builtin_add_overflow(r->m[i].p00, (int64_t)r->m[i].B[n], &b) || b > INT64_MAX / 2 || b + lo < 0 || (b + hi) >> 1 >= (int64_t)r->p1 || !map_scale(r->p1, r->m[i].W[n])) goto bad; }
+  }
   char tag[2]; uint32_t nd; if (fread(tag, 1, 2, f) != 2 || memcmp(tag, "D1", 2) || fread(&nd, 4, 1, f) != 1 || nd != 2048 || fread(r->d1, 1, 2048, f) != 2048) goto bad;
   fclose(f); return r;
 bad:
@@ -115,11 +125,13 @@ g6_i4map *g6_i4map_load(const char *path) {
   FILE *f = fopen(path, "rb"); if (!f) return NULL; char mg[8]; g6_i4map *m = calloc(1, sizeof *m); int ok = 1;
   ok &= fread(mg, 1, 8, f) == 8 && !memcmp(mg, "G6I4MAP1", 8);
   ok &= ok && fread(&m->p1, 4, 1, f) == 1 && fread(&m->N, 4, 1, f) == 1 && fread(&m->K, 4, 1, f) == 1 && fread(&m->P00, 8, 1, f) == 1;
+  ok = ok && m->N && m->K && m->N <= MAP_DIM && m->K <= MAP_DIM;
   if (ok) { m->B = malloc(4 * (size_t)m->N); m->S = malloc(4 * (size_t)m->K); m->sw = malloc(4 * (size_t)m->N);
-    ok &= fread(m->B, 4, m->N, f) == m->N && fread(m->S, 4, m->K, f) == m->K && fread(m->sw, 4, m->N, f) == m->N && fread(&m->nruns, 4, 1, f) == 1; }
-  if (ok) { m->ro = calloc(m->nruns + 1, 4); m->rl = calloc(m->nruns + 1, 4); m->rb = calloc(m->nruns + 1, sizeof(void *));
-    for (uint32_t i = 0; ok && i < m->nruns; ++i) { ok &= fread(&m->ro[i], 4, 1, f) == 1 && fread(&m->rl[i], 4, 1, f) == 1;
-      if (ok) { m->rb[i] = malloc(m->rl[i]); ok &= fread(m->rb[i], 1, m->rl[i], f) == m->rl[i]; } } }
+    ok = m->B && m->S && m->sw && fread(m->B, 4, m->N, f) == m->N && fread(m->S, 4, m->K, f) == m->K && fread(m->sw, 4, m->N, f) == m->N && fread(&m->nruns, 4, 1, f) == 1 && m->nruns <= m->p1; }
+  if (ok) { m->ro = calloc(m->nruns + 1u, 4); m->rl = calloc(m->nruns + 1u, 4); m->rb = calloc(m->nruns + 1u, sizeof(void *)); ok = m->ro && m->rl && m->rb;
+    for (uint32_t i = 0; ok && i < m->nruns; ++i) { ok &= fread(&m->ro[i], 4, 1, f) == 1 && fread(&m->rl[i], 4, 1, f) == 1 && map_run(m->p1, m->ro[i], m->rl[i]);
+      if (ok) { m->rb[i] = malloc(m->rl[i] + 1u); ok = m->rb[i] && fread(m->rb[i], 1, m->rl[i], f) == m->rl[i]; } } }
+  for (uint32_t i = 0; ok && i < m->N; ++i) ok = map_scale(m->p1, m->sw[i]);
   fclose(f); if (!ok) { free(m); return NULL; } i4map_bytemode(m); return m;
 }
 size_t g6_i4map_p1_size(const g6_i4map *m) { return m->p1; }

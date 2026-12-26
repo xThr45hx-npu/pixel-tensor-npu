@@ -246,7 +246,8 @@ programs and weights for the two models above are on Hugging Face:
   round trip instead of one per program. 12 dependent programs: 3.2 ms instead of 11.6 (about 2 with root), 0 of 5,100 chains wrong. The LFM2 one-call engine
   (`models/lfm2_onecall`) sends the 47 programs of a token this way: **LFM2.5-8B decodes at 25-30 tok/s without root**, 28-32 with.
   A program that waits for work should call `g6_wake(dev, 0)` when idle and `g6_wake(dev, 1)` before the next request.
-  Every process takes `/data/local/tmp/.npu_lock` (flock) in `g6_open` (`G6_NOLOCK=1` opts out).
+  With root, `g6_open` takes `/data/local/tmp/.npu_lock` (flock), so that test runs and benchmarks wait for each other. `G6_NOLOCK=1` leaves it out; the llama.cpp
+  backend and the embedding server do that on purpose, so they can run next to another model.
 - LLM: `G6NPU_EXPERTS=rot G6NPU_ATTN=1 G6NPU_KERNELS=<dir>/Tensor_G6_kernels llama-server -m LFM2.5-8B-A1B-Tensor_G6.gguf
   -t 1 -tb 4 -C 0x3c --cpu-strict 1 -fa on -ctk turbo3 -ctv turbo3 --no-repack` (the GGUF is the recipe built by
   `tools/g6gguf_recipe`; `G6NPU_EXLOOP=0` = one NPU call per expert; `G6NPU_ATTN=0` = CPU attention; NPU attention needs

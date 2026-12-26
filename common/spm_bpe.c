@@ -14,15 +14,15 @@ struct spm {
 };
 
 static uint64_t rd_varint(const uint8_t **q, const uint8_t *e) {
-  uint64_t r = 0; int sh = 0; while (*q < e) { uint8_t c = *(*q)++; r |= (uint64_t)(c & 0x7f) << sh; sh += 7; if (c < 0x80) break; } return r;
+  uint64_t r = 0; int sh = 0; while (*q < e && sh < 64) { uint8_t c = *(*q)++; r |= (uint64_t)(c & 0x7f) << sh; sh += 7; if (c < 0x80) break; } return r;
 }
 // iterate protobuf fields: returns 0 at end; sets field, wire type, and value (varint) or bytes (ptr, len)
 static int next_field(const uint8_t **q, const uint8_t *e, int *f, int *w, uint64_t *v, const uint8_t **b, int *bl) {
   if (*q >= e) return 0; uint64_t k = rd_varint(q, e); *f = (int)(k >> 3); *w = (int)(k & 7);
   if (*w == 0) *v = rd_varint(q, e);
-  else if (*w == 1) { *b = *q; *bl = 8; *q += 8; }
-  else if (*w == 5) { *b = *q; *bl = 4; memcpy(v, *q, 4); *q += 4; }
-  else if (*w == 2) { uint64_t n = rd_varint(q, e); *b = *q; *bl = (int)n; *q += n; }
+  else if (*w == 1) { if (e - *q < 8) return -1; *b = *q; *bl = 8; *q += 8; }
+  else if (*w == 5) { if (e - *q < 4) return -1; *b = *q; *bl = 4; memcpy(v, *q, 4); *q += 4; }
+  else if (*w == 2) { uint64_t n = rd_varint(q, e); if (n > (uint64_t)(e - *q) || n > INT32_MAX) return -1; *b = *q; *bl = (int)n; *q += n; }
   else return -1;
   return *q <= e ? 1 : -1;
 }
@@ -42,7 +42,8 @@ static int trie_child(spm *m, int node, uint8_t c, int create) {
 spm *spm_load(const char *path) {
   FILE *f = fopen(path, "rb"); if (!f) { perror(path); return NULL; }
   fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-  spm *m = calloc(1, sizeof *m); m->raw = malloc(n); if (fread(m->raw, 1, n, f) != (size_t)n) { fclose(f); return NULL; } fclose(f);
+  if (n <= 0) { fclose(f); return NULL; }
+  spm *m = calloc(1, sizeof *m); m->raw = malloc(n); if (!m->raw || fread(m->raw, 1, n, f) != (size_t)n) { fclose(f); return NULL; } fclose(f);
   m->bos = 1; m->eos = 2; m->unk = 0; m->escape_ws = 1; m->add_dummy_prefix = 1; int cap = 1024; m->p = malloc(sizeof(piece) * cap);
   const uint8_t *q = m->raw, *e = m->raw + n, *b; int fl, w, bl; uint64_t v;
   while (next_field(&q, e, &fl, &w, &v, &b, &bl) > 0) {
@@ -69,6 +70,7 @@ spm *spm_load(const char *path) {
       }
     }
   }
+  if (!m->n) { fprintf(stderr, "%s: no tokens in it\n", path); return NULL; }
   uint32_t hs = 1; while (hs < (uint32_t)m->n * 2) hs <<= 1; m->hmask = hs - 1; m->ht = malloc(sizeof(int32_t) * hs); memset(m->ht, 0xff, sizeof(int32_t) * hs);
   for (int i = 0; i < 256; ++i) m->byte_id[i] = -1;
   m->ctr = 1024; m->tr = malloc(sizeof(tnode) * m->ctr); m->tr[0] = (tnode){-1, -1, -1, 0}; m->ntr = 1;

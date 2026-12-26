@@ -86,19 +86,21 @@ static int embed(char **texts, size_t *lens, int n, const char *type, float *out
 // ------------------------------------------------------------------ index
 typedef struct { char *path; int64_t mtime, size; } rfile;
 typedef struct { int file, l0, l1, ntok; char *text; size_t len; } rchunk;
-typedef struct { rfile *f; int nf; rchunk *c; int nc; float *v; } rindex;
-static void idx_free(rindex *x) { for (int i = 0; i < x->nf; ++i) free(x->f[i].path); for (int i = 0; i < x->nc; ++i) free(x->c[i].text); free(x->f); free(x->c); free(x->v); memset(x, 0, sizeof *x); }
-static int idx_load(const char *path, rindex *x) {
+typedef struct { rfile *f; int nf; rchunk *c; int nc; float *v; } ragidx;
+static void idx_free(ragidx *x) { for (int i = 0; i < x->nf; ++i) free(x->f[i].path); for (int i = 0; i < x->nc; ++i) free(x->c[i].text); free(x->f); free(x->c); free(x->v); memset(x, 0, sizeof *x); }
+static int idx_load(const char *path, ragidx *x) {
   memset(x, 0, sizeof *x); FILE *f = fopen(path, "rb"); if (!f) return -1; char mg[8]; uint32_t h[3];
   if (fread(mg, 1, 8, f) != 8 || memcmp(mg, "G6RAG1\0\0", 8) || fread(h, 4, 3, f) != 3 || h[0] != DIM) { fclose(f); return -1; }
-  x->nf = h[1]; x->nc = h[2]; x->f = calloc(x->nf + 1, sizeof(rfile)); x->c = calloc(x->nc + 1, sizeof(rchunk)); x->v = malloc(sizeof(float) * DIM * (x->nc + 1));
-  for (int i = 0; i < x->nf; ++i) { uint32_t l; if (fread(&l, 4, 1, f) != 1) goto bad; x->f[i].path = calloc(l + 1, 1); if (fread(x->f[i].path, 1, l, f) != l || fread(&x->f[i].mtime, 8, 1, f) != 1 || fread(&x->f[i].size, 8, 1, f) != 1) goto bad; }
-  for (int i = 0; i < x->nc; ++i) { uint32_t m[5]; if (fread(m, 4, 5, f) != 5) goto bad; rchunk *c = &x->c[i]; c->file = m[0]; c->l0 = m[1]; c->l1 = m[2]; c->ntok = m[3]; c->len = m[4]; c->text = malloc(c->len + 1); if (fread(c->text, 1, c->len, f) != c->len) goto bad; c->text[c->len] = 0; }
+  fseek(f, 0, SEEK_END); const long fsz = ftell(f); fseek(f, 20, SEEK_SET);   // no count or length in the file can be larger than the file
+  if (fsz < 20 || h[1] > (size_t)fsz / 20 || h[2] > (size_t)fsz / (sizeof(float) * DIM)) { fclose(f); return -1; }
+  x->nf = h[1]; x->nc = h[2]; x->f = calloc(x->nf + 1, sizeof(rfile)); x->c = calloc(x->nc + 1, sizeof(rchunk)); x->v = malloc(sizeof(float) * DIM * (x->nc + 1)); if (!x->f || !x->c || !x->v) goto bad;
+  for (int i = 0; i < x->nf; ++i) { uint32_t l; if (fread(&l, 4, 1, f) != 1 || l > fsz) goto bad; x->f[i].path = calloc((size_t)l + 1, 1); if (!x->f[i].path || fread(x->f[i].path, 1, l, f) != l || fread(&x->f[i].mtime, 8, 1, f) != 1 || fread(&x->f[i].size, 8, 1, f) != 1) goto bad; }
+  for (int i = 0; i < x->nc; ++i) { uint32_t m[5]; if (fread(m, 4, 5, f) != 5 || m[0] >= (uint32_t)x->nf || m[4] > fsz) goto bad; rchunk *c = &x->c[i]; c->file = m[0]; c->l0 = m[1]; c->l1 = m[2]; c->ntok = m[3]; c->len = m[4]; c->text = malloc(c->len + 1); if (!c->text || fread(c->text, 1, c->len, f) != c->len) goto bad; c->text[c->len] = 0; }
   if (fread(x->v, sizeof(float) * DIM, x->nc, f) != (size_t)x->nc) goto bad; fclose(f); return 0;
 bad:
   fclose(f); idx_free(x); return -1;
 }
-static int idx_save(const char *path, const rindex *x) {
+static int idx_save(const char *path, const ragidx *x) {
   char tmp[4096]; snprintf(tmp, sizeof tmp, "%s.tmp.%d", path, (int)getpid()); FILE *f = fopen(tmp, "wb"); if (!f) { perror(tmp); return -1; }   // per-process tmp: several MCP instances may reindex at once
   uint32_t h[3] = {DIM, (uint32_t)x->nf, (uint32_t)x->nc}; fwrite("G6RAG1\0\0", 1, 8, f); fwrite(h, 4, 3, f);
   for (int i = 0; i < x->nf; ++i) { uint32_t l = strlen(x->f[i].path); fwrite(&l, 4, 1, f); fwrite(x->f[i].path, 1, l, f); fwrite(&x->f[i].mtime, 8, 1, f); fwrite(&x->f[i].size, 8, 1, f); }
@@ -174,7 +176,7 @@ static int chunk_file(const char *text, size_t n, span **out) {
   free(lo); free(sec); *out = sp; return nsp;
 }
 static int do_index(const char *ipath, char **roots, int nroots, int verbose) {
-  rindex old, nw = {0}; int have_old = idx_load(ipath, &old) == 0; plist files = {0}; seenset seen = {0};
+  ragidx old, nw = {0}; int have_old = idx_load(ipath, &old) == 0; plist files = {0}; seenset seen = {0};
   if (!EXCL.n) load_excl();
   for (int r = 0; r < nroots; ++r) {
     const char *rt = roots[r]; int rec = 1, fb = 0;
@@ -211,7 +213,7 @@ static int do_index(const char *ipath, char **roots, int nroots, int verbose) {
   return r;
 }
 static int do_query(const char *ipath, const char *q, int k, int maxc, buf *out) {
-  rindex x; if (idx_load(ipath, &x)) { bprintf(out, "g6rag: no index at %s (run reindex)\n", ipath); return -1; }
+  ragidx x; if (idx_load(ipath, &x)) { bprintf(out, "g6rag: no index at %s (run reindex)\n", ipath); return -1; }
   float qv[DIM]; char *t[1] = {(char *)q}; size_t l[1] = {strlen(q)};
   if (embed(t, l, 1, "query", qv)) { bputs(out, "g6rag: embedding server not reachable\n"); idx_free(&x); return -1; }
   int *top = malloc(sizeof(int) * (k + 1)); float *ts = malloc(sizeof(float) * (k + 1)); int nt = 0;
@@ -239,8 +241,8 @@ static void mcp_text(const jval *id, const char *text, size_t n, int is_err) {
   mcp_result(id, r.s); free(r.s);
 }
 static int do_mcp(const char *ipath, char **roots, int nroots) {
-  static char line[1 << 22];                         // (no reindex at start: the first search refreshes, so the handshake stays fast)
-  while (fgets(line, sizeof line, stdin)) {
+  char *line = NULL; size_t cap = 0;                 // (no reindex at start: the first search refreshes, so the handshake stays fast)
+  while (getline(&line, &cap, stdin) > 0) {          // a message is one line, however long
     jval *m = json_parse(line, strcspn(line, "\r\n")); if (!m) continue;
     const char *method = json_str(json_get(m, "method"), ""); jval *id = json_get(m, "id"), *params = json_get(m, "params");
     if (!strcmp(method, "initialize")) {

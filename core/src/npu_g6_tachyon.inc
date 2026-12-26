@@ -25,14 +25,14 @@ static int slot(fb f, size_t t, int i, size_t *at) {          // field i of the 
   if (t + 4 > f.n) return 0;
   int64_t vt = (int64_t)t - I32(f.b, t); if (vt < 0 || (size_t)vt + 4 > f.n) return 0;
   uint16_t vs = U16(f.b, vt); size_t p = 4 + 2 * (size_t)i; if (p + 2 > vs) return 0;
-  uint16_t o = U16(f.b, vt + p); if (!o || t + o + 4 > f.n) return 0;
+  if ((size_t)vt + p + 2 > f.n) return 0; uint16_t o = U16(f.b, vt + p); if (!o || t + o + 4 > f.n) return 0;
   *at = t + o; return 1;
 }
 static int ref(fb f, size_t t, int i, size_t *to) {            // uoffset field -> target position
   size_t a; if (!slot(f, t, i, &a)) return 0; size_t r = a + U32(f.b, a); if (r + 4 > f.n) return 0; *to = r; return 1;
 }
-static int vec(fb f, size_t t, int i, size_t *data, uint32_t *len) {
-  size_t v; if (!ref(f, t, i, &v)) return 0; *len = U32(f.b, v); *data = v + 4; return *data <= f.n;
+static int vec(fb f, size_t t, int i, size_t es, size_t *data, uint32_t *len) {   // es: bytes per element; the whole vector lies inside the file
+  size_t v; if (!ref(f, t, i, &v)) return 0; *len = U32(f.b, v); *data = v + 4; return *data <= f.n && *len <= (f.n - *data) / es;
 }
 static size_t elem_tab(fb f, size_t data, uint32_t k) { size_t e = data + 4 * (size_t)k; return e + U32(f.b, e); }
 static int dtype_bytes(int dt) { return dt == 7 || dt == 4 ? 4 : dt == 1 || dt == 2 ? 1 : 0; }   // 7 f32, 4 int32 (e.g. ARG_MAX), 1 int8, 2 packed 4-bit (bytes in shape)
@@ -41,29 +41,29 @@ static int read_port(fb w, size_t g_ports, uint32_t np, uint32_t idx, g6c_port *
   if (idx >= np) return -1;
   size_t pt = elem_tab(w, g_ports, idx), a, d; uint32_t n;
   memset(p, 0, sizeof *p);
-  if (vec(w, pt, 2, &d, &n) && n < sizeof p->name) memcpy(p->name, w.b + d, n);
+  if (vec(w, pt, 2, 1, &d, &n) && n < sizeof p->name) memcpy(p->name, w.b + d, n);
   p->dtype = slot(w, pt, 1, &a) ? w.b[a] : 0;
   size_t bytes = (size_t)dtype_bytes(p->dtype);
   if (!bytes) { fprintf(stderr, "[g6c] port %s: unknown dtype %d\n", p->name, p->dtype); return -1; }
-  if (vec(w, pt, 0, &d, &n)) {
+  if (vec(w, pt, 0, 4, &d, &n)) {
     if (n > 8) return -1;
-    p->ndim = (int)n; for (uint32_t k = 0; k < n; ++k) { p->shape[k] = I32(w.b, d + 4 * k); bytes *= (size_t)p->shape[k]; }
+    p->ndim = (int)n; for (uint32_t k = 0; k < n; ++k) { p->shape[k] = I32(w.b, d + 4 * k); if (p->shape[k] < 0) return -1; bytes *= (size_t)p->shape[k]; }
   }
   p->bytes = bytes; return 0;
 }
 static int g6c_desc_io(const void *desc, size_t n, g6c_port *in, int *nin, g6c_port *out, int *nout, int maxio) {
   fb f = { desc, n }; if (n < 16 || memcmp(f.b + 4, "DGC0", 4)) return -1;
   size_t root = U32(f.b, 0), d; uint32_t len;
-  if (!vec(f, root, 0, &d, &len) || d + len > n) return -1;
+  if (!vec(f, root, 0, 1, &d, &len)) return -1;
   fb w = { f.b + d, len }; if (len < 8 || memcmp(w.b + 4, "DWS0", 4)) return -1;
   size_t wr = U32(w.b, 0), gd, pd, id; uint32_t ng, np, ni;
-  if (!vec(w, wr, 3, &gd, &ng) || !ng) return -1;
+  if (!vec(w, wr, 3, 4, &gd, &ng) || !ng) return -1;
   size_t g = elem_tab(w, gd, 0);
-  if (!vec(w, g, 0, &pd, &np)) return -1;
+  if (!vec(w, g, 0, 4, &pd, &np)) return -1;
   for (int io = 0; io < 2; ++io) {
     g6c_port *ps = io ? out : in; int *cnt = io ? nout : nin; *cnt = 0;
-    if (!vec(w, g, 1 + io, &id, &ni)) continue;
-    if ((int)ni > maxio) return -1;
+    if (!vec(w, g, 1 + io, 4, &id, &ni)) continue;
+    if (ni > (uint32_t)maxio) return -1;
     for (uint32_t k = 0; k < ni; ++k) {
       size_t e = elem_tab(w, id, k), a; uint32_t pi = slot(w, e, 0, &a) ? U32(w.b, a) : 0;
       if (read_port(w, pd, np, pi, &ps[k])) return -1;

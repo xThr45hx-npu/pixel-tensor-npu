@@ -98,8 +98,8 @@ static Buf buf_view(const Buf *a, size_t n) {                   // the first n b
   OK(Buffer_MapToDevice(b.buf), "MapToDevice view"); return b;
 }
 static void *read_all(const char *p, size_t *n) {
-  FILE *f = fopen(p, "rb"); if (!f) return NULL; fseek(f, 0, SEEK_END); *n = ftell(f); fseek(f, 0, SEEK_SET);
-  void *b = malloc(*n); if (fread(b, 1, *n, f) != *n) { free(b); b = NULL; } fclose(f); return b;
+  FILE *f = fopen(p, "rb"); if (!f) return NULL; fseek(f, 0, SEEK_END); const long l = ftell(f); fseek(f, 0, SEEK_SET); if (l < 0) { fclose(f); return NULL; }
+  *n = (size_t)l; void *b = malloc(*n ? *n : 1); if (b && fread(b, 1, *n, f) != *n) { free(b); b = NULL; } fclose(f); return b;
 }
 // prog_load(dir): desc.bin + p0/p1/p2.bin in dir. *p1 out = the p1 buffer. prog_load_shared: desc/p2 from base, p0 from a file,
 // p1 = an already registered buffer (the T=4 programs read the decode program's p1: same layout, checked byte-for-byte at build).
