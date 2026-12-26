@@ -123,7 +123,7 @@ Backend env: `G4NPU_KERNELS=<dir with manifest.txt>` (kernels: see "Not included
 `--cache-ram` works with the hook patch (full list at the top of `ggml-g4npu.cpp`). On stock Android it runs with or without root (see "Without root").
 
 ## Programs written without a compiler
-21 small programs (256 outputs, 8, 4 and 2 bit weights, one row per call), the generator that writes them and a tool to pour in your own weights:
+23 small programs (256 outputs, 8, 4, 2 and 1 bit weights, one row per call), the generator that writes them and a tool to pour in your own weights:
 [`no_compiler/`](https://huggingface.co/xThr45hx/Tensor_G4-NPU-kernels/tree/main/no_compiler) on Hugging Face. `g4run` checks them on the phone. Thanks to
 [FreeTPU](https://github.com/freesilicon/freetpu), whose open documentation of the newer Tensor NPUs helped us read the G4's instructions.
 
