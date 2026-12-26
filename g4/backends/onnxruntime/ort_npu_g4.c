@@ -2,7 +2,7 @@
 // other providers:
 // EPContext (com.microsoft, ONNX Runtime's own kind for finished programs). embed_mode 0: ep_cache_context is a file next to the model; 1: the program itself.
 // MatMul with a fixed matrix, in any ordinary model, without a compiler: the matrix is poured into ready programs (g4_matmul.h). Only if the provider
-// option "kernels" (or $TENSOR_NPU_KERNELS) names their folder. Option "bits": 8 (default, two passes) or 4.
+// option "kernels" (or $TENSOR_NPU_KERNELS) names their folder. Matrices that read the same input (query, key, value) go together as one. Option "bits": 8 (default, two passes) or 4.
 // Load it with RegisterExecutionProviderLibrary, or pass its device to SessionOptionsAppendExecutionProvider_V2 (run_onnx.c shows both).
 #include "g4_matmul.h"
 #include "g4_program.h"
@@ -18,8 +18,9 @@ static OrtStatus *fail(const char *a, const char *b) { char m[600]; snprintf(m, 
 #define TRY(x) do { OrtStatus *s_ = (x); if (s_) return s_; } while (0)
 
 // ---------------------------------------------------------------- one finished program
+#define MAXP 8
 typedef struct { OrtEp base; char kernels[1024]; int passes; } provider;
-typedef struct { OrtNodeComputeInfo base; g4p *p; g4mm *mm; int64_t n, k; } prog;   // one of p and mm
+typedef struct { OrtNodeComputeInfo base; g4p *p; g4mm *mm; int parts; int64_t n, k, pn[MAXP]; int out[MAXP]; } prog;   // one of p and mm; mm: parts matrices one below the other, part i is pn[i] rows and output out[i]
 static const ONNXTensorElementDataType KIND[] = { [G4P_F32] = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, [G4P_F16] = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16, [G4P_I8] = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
   [G4P_U8] = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, [G4P_I32] = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, [G4P_I16] = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16 };
 static OrtStatus *ORT_API_CALL state_new(OrtNodeComputeInfo *i, OrtNodeComputeContext *c, void **s) { (void)c; *s = i; return NULL; }
@@ -43,8 +44,14 @@ static OrtStatus *ORT_API_CALL compute_mm(OrtNodeComputeInfo *info, void *s, Ort
   OrtTensorTypeAndShapeInfo *t; size_t r = 0; int64_t d[16]; TRY(A->GetTensorTypeAndShape(v, &t)); OrtStatus *e = A->GetDimensionsCount(t, &r); if (!e && r >= 1 && r <= 16) e = A->GetDimensions(t, d, r); A->ReleaseTensorTypeAndShapeInfo(t); if (e) return e;
   if (r < 1 || r > 16 || d[r - 1] != p->k) return fail("wrong shape of a MatMul input", NULL);
   int64_t rows = 1; for (size_t i = 0; i + 1 < r; i++) rows *= d[i];
-  d[r - 1] = p->n; const void *x; void *y; TRY(A->KernelContext_GetOutput(c, 0, d, r, &o)); TRY(A->GetTensorData(v, &x)); TRY(A->GetTensorMutableData(o, &y));
-  return rows && g4mm_run(p->mm, x, (int)rows, y) ? fail("MatMul", g4p_error()) : NULL;
+  const void *x; float *y[MAXP]; TRY(A->GetTensorData(v, &x));
+  for (int i = 0; i < p->parts; i++) { d[r - 1] = p->pn[i]; TRY(A->KernelContext_GetOutput(c, (size_t)p->out[i], d, r, &o)); TRY(A->GetTensorMutableData(o, (void **)&y[i])); }
+  if (!rows) return NULL;
+  if (p->parts == 1) return g4mm_run(p->mm, x, (int)rows, y[0]) ? fail("MatMul", g4p_error()) : NULL;
+  float *all = malloc(sizeof *all * (size_t)rows * (size_t)p->n); if (!all) return fail("out of memory", NULL);
+  int bad = g4mm_run(p->mm, x, (int)rows, all); const float *q = all;
+  for (int64_t a = 0; a < rows && !bad; a++) for (int i = 0; i < p->parts; i++) { memcpy(y[i] + a * p->pn[i], q, sizeof *q * (size_t)p->pn[i]); q += p->pn[i]; }
+  free(all); return bad ? fail("MatMul", g4p_error()) : NULL;
 }
 
 // ---------------------------------------------------------------- the provider
@@ -72,27 +79,44 @@ no:
   return w;
 }
 #define MIN_SIZE 65536   // smaller matrices are not worth a call
-static OrtStatus *ORT_API_CALL capability(OrtEp *e, const OrtGraph *g, OrtEpGraphSupportInfo *info) {
-  const char *dir = ((provider *)e)->kernels; int left = 140 / ((provider *)e)->passes, big = 0, on = 0; size_t n = 0;
-   TRY(A->Graph_GetNumNodes(g, &n)); const OrtNode **v = calloc(n + 1, sizeof *v); if (!v) return fail("out of memory", NULL);
-  OrtStatus *s = A->Graph_GetNodes(g, v, n);
-  for (size_t i = 0; i < n && !s; i++) if (ours(v[i])) { OrtNodeFusionOptions o = { .ort_version_supported = ORT_API_VERSION }; s = E->EpGraphSupportInfo_AddNodesToFuse(info, &v[i], 1, &o); }
-    else if (dir[0]) {   // one process holds about 150 programs: take matrices until that is used up
-      int64_t a, b; int c; if (!matrix(v[i], &a, &b) || a * b < MIN_SIZE) continue;
-      big++; if (!(c = g4mm_fits(dir, (int)a, (int)b)) || c > left) continue;
-      OrtNodeFusionOptions o = { .ort_version_supported = ORT_API_VERSION, .drop_constant_initializers = true }; s = E->EpGraphSupportInfo_AddNodesToFuse(info, &v[i], 1, &o); left -= c; on++;
-    }
-  if (!s && dir[0] && big) fprintf(stderr, EP ": %d of %d big fixed matrices go to the NPU, all other steps of the model stay on the CPU\n", on, big);
-  free(v); return s;
+static const char *name_of(const OrtNode *nd, int output) {   // of the first input / output
+  const OrtValueInfo *v = NULL; const char *n = NULL; size_t c = 0; OrtStatus *s = output ? A->Node_GetNumOutputs(nd, &c) : A->Node_GetNumInputs(nd, &c); if (s) { A->ReleaseStatus(s); return NULL; }
+  const OrtValueInfo **a = calloc(c + 1, sizeof *a); if (!a) return NULL;
+  s = output ? A->Node_GetOutputs(nd, a, c) : A->Node_GetInputs(nd, a, c); v = c ? a[0] : NULL; free(a);
+  if (!s && v) s = A->GetValueInfoName(v, &n);
+  if (s) A->ReleaseStatus(s);
+  return n;
 }
-static OrtStatus *load(const provider *pr, const OrtGraph *g, prog *p) {
-  size_t n = 0; TRY(A->Graph_GetNumNodes(g, &n)); if (n != 1) return fail("expected one node", NULL);
-  const OrtNode *nd; TRY(A->Graph_GetNodes(g, &nd, 1)); const float *w = matrix(nd, &p->n, &p->k);
-  if (w) {   // ONNX keeps [k, n], the programs want [n, k]
-    float *t = malloc(sizeof *t * (size_t)p->n * (size_t)p->k); if (!t) return fail("out of memory", NULL);
-    for (int64_t a = 0; a < p->k; a++) for (int64_t b = 0; b < p->n; b++) t[b * p->k + a] = w[a * p->n + b];
-    p->mm = g4mm_new(pr->kernels, t, (int)p->n, (int)p->k, pr->passes); free(t); p->base.Compute = compute_mm; return p->mm ? NULL : fail("MatMul", g4p_error());
+static OrtStatus *ORT_API_CALL capability(OrtEp *e, const OrtGraph *g, OrtEpGraphSupportInfo *info) {
+  const char *dir = ((provider *)e)->kernels; int left = 140 / ((provider *)e)->passes, big = 0, on = 0; size_t n = 0; TRY(A->Graph_GetNumNodes(g, &n));
+  const OrtNode **v = calloc(n + 1, sizeof *v); char *done = calloc(n + 1, 1); if (!v || !done) { free(v); free(done); return fail("out of memory", NULL); }
+  OrtStatus *s = A->Graph_GetNodes(g, v, n);
+  for (size_t i = 0; i < n && !s; i++) {
+    if (ours(v[i])) { OrtNodeFusionOptions o = { .ort_version_supported = ORT_API_VERSION }; s = E->EpGraphSupportInfo_AddNodesToFuse(info, &v[i], 1, &o); continue; }
+    int64_t a, b, a2, b2; if (!dir[0] || done[i] || !matrix(v[i], &a, &b) || a * b < MIN_SIZE) continue;
+    const OrtNode *set[MAXP] = { v[i] }; int c = 1; const char *in = name_of(v[i], 0); big++; done[i] = 1;
+    for (size_t j = i + 1; j < n && c < MAXP && in; j++) {   // the others with the same input. None of them can depend on another one, so they may run as one step
+      const char *in2; if (!done[j] && matrix(v[j], &a2, &b2) && a2 * b2 >= MIN_SIZE && b2 == b && a + a2 <= 1 << 15 && (in2 = name_of(v[j], 0)) && !strcmp(in, in2)) { set[c++] = v[j]; done[j] = 1; a += a2; big++; }
+    }
+    int need = g4mm_fits(dir, (int)a, (int)b); if (!need || need > left) continue;   // one process holds about 150 programs: take matrices until that is used up
+    OrtNodeFusionOptions o = { .ort_version_supported = ORT_API_VERSION, .drop_constant_initializers = true }; s = E->EpGraphSupportInfo_AddNodesToFuse(info, set, (size_t)c, &o); left -= need; on += c;
   }
+  if (!s && dir[0] && big) fprintf(stderr, EP ": %d of %d big fixed matrices go to the NPU, all other steps of the model stay on the CPU\n", on, big);
+  free(v); free(done); return s;
+}
+static OrtStatus *load_mm(const provider *pr, const OrtNode *const *nd, int n, const OrtNode *fused, prog *p) {
+  const float *w[MAXP]; int64_t k; size_t no = 0; const OrtValueInfo *ov[MAXP]; p->n = 0; p->parts = n;
+  for (int i = 0; i < n; i++) { if (!(w[i] = matrix(nd[i], &p->pn[i], &k)) || (i && k != p->k)) return fail("unexpected MatMul", NULL); p->k = k; p->n += p->pn[i]; }
+  TRY(A->Node_GetNumOutputs(fused, &no)); if ((int)no != n) return fail("unexpected number of outputs", NULL);
+  TRY(A->Node_GetOutputs(fused, ov, no));
+  for (int i = 0; i < n; i++) { const char *a = name_of(nd[i], 1), *b; p->out[i] = -1; for (size_t j = 0; j < no; j++) { TRY(A->GetValueInfoName(ov[j], &b)); if (a && b && !strcmp(a, b)) p->out[i] = (int)j; } if (p->out[i] < 0) return fail("cannot match an output", a); }
+  float *t = malloc(sizeof *t * (size_t)p->n * (size_t)p->k), *q = t; if (!t) return fail("out of memory", NULL);   // ONNX keeps [k, n], the programs want [n, k]
+  for (int i = 0; i < n; q += p->pn[i] * p->k, i++) for (int64_t a = 0; a < p->k; a++) for (int64_t b = 0; b < p->pn[i]; b++) q[b * p->k + a] = w[i][a * p->pn[i] + b];
+  p->mm = g4mm_new(pr->kernels, t, (int)p->n, (int)p->k, pr->passes); free(t); p->base.Compute = compute_mm; return p->mm ? NULL : fail("MatMul", g4p_error());
+}
+static OrtStatus *load(const provider *pr, const OrtGraph *g, const OrtNode *fused, prog *p) {
+  size_t n = 0; TRY(A->Graph_GetNumNodes(g, &n)); if (n < 1 || n > MAXP) return fail("unexpected number of nodes", NULL);
+  const OrtNode *all[MAXP], *nd; TRY(A->Graph_GetNodes(g, all, n)); nd = all[0]; if (!ours(nd)) return load_mm(pr, all, (int)n, fused, p);
   int64_t embed = 1; size_t l = 0; TRY(attr(nd, "embed_mode", ORT_OP_ATTR_INT, &embed, sizeof embed, &l));   // 1 is the standard's default
   const OrtOpAttr *a = NULL; TRY(A->Node_GetAttributeByName(nd, "ep_cache_context", &a)); if (!a) return fail("the node has no ep_cache_context", NULL);
   size_t cap = 0; OrtStatus *s = A->ReadOpAttr(a, ORT_OP_ATTR_STRING, NULL, 0, &cap); if (s) A->ReleaseStatus(s);
@@ -110,11 +134,11 @@ static OrtStatus *load(const provider *pr, const OrtGraph *g, prog *p) {
 }
 static void ORT_API_CALL release_infos(OrtEp *e, OrtNodeComputeInfo **v, size_t n) { (void)e; for (size_t i = 0; i < n; i++) if (v[i]) { g4p_free(((prog *)v[i])->p); g4mm_free(((prog *)v[i])->mm); free(v[i]); } }
 static OrtStatus *ORT_API_CALL compile(OrtEp *e, const OrtGraph **g, const OrtNode **f, size_t n, OrtNodeComputeInfo **out, OrtNode **ctx) {
-  (void)f; (void)ctx;
+  (void)ctx;
   for (size_t i = 0; i < n; i++) {
     prog *p = calloc(1, sizeof *p); if (!p) return fail("out of memory", NULL);
     p->base = (OrtNodeComputeInfo){ .ort_version_supported = ORT_API_VERSION, .CreateState = state_new, .Compute = compute, .ReleaseState = state_free };
-    OrtStatus *s = load((provider *)e, g[i], p); if (s) { free(p); return s; }
+    OrtStatus *s = load((provider *)e, g[i], f[i], p); if (s) { free(p); return s; }
     out[i] = &p->base;
   }
   return NULL;

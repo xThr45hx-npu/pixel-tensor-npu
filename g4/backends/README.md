@@ -58,19 +58,28 @@ same way the llama.cpp backend does. Download the folder `g4npu_kernels16` from
 ```python
 so.add_provider_for_devices(npu, {"kernels": "/path/g4npu_kernels16", "bits": "8"})   # "4": half the NPU time, less exact
 ```
-Everything else in the model stays on ONNX Runtime's CPU provider, and the plug-in prints how many matrices went to the NPU. **This is for big matrices, as in language models.** The ready programs are 2,048 wide or more, so
-a small matrix wastes most of one. Pixel 9 Pro XL with root, short tests, ONNX Runtime's CPU provider with 4 threads:
+Everything else in the model stays on ONNX Runtime's CPU provider, and the plug-in prints how many matrices went to the NPU. Matrices that read the same input
+(query, key, value) go as one, and a matrix much smaller than the ready program is poured in several times, so that one call does more rows.
+
+One matrix, Pixel 9 Pro XL with root, short tests, against ONNX Runtime's CPU provider with 4 threads:
 
 | | CPU, f32 | NPU, 8 bit | NPU, 4 bit |
 |---|---|---|---|
 | 2048 x 7168, 1 row | 3.1 ms | 1.1 ms | 0.7 ms |
 | 2048 x 7168, 128 rows | 49 ms | 7.6 ms | 4.8 ms |
 | 2048 x 2048, 128 rows | 24 ms | 2.7 ms | 1.9 ms |
-| **all-MiniLM-L6-v2 (384 wide), 20 tokens** | **14 ms** | 61 ms | not measured |
 
-So a small model like MiniLM is right (0.9997 the same as on the CPU, 8 of 8 sentences) but **slower**. Error of one random matrix against plain math: about 1 %
-with 8 bit, 11 % with 4 bit (4 bit is meant for models trained for it). One process holds about 150 programs, a matrix up to 2048 x 7168 takes two with
-8 bit and one with 4; what does not fit stays on the CPU. `common/test_matmul.c` checks the math on your phone.
+A whole small model, all-MiniLM-L6-v2 (matrices 384 wide, 36 of 36 on the NPU), CPU and NPU in turns, median of 20 runs on battery:
+
+| | CPU | with the NPU, 8 bit |
+|---|---|---|
+| 20 tokens | **25 ms** | 30 ms |
+| 120 tokens | 113 ms | **81 ms** |
+| 320 tokens | 265 ms | **198 ms** |
+
+Its sentence vectors are 0.9997 the same as on the CPU, 8 of 8 sentences right. With 4 bit it is faster but only 0.95 the same: 4 bit is meant for models
+trained for it. Error of one random matrix against plain math: about 1 % with 8 bit, 9 to 11 % with 4 bit. One process holds about 150 programs. A matrix up
+to 2048 x 7168 takes two of them with 8 bit and one with 4; what does not fit stays on the CPU. `common/test_matmul.c` checks the math on your phone.
 
 **Without root** the programs run through Google's NPU service, whose client library only loads if `/system/lib64` comes before `/vendor/lib64` in
 `LD_LIBRARY_PATH`. With root none of that is needed.

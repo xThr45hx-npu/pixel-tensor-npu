@@ -1,5 +1,7 @@
 // g4_matmul.c — see g4_matmul.h. Weights: each row of W is rotated (block Hadamard with fixed signs, so that no single value sticks out), rounded to 4 bit
 // with a scale of its own and written where the ready program expects it. x gets the same rotation, y is multiplied by the scales. Same scheme as ggml/.
+// The ready programs are wide. A matrix that is much smaller is poured in several times along the diagonal: every copy then takes its own rows of x, so one
+// call does copies x 16 rows instead of 16.
 #include "g4_matmul.h"
 #include "g4_shared.h"
 #include <math.h>
@@ -57,14 +59,23 @@ static float round4(const float *w, int k, int8_t *q, int whole) {   // scale wi
 
 // ---------------------------------------------------------------- one matrix: a grid of programs, rows of W in steps of the program's N, columns in steps of its K
 #define DEPTH 4
+#define ROWS 64   // rows per run the choice of the program is made for
 typedef struct { int n0, k0, n, k; tpl *t; g4_model *m; float *scale; } tile;
-struct g4mm { int n, k, nt, rows, ks, kp; tile *t; g4_buf *in[DEPTH], *out[DEPTH]; g4_buf *vin, *vout; int64_t *seq; };   // ks column steps of kp; every tile has its own part of the output buffer
-static tpl *pick(int n, int k) {   // the smallest program that holds n x k, else the biggest one
-  tpl *b = NULL, *g = NULL; for (int i = 0; i < nt; i++) { tpl *t = &T[i]; if (t->n >= n && t->k >= k && (!b || (long)t->n * t->k < (long)b->n * b->k || ((long)t->n * t->k == (long)b->n * b->k && t->rows > b->rows))) b = t; if (t->rows > 1 && (!g || (long)t->n * t->k > (long)g->n * g->k)) g = t; }
+struct g4mm { int n, k, nt, rows, ks, kp, copies, kc; tile *t; g4_buf *in[DEPTH], *out[DEPTH]; g4_buf *vin, *vout; int64_t *seq; };   // ks column steps of kp; every tile has its own part of the output buffer; copies of the matrix, each with kc inputs of the program
+static int block(int k) { int b = 64; while (b < k) b *= 2; return b; }   // inputs one copy takes: a power of two, so that the rotation stays inside the copy
+static int fit(const tpl *t, int n, int k) { int a = t->n / n, b = t->k / (k <= t->k ? block(k) : k); return a < b ? a : b; }   // copies of an n x k matrix in one program
+static tpl *pick(int n, int k, int rows) {   // the program with the least work for this many rows; for a matrix too big for all of them the biggest one
+  tpl *b = NULL, *g = NULL; double bc = INFINITY;
+  for (int i = 0; i < nt; i++) {
+    tpl *t = &T[i]; if (t->rows > 1 && (!g || (long)t->n * t->k > (long)g->n * g->k)) g = t;
+    if (t->n < n || t->k < k) continue;
+    const int c = fit(t, n, k) > 1 ? fit(t, n, k) : 1; const double call = 0.15 + (double)t->n * t->k * 3.5e-8 + (double)t->n * t->k * t->rows * 2.5e-9, cost = call * ceil((double)rows / (c * t->rows));   // ms, measured roughly
+    if (cost < bc) { bc = cost; b = t; }
+  }
   return b ? b : g;
 }
 int g4mm_fits(const char *dir, int n, int k) {
-  g4p_lock(); int c = 0; if (manifest(dir) > 0) { int kp = 0; for (int i = 0; i < nt; i++) if (T[i].k >= k && (!kp || T[i].k < kp)) kp = T[i].k; if (!kp) kp = 2048; tpl *t = pick(n, kp < k ? kp : k); if (t) c = ((n + t->n - 1) / t->n) * ((k + t->k - 1) / t->k); } g4p_unlock(); return c;
+  g4p_lock(); int c = 0; if (manifest(dir) > 0) { int kp = 0; for (int i = 0; i < nt; i++) if (T[i].k >= k && (!kp || T[i].k < kp)) kp = T[i].k; if (!kp) kp = 2048; tpl *t = pick(n, kp < k ? kp : k, ROWS); if (t) c = ((n + t->n - 1) / t->n) * ((k + t->k - 1) / t->k); } g4p_unlock(); return c;
 }
 static void freemm(g4mm *m) {   // with the lock held
   g4_dev *d = g4p_device(); for (int i = 0; i < m->nt; i++) { if (m->t[i].m) g4_unload(d, m->t[i].m); free(m->t[i].scale); }
@@ -76,8 +87,8 @@ g4mm *g4mm_new(const char *dir, const float *w, int n, int k, int passes) {
   g4_dev *d = g4p_hold(); if (!d) return NULL;
   g4mm *m = calloc(1, sizeof *m); float *row = NULL; int8_t *q = NULL; uint8_t *img = NULL; if (!m) { g4p_drop(); g4p_unlock(); g4p_fail("out of memory"); return NULL; }
   passes = passes > 1 ? 2 : 1; if (manifest(dir) <= 0) goto fail;
-  tpl *t = pick(n, k); if (!t) { g4p_fail("no program for %d x %d", n, k); goto fail; }
-  m->n = n; m->k = k; m->rows = t->rows; m->kp = t->k; m->ks = (k + t->k - 1) / t->k; const int ns = (n + t->n - 1) / t->n; m->t = calloc((size_t)(ns * m->ks * passes), sizeof(tile)); if (!m->t) { g4p_fail("out of memory"); goto fail; }
+  tpl *t = pick(n, k, ROWS); if (!t) { g4p_fail("no program for %d x %d", n, k); goto fail; }
+  m->n = n; m->k = k; m->kp = t->k; m->copies = t->n >= n && t->k >= k && fit(t, n, k) > 1 ? fit(t, n, k) : 1; m->kc = m->copies > 1 ? block(k) : t->k; m->rows = t->rows * m->copies; m->ks = (k + t->k - 1) / t->k; const int ns = (n + t->n - 1) / t->n; m->t = calloc((size_t)(ns * m->ks * passes), sizeof(tile)); if (!m->t) { g4p_fail("out of memory"); goto fail; }
   if (ready(t) || need_signs(t->k)) goto fail;
   row = malloc(sizeof *row * (size_t)t->k); q = malloc((size_t)t->k); img = malloc(t->len); float *rest = passes > 1 ? malloc(sizeof *rest * (size_t)t->k * (size_t)t->n) : NULL;
   if (!row || !q || !img || (passes > 1 && !rest)) { free(rest); g4p_fail("out of memory"); goto fail; }
@@ -86,11 +97,15 @@ g4mm *g4mm_new(const char *dir, const float *w, int n, int k, int passes) {
     z->scale = calloc((size_t)t->n, sizeof(float)); if (!z->scale) { free(rest); g4p_fail("out of memory"); goto fail; }
     memcpy(img, t->img, t->len); uint8_t *P = img + t->po; memset(P, 0x88, t->ps);
     for (int r = 0; r < z->n; r++) {
-      if (p) memcpy(row, rest + (size_t)r * (size_t)t->k, sizeof *row * (size_t)t->k);
-      else { memset(row, 0, sizeof *row * (size_t)t->k); memcpy(row, w + (size_t)(z->n0 + r) * (size_t)k + z->k0, sizeof *row * (size_t)z->k); rotate(row, t->k); }
-      const float s = z->scale[r] = round4(row, t->k, q, passes > 1 && !p); const uint32_t *off = t->off + (size_t)t->cls[r] * (size_t)t->k;
-      if (rest && !p) for (int i = 0; i < t->k; i++) rest[(size_t)r * (size_t)t->k + (size_t)i] = row[i] - s * (float)q[i];
-      for (int i = 0; i < t->k; i++) { const uint32_t e = t->base[r] + off[i]; const uint8_t u = (uint8_t)(q[i] + 8); P[e >> 1] = e & 1 ? (uint8_t)((P[e >> 1] & 0x0f) | u << 4) : (uint8_t)((P[e >> 1] & 0xf0) | u); }
+      const int kc = m->kc;   // with copies only this many inputs belong to a row
+      if (p) memcpy(row, rest + (size_t)r * (size_t)t->k, sizeof *row * (size_t)kc);
+      else { memset(row, 0, sizeof *row * (size_t)kc); memcpy(row, w + (size_t)(z->n0 + r) * (size_t)k + z->k0, sizeof *row * (size_t)z->k); rotate(row, kc); }
+      const float s = z->scale[r] = round4(row, kc, q, passes > 1 && !p);
+      if (rest && !p) for (int i = 0; i < kc; i++) rest[(size_t)r * (size_t)t->k + (size_t)i] = row[i] - s * (float)q[i];
+      for (int c2 = 0; c2 < m->copies; c2++) {
+        const int rr = c2 * n + r; const uint32_t *off = t->off + (size_t)t->cls[rr] * (size_t)t->k + (size_t)c2 * (size_t)kc;
+        for (int i = 0; i < kc; i++) { const uint32_t e = t->base[rr] + off[i]; const uint8_t u = (uint8_t)(q[i] + 8); P[e >> 1] = e & 1 ? (uint8_t)((P[e >> 1] & 0x0f) | u << 4) : (uint8_t)((P[e >> 1] & 0xf0) | u); }
+      }
     }
     if (!(z->m = g4_load(d, img, t->len))) { free(rest); g4p_fail("%s", g4_last_error(d)); goto fail; }
   }
@@ -113,11 +128,14 @@ int g4mm_run(g4mm *m, const float *x, int rows, float *y) {
       const int r0 = old * R, nr = rows - r0 < R ? rows - r0 : R; for (int i = 0; i < m->nt && !rc; i++) if (g4_wait(d, m->seq[s * m->nt + i])) rc = g4p_fail("%s", g4_last_error(d));
       if (rc) break;
       g4_invalidate(m->out[s]);
-      for (int i = 0; i < m->nt; i++) { const tile *z = &m->t[i]; const float *o = (const float *)m->out[s]->host + (size_t)i * (size_t)t->n * (size_t)R; for (int r = 0; r < nr; r++) { float *yy = y + (size_t)(r0 + r) * (size_t)m->n + z->n0; const float *oo = o + (size_t)r * (size_t)t->n; for (int j = 0; j < z->n; j++) yy[j] += z->scale[j] * oo[j]; } }
+      for (int i = 0; i < m->nt; i++) { const tile *z = &m->t[i]; const float *o = (const float *)m->out[s]->host + (size_t)i * (size_t)t->n * (size_t)t->rows; for (int r = 0; r < nr; r++) { float *yy = y + (size_t)(r0 + r) * (size_t)m->n + z->n0; const float *oo = o + (size_t)(r / m->copies) * (size_t)t->n + (size_t)(r % m->copies) * (size_t)m->n; for (int j = 0; j < z->n; j++) yy[j] += z->scale[j] * oo[j]; } }
     }
     if (c * R >= rows) continue;
     const int r0 = c * R, nr = rows - r0 < R ? rows - r0 : R; float *in = m->in[s]->host;
-    for (int kc = 0; kc < m->ks; kc++) for (int r = 0; r < R; r++) {
+    if (m->copies > 1) for (int r = 0; r < R; r++) {   // row r: copy r % copies of the program's row r / copies
+      float *v = in + (size_t)(r / m->copies) * (size_t)t->k + (size_t)(r % m->copies) * (size_t)m->kc; memset(v, 0, sizeof *v * (size_t)m->kc);
+      if (r < nr) { memcpy(v, x + (size_t)(r0 + r) * (size_t)m->k, sizeof *v * (size_t)m->k); rotate(v, m->kc); }
+    } else for (int kc = 0; kc < m->ks; kc++) for (int r = 0; r < R; r++) {
       float *v = in + ((size_t)kc * (size_t)R + (size_t)r) * (size_t)t->k; const int k0 = kc * t->k, kn = m->k - k0 < t->k ? m->k - k0 : t->k;
       memset(v, 0, sizeof *v * (size_t)t->k); if (r < nr) { memcpy(v, x + (size_t)(r0 + r) * (size_t)m->k + k0, sizeof *v * (size_t)kn); rotate(v, t->k); }
     }
