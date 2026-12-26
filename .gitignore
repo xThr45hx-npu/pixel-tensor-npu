@@ -23,3 +23,7 @@ tools/udmabuf_cost
 models/bonsai27/bonsai_npu
 models/bonsai27/bnv_enc
 models/bonsai27/guard
+g4/backends/onnxruntime/run_onnx
+g4/backends/mnn/run_mnn
+g4/backends/executorch/run_pte
+g4/tools/g4run

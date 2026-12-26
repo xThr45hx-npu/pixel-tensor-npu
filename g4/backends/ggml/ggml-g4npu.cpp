@@ -24,8 +24,8 @@
 // Clocks: the G4's DRAM controller (devfreq_mif, interactive governor) follows CPU load and ignores NPU traffic (idles at
 // 421-546 MHz), and while the phone dozes the NPU clock (devfreq rio, powersave governor) sits at 226 MHz: together 2.5-6x
 // slower per call. While the NPU is in use the backend raises both floors (G4NPU_MIF kHz, default 3744000; G4NPU_TPU_HZ,
-// default 1119000000; 0 = leave alone) and restores them after G4NPU_IDLE_MS (500) of no NPU work. Pair with the libnpu_g4
-// wake-lock levels G4_WL_TPU=6 G4_WL_MEM=6 (measured best).
+// default 1119000000; 0 = leave alone) and restores them after G4NPU_IDLE_MS (500) of no NPU work. libnpu_g4
+// itself asks for the top levels while programs run (since 2026-12-25; G4_WL_TPU / G4_WL_MEM would hold them while idle too).
 // Env: G4NPU_KERNELS (dir with manifest.txt), G4NPU_W=i4|bf16, G4NPU_HR=0|1, G4NPU_DISABLE=1, G4NPU_VERBOSE=1,
 // G4NPU_MAX_M, G4NPU_KEEP_SRC=1, G4NPU_MIF, G4NPU_TPU_HZ, G4NPU_IDLE_MS, G4NPU_EXPERTS=rot, G4NPU_EXPERT_CLIENTS (NPU clients for the fused experts, default 4; 0: share the main one), G4NPU_MAX_VIEWS, G4NPU_STATS_FROM, G4NPU_ASYNC (3: queue independent calls; bit 0 MUL_MAT groups, bit 1 MoE), G4NPU_PREPACK (1), G4NPU_PIN (core for the NPU driver thread; default the fastest, -1 off), G4NPU_CPU_THREADS_BATCH (1: extra threads only spun in barriers — 781-token prompt 96 -> 142 tok/s with 1), G4NPU_UCLAMP (512: uclamp.min of the driver thread, 0 off), G4NPU_ATTN (1 when attn programs are in the manifest; needs a non-turbo KV cache), G4NPU_ATTN_CHECK (1: recompute every NPU attention on the CPU and report cos). Needs root (/dev/edgetpu, devfreq). Run llama.cpp with --no-repack.
 #include "ggml-g4npu.h"

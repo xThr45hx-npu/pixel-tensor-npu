@@ -119,7 +119,7 @@ out/g4run -n 10 model.dgc0                  # without root; as root: su 0 -c 'ou
 out/g4desc parse model.dgc0                 # no device needed
 backends/ggml/wire_g4npu.sh <llama.cpp>     # then cmake -DGGML_G4NPU=ON; patch -p1 < backends/ggml/llama-kv-restore-hook.patch
 ```
-Backend env: `G4NPU_KERNELS=<dir with manifest.txt>` (kernels: see "Not included"), `G4NPU_EXPERTS=rot`, `G4_WL_TPU=6 G4_WL_MEM=6`, `-fa on`,
+Backend env: `G4NPU_KERNELS=<dir with manifest.txt>` (kernels: see "Not included"), `G4NPU_EXPERTS=rot`, `-fa on`,
 `--cache-ram` works with the hook patch (full list at the top of `ggml-g4npu.cpp`). On stock Android it runs with or without root (see "Without root").
 
 ## Not included

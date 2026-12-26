@@ -151,6 +151,9 @@ LiteRT-LM, so they don't need this runtime. The Pixel 8 and Pixel 10 files still
   stock Android. With the earlier int4 + Hadamard file it was already faster than Google's own stack on the same phone: 19.4 tok/s decode and
   626 tok/s prefill (21.2–21.6 / 625–640 on mainline Linux) vs 16.35 / 539 for Google's LiteRT-LM
   v0.17 CLI.
+- **ONNX Runtime, MNN and ExecuTorch on the Tensor G4** (`g4/backends`): plug-ins that run a finished NPU program inside the runtime your app
+  already uses, without LiteRT and without root. The three give the same bytes as `libnpu_g4` alone. Also from Python: see
+  [`g4/backends/README.md`](g4/backends/README.md).
 - **Qwen3.5 2B chat on the Tensor G4** (`models/qwen35_g4`): the linear-attention model, fully on the NPU, with the scripts that compile it
   with Google's Tensor SDK; 13.9 tok/s on mainline Linux.
 - **EmbeddingGemma-300M** straight from its DGC0 program (`models/embeddinggemma`): output bit-identical to LiteRT,

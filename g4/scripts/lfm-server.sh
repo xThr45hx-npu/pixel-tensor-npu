@@ -22,7 +22,7 @@ case "$1" in
       setsid env -u LD_PRELOAD LD_LIBRARY_PATH=$D/bin ./llama-server -m $D/LFM2.5-8B-A1B-Q4_0.gguf $COMMON -ctk turbo3 -ctv turbo3 --cache-ram 512 -t 4 -tb 4 "$@" > $LOG 2>&1 < /dev/null &
     else
       cd $D/bin-bf16 || exit 1
-      setsid env -u LD_PRELOAD LD_LIBRARY_PATH=$D/bin-bf16 G4NPU_KERNELS=$D/g4npu_kernels16 G4NPU_EXPERTS=rot G4_WL_TPU=6 G4_WL_MEM=6 \
+      setsid env -u LD_PRELOAD LD_LIBRARY_PATH=$D/bin-bf16 G4NPU_KERNELS=$D/g4npu_kernels16 G4NPU_EXPERTS=rot \
         ./llama-server -m $D/LFM2.5-8B-A1B-g4npu-thinkswitch3.gguf $COMMON -ctk q8_0 -ctv q8_0 --cache-ram 512 -t 1 -tb 4 --poll 0 "$@" > $LOG 2>&1 < /dev/null &
       # q8_0: the NPU attention needs an unrotated cache (turbo KV rotates q/k/v in the graph); llama's copy only serves CPU
       # fallbacks. RAM prompt-cache / slot restores write KV cells outside the graph: llama_kv_cache::state_read_data calls
