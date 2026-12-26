@@ -273,9 +273,9 @@ static int t_graph(g4_dev *d, g4_model *m, struct t_cont *c, const char *fn) {  
   for (int i = 0; i < I->nin && !e; i++) e = thrGraphAddEdge(t->g, en[i], 1) || thrGraphConnectNodeInput(t->g, "n", en[i]) || thrGraphSetInputEdge(t->g, en[i]);
   for (int i = G4_MAX_IO; i < G4_MAX_IO + I->nout && !e; i++) e = thrGraphAddEdge(t->g, en[i], 1) || thrGraphConnectNodeOutput(t->g, "n", en[i]) || thrGraphSetOutputEdge(t->g, en[i]);
   if (t_bad(d, e, "graph setup") || t_bad(d, thrGraphAssignSq(t->g, "n", c->sq, fn), "thrGraphAssignSq")) return -1;
-  const char *ps = getenv("G4_PSTATE"), *ms = getenv("G4_WL_MEM"); char b[8];   // the power levels of the direct path, per graph here
-  snprintf(b, sizeof b, "%d", ps ? atoi(ps) : G4_DEF_PSTATE); int na = thrGraphAnnotateGraph(t->g, "edgetpu_device_power_state", b);
-  snprintf(b, sizeof b, "%d", ms ? atoi(ms) : G4_DEF_WL_MEM); na |= thrGraphAnnotateGraph(t->g, "edgetpu_memory_power_state", b) << 8;
+  char b[8]; if (!lv.init) levels();                            // the levels of a run, per graph here: the service lets go of them after it
+  snprintf(b, sizeof b, "%d", lv.ps); int na = thrGraphAnnotateGraph(t->g, "edgetpu_device_power_state", b);
+  snprintf(b, sizeof b, "%d", lv.ms); na |= thrGraphAnnotateGraph(t->g, "edgetpu_memory_power_state", b) << 8;
   static int said; if (na && !said++) fprintf(stderr, "libnpu_g4: the service refused the power setting (%d, %d): the NPU may run slower\n", na & 255, na >> 8);
   if (!t_context(d, t)) return -1;                              // the first context now: the service reads the container here
   t->c = c; c->refs++; m->next = d->models; d->models = m; t_count++; return 0;

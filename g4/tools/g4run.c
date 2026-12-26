@@ -40,16 +40,16 @@ int main(int argc, char **argv) {
       for (int i = 0; i < I->nin; i++) { RI[k][i] = g4_alloc(d, I->in[i].size); float *p = RI[k][i]->host; for (size_t e = 0; e < I->in[i].size / 4; e++) p[e] = 0.1f; g4_flush(RI[k][i]); }
       for (int i = 0; i < I->nout; i++) RO[k][i] = g4_alloc(d, I->out[i].size);
     }
-    unsigned long long c0 = tpu(); double t0r = g4_now_ms(), best = 1e9; int bad = 0;
+    g4_clock_start(); unsigned long long c0 = tpu(); double t0r = g4_now_ms(), best = 1e9; int bad = 0;
     for (int it = 0; it < iters && ok && !bad; it++) {
       double tr = g4_now_ms();
       for (int k = 0; k < nm && !bad; k++) bad = g4_run(d, M[k], RI[k], RO[k]);
       tr = g4_now_ms() - tr; if (tr < best) best = tr;
     }
-    double tot = g4_now_ms() - t0r; unsigned long long c1 = tpu();
+    double tot = g4_now_ms() - t0r; unsigned long long c1 = tpu(); const char *ck = g4_clock_stop();
     if (bad) printf("RR FAIL: %s\n", g4_last_error(d));
-    else printf("round-robin %d models x %d rounds: %.3f ms/round avg (best %.3f), %.3f ms/call avg, TPU cycles %llu\n", nm, iters, tot / iters, best,
-                tot / iters / nm, c1 - c0);
+    else printf("round-robin %d models x %d rounds: %.3f ms/round avg (best %.3f), %.3f ms/call avg, TPU cycles %llu, %s\n", nm, iters, tot / iters, best,
+                tot / iters / nm, c1 - c0, ck);
     for (int k = 0; k < nm; k++) if (M[k]) g4_unload(d, M[k]);
     g4_close(d); return bad ? 5 : 0;
   }
@@ -84,15 +84,15 @@ int main(int argc, char **argv) {
       for (int i = 0; i < I->nout; i++) g4_buf_free(d, out[i]);
       continue;
     }
-    unsigned long long c0 = tpu(); double best = 1e9, sum = 0; int bad = 0;
+    g4_clock_start(); unsigned long long c0 = tpu(); double best = 1e9, sum = 0; int bad = 0;
     for (int it = 0; it < iters && !bad; it++) {
       double t = g4_now_ms(); bad = g4_run(d, M[k], in, out); t = g4_now_ms() - t; sum += t; if (t < best) best = t;
     }
-    unsigned long long c1 = tpu();
+    unsigned long long c1 = tpu(); const char *ck = g4_clock_stop();
     char bn[256]; snprintf(bn, sizeof bn, "%s", argv[optind + k]); char *b = basename(bn); char *dot = strrchr(b, '.'); if (dot) *dot = 0;
     if (bad) { printf("RUN FAIL %s: %s\n", b, g4_last_error(d)); rc = 5; }
     else {
-      printf("run  %-40s %d iters  best %.3f ms  avg %.3f ms  TPU cycles %llu  retval 0x%llx\n", b, iters, best, sum / iters, c1 - c0,
+      printf("run  %-40s %d iters  best %.3f ms  avg %.3f ms  TPU cycles %llu  %s  retval 0x%llx\n", b, iters, best, sum / iters, c1 - c0, ck,
              (unsigned long long)g4_last_retval(d));
       for (int i = 0; i < I->nout; i++) {
         g4_invalidate(out[i]); char fn[512]; snprintf(fn, sizeof fn, "%s/r_%s_%d.bin", od, b, i);

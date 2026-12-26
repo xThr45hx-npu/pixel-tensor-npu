@@ -13,7 +13,7 @@ int main(int argc, char **argv) {
   int n = 32, c; while ((c = getopt(argc, argv, "n:")) != -1) if (c == 'n') n = atoi(optarg);
   if (optind >= argc) { fprintf(stderr, "usage: %s [-n calls] model.dgc0 [view_base.dgc0]\n", argv[0]); return 1; }
   if (n > 60) n = 60;
-  g4_dev *d = g4_open(); if (!d) return 2;
+  g4_dev *d = g4_open(); if (!d) return 2; g4_clock_start();
   g4_model *m = g4_load_file(d, argv[optind]); if (!m) { printf("load: %s\n", g4_last_error(d)); return 3; }
   const g4_info *I = g4_model_info(m);
   g4_buf *in = g4_alloc(d, I->in[0].size), *out[60]; fill(in, I->in[0].size, 3);
@@ -65,5 +65,5 @@ int main(int argc, char **argv) {
     printf("views %s: %d x (load+run+unload)  sync %.3f ms each  queued %.3f ms each  (%.2fx)  outputs %s\n", argv[optind + 1], NV, bs / NV, ba / NV,
            bs / ba, vb ? "DIFFER" : "identical");
   }
-  g4_close(d); return 0;
+  printf("%s\n", g4_clock_stop()); g4_close(d); return 0;
 }

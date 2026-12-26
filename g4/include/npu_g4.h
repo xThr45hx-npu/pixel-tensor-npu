@@ -28,6 +28,11 @@ void g4_main_env(char **argv);
 int g4_no_root(const g4_dev *d);              // 1: this client goes through the service (its second and later clients are helper processes)
 g4_dev *g4_open(void);                         // client + cluster scratch + wake lock (VII seq 0..2)
 void g4_close(g4_dev *d);
+// Speed: runs get the top NPU and memory clock, which go down again after G4_IDLE_MS (500) without one. Slower and cooler: G4_PSTATE=3.
+// For benchmarks: the average NPU clock between the two calls as text, e.g. "NPU at 1119 of 1119 MHz". Print it next to every speed.
+void g4_clock_start(void);
+const char *g4_clock_stop(void);
+int g4_clock_mhz(void);                        // the clock right now; 0: NPU off, -1: not readable (stock Android without root)
 uint32_t g4_fw_version(g4_dev *d, int i);      // _IOR 0x1b words (G4 2026-11: 1 0 2 3); 0 with the accel driver
 
 // ---- buffers (dma-heap "system", mapped to the NPU)

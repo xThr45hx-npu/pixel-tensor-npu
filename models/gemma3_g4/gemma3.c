@@ -252,9 +252,9 @@ int main(int argc, char **argv) {
   emb_q = E.data; emb_s = E.scale; vocab = E.shape[0];
   madvise((void *)E.data, E.size, MADV_WILLNEED);
 
-  // The top power levels, as Google's Gemma runtime asks for: at libnpu_g4's defaults, {3, 1} and 3, the firmware asks
-  // for less bandwidth and decode runs at a quarter of the speed. Raised together; the environment still overrides.
+#ifndef __ANDROID__   // the top power levels, held until the end. On Android the library asks for them itself, only while it works
   setenv("G4_WL_TPU", "6", 0); setenv("G4_WL_MEM", "6", 0); setenv("G4_PSTATE", "6", 0);
+#endif
   if (!(D = g4_open())) { fprintf(stderr, "open TPU failed\n"); return 1; }
   if (load_programs(f, st.st_size)) return 1;
   if (!P[0].m || !P[1].m || !P[1].io[LOGITS]) { fprintf(stderr, "bundle lacks prefill/decode\n"); return 1; }
@@ -276,7 +276,7 @@ int main(int argc, char **argv) {
     int k = spm_encode(sp, text, (int)strlen(text), tok + n, CTX - n);
     if (pos + n + k >= CTX) { fprintf(stderr, "context full\n"); break; }
     n += k;
-    double ts = g4_now_ms(), tf = 0; t_pre = t_dec = t_tpu = 0; n_pre = n_dec = 0;
+    double ts = g4_now_ms(), tf = 0; t_pre = t_dec = t_tpu = 0; n_pre = n_dec = 0; if (verbose) g4_clock_start();
     const float *lg = feed(tok, n, &pos); if (!lg) return 1;
     int out = 0; pending = -1;
     for (; out < max_new; out++) {
@@ -289,8 +289,8 @@ int main(int argc, char **argv) {
     }
     fputc('\n', stdout); fflush(stdout);
     if (verbose)
-      fprintf(stderr, "[prompt %d tok, first token %.0f ms (%.1f tok/s prefill) | %d tok, %.2f tok/s decode | ctx %d | TPU %.0f ms]\n", n, tf,
-              n_pre ? n_pre * 1000.0 / t_pre : 0, out, n_dec ? n_dec * 1000.0 / t_dec : 0, pos, t_tpu);
+      fprintf(stderr, "[prompt %d tok, first token %.0f ms (%.1f tok/s prefill) | %d tok, %.2f tok/s decode | ctx %d | TPU %.0f ms | %s]\n", n, tf,
+              n_pre ? n_pre * 1000.0 / t_pre : 0, out, n_dec ? n_dec * 1000.0 / t_dec : 0, pos, t_tpu, g4_clock_stop());
   }
   g4_close(D); spm_free(sp);
   return 0;

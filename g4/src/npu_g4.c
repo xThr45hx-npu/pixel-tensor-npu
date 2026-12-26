@@ -23,16 +23,26 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <unistd.h>
 
-// Power defaults: the vendor library's, {3, 1} and 3. G4_WL_TPU, G4_WL_MEM and G4_PSTATE override. Google's Gemma
-// runtime asks for the top levels, 6: below them the firmware asks for less interconnect and memory bandwidth and Gemma 3
-// 1B decodes 4x slower (4.75 vs 19.4 tok/s on stock Android), so models/gemma3_g4 sets all three to 6. A {6, 6}
-// wakelock with power state 3 has stalled the firmware, so raise them together.
+// Speed: full while programs run, low when idle. Every run asks for the top NPU and memory level (6), which ends with the run.
+// The wake lock taken by g4_open stays at the vendor library's low level {3, 1}; while there is work a second client holds
+// {6, 6} (see "full speed while there is work" below), because small calls in a row otherwise wait for the clocks each time.
+// G4_PSTATE=3 is the vendor library's setting (226 MHz instead of 1119 on a Pixel 9, 5x slower, cooler). G4_WL_TPU / G4_WL_MEM
+// set a fixed wake lock instead, held until g4_close, idle or not. Never {6, 6} with power state 3: that has stalled the firmware.
 #define G4_DEF_WL_TPU 3
 #define G4_DEF_WL_MEM 1
-#define G4_DEF_PSTATE 3
+#define G4_DEF_PSTATE 6
+static struct { int init, ps, ms, wt, wm, fixed; } lv;     // power state and memory state of a run, wake lock {tpu, memory}, lock set by the user
+static void levels(void) {
+  const char *p = getenv("G4_PSTATE"), *t = getenv("G4_WL_TPU"), *m = getenv("G4_WL_MEM");
+  lv.ps = p && *p ? atoi(p) : G4_DEF_PSTATE; lv.ms = m && *m ? atoi(m) : lv.ps == 6 ? 6 : G4_DEF_WL_MEM;
+  lv.wt = t && *t ? atoi(t) : G4_DEF_WL_TPU; lv.wm = m && *m ? atoi(m) : G4_DEF_WL_MEM; lv.fixed = t || m; lv.init = 1;
+}
 
 // =====================================================================================================================
 // FlatBuffer builder (back to front)
@@ -129,16 +139,13 @@ size_t g4_desc_scratch(uint8_t *out, size_t cap, uint64_t va, uint64_t size) {
   uint32_t s = fb_start(b); fb_add_off(b, 0, v); uint32_t t = fb_end(b, s);
   size_t n = fb_finish(b, root_table(b, e, 5, t), out, cap); return n;
 }
-size_t g4_desc_wake(uint8_t *out, size_t cap) {
+static size_t desc_wake(uint8_t *out, size_t cap, int wt, int wm) {   // {tpu, memory} wake-lock power levels
   fbb *b = fb_new();
   uint32_t e = fb_vec_empty(b);
-  // {tpu, memory} wake-lock power levels; vendor default {3, 1}. G4_WL_TPU / G4_WL_MEM override (the G6 analog, 6/6, removed the
-  // per-request clock ramp and the memory-clock starvation there).
-  const char *et = getenv("G4_WL_TPU"), *em = getenv("G4_WL_MEM");
-  uint16_t wt = et ? (uint16_t)atoi(et) : G4_DEF_WL_TPU, wm = em ? (uint16_t)atoi(em) : G4_DEF_WL_MEM;
-  uint32_t s = fb_start(b); fb_add_u16(b, 1, wm); fb_add_u16(b, 0, wt); uint32_t t = fb_end(b, s);
+  uint32_t s = fb_start(b); fb_add_u16(b, 1, (uint16_t)wm); fb_add_u16(b, 0, (uint16_t)wt); uint32_t t = fb_end(b, s);
   size_t n = fb_finish(b, root_table(b, e, 6, t), out, cap); return n;
 }
+size_t g4_desc_wake(uint8_t *out, size_t cap) { if (!lv.init) levels(); return desc_wake(out, cap, lv.wt, lv.wm); }
 // nested "external buffers" FlatBuffer: R{ f0: [X{ f0: [Seg{f1 index, f2 {va,size}}] }] (or empty), f1: [] }
 static size_t inner_fb(uint8_t *out, size_t cap, const g4_segva *seg, int nseg, int with_x) {
   fbb *b = fb_new();
@@ -184,8 +191,9 @@ size_t g4_desc_exec(uint8_t *out, size_t cap, uint64_t token, const g4_iova *in,
   uint32_t s = fb_start(b);
   fb_add_u64(b, 3, 2); fb_add_u64(b, 2, token);
   fb_add_off(b, 12, e2); fb_add_u32(b, 11, 0xffffffffu); fb_add_off(b, 10, nv); fb_add_off(b, 1, ov); fb_add_off(b, 0, iv);
-  // field 8 is the power state the graph runs at (G4_PSTATE overrides); Google's Gemma runtime asks for 6, the top one
-  fb_add_u16(b, 9, 1); fb_add_u16(b, 8, getenv("G4_PSTATE") ? (uint16_t)atoi(getenv("G4_PSTATE")) : G4_DEF_PSTATE);
+  // field 8 is the power state the graph runs at (6 = top, as Google's Gemma runtime asks for), field 9 the memory's
+  if (!lv.init) levels();
+  fb_add_u16(b, 9, (uint16_t)lv.ms); fb_add_u16(b, 8, (uint16_t)lv.ps);
   uint32_t t = fb_end(b, s);
   size_t n = fb_finish(b, root_table(b, e, 1, t), out, cap); return n;
 }
@@ -344,6 +352,7 @@ struct g4_dev {
   uint64_t r_job[G4_RESP];                                // accel: the kernel's job ID for each seq
   uint64_t inflight[G4_RING]; int ninfl; long n_busy;     // submitted, not yet waited; EBUSY retries
   struct t_dev *t; g4_model *models;                     // Tachyon: the service client; the loaded programs
+  int pw;                                                // runs of this client keep the speed up (pw_touch)
   char err[256];
 };
 struct g4_model { g4_info info; g4_buf dgc, desc, scr[G4_MAX_SEG]; uint64_t token; int view; struct t_model *t; uint64_t rid; g4_model *next; };   // view: dgc/desc/scr alias another model / the device
@@ -614,7 +623,9 @@ void g4_main_env(char **argv) {
   (void)argv;
 #endif
 }
-g4_dev *g4_open(void) {
+static void pw_user(g4_dev *d), pw_touch(const g4_dev *d), pw_leave(g4_dev *d);
+static void dev_close(g4_dev *d);
+static g4_dev *dev_open(int wt, int wm) {
   g4_dev *d = calloc(1, sizeof *d); if (!d) return NULL;
   d->fd = d->efd0 = d->efd1 = -1; d->scratch[0].fd = d->scratch[1].fd = d->desc.fd = -1; for (int i = 0; i < G4_RING; i++) d->ring[i].fd = -1;
   const char *to = getenv("G4_TIMEOUT_MS"); d->timeout_ms = to ? atoi(to) : 5000;
@@ -626,14 +637,77 @@ g4_dev *g4_open(void) {
     if (!(n = g4_desc_scratch(t, sizeof t, d->scratch[i].va, d->scratch[i].len))) goto fail;
     put(&d->desc, t, n); if (vii(d, &d->desc, n, 11, 0, (uint8_t)(1u << i), 0, 0)) goto fail;
   }
-  if (!(n = g4_desc_wake(t, sizeof t))) goto fail;
+  if (!(n = desc_wake(t, sizeof t, wt, wm))) goto fail;
   put(&d->desc, t, n); if (vii(d, &d->desc, n, 10, 2, 0x01, 0, 0)) goto fail;
   return d;
 fail:
   fprintf(stderr, "libnpu_g4: g4_open failed: %s\n", d->err);
-  g4_close(d); return NULL;
+  dev_close(d); return NULL;
 }
-void g4_close(g4_dev *d) {
+g4_dev *g4_open(void) { levels(); g4_dev *d = dev_open(lv.wt, lv.wm); if (d) pw_user(d); return d; }
+void g4_close(g4_dev *d) { if (!d) return; pw_leave(d); dev_close(d); }
+
+// ---- full speed while there is work. A client's wake lock can be raised but not lowered again, so the lock at the top level is
+// held by a second client: opened when runs start, closed after G4_IDLE_MS (500) without one. One per process. Android's vendor
+// driver only: the service sets the speed per program itself.
+#ifdef __ANDROID__
+static struct { pthread_mutex_t mu; pthread_cond_t cv; pthread_t th; int users, stop, idle_ms; atomic_int up; _Atomic double last; } pw =
+  { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+static void *pw_main(void *a) {
+  (void)a; pthread_mutex_lock(&pw.mu);
+  while (!pw.stop) {
+    if (!atomic_load(&pw.up)) { pthread_cond_wait(&pw.cv, &pw.mu); continue; }
+    pthread_mutex_unlock(&pw.mu); g4_dev *h = dev_open(6, 6); pthread_mutex_lock(&pw.mu);
+    for (double left; !pw.stop && (left = pw.idle_ms - (g4_now_ms() - atomic_load(&pw.last))) > 0;) {
+      struct timespec t; clock_gettime(CLOCK_REALTIME, &t); long ns = t.tv_nsec + (long)(fmod(left, 1000) * 1e6) + 1000000;
+      t.tv_sec += (time_t)(left / 1000) + ns / 1000000000; t.tv_nsec = ns % 1000000000; pthread_cond_timedwait(&pw.cv, &pw.mu, &t);
+    }
+    atomic_store(&pw.up, 0); pthread_mutex_unlock(&pw.mu);
+    dev_close(h); dev_close(dev_open(G4_DEF_WL_TPU, G4_DEF_WL_MEM));   // the clocks only go down when some client asks for a lower lock
+    pthread_mutex_lock(&pw.mu);
+  }
+  pthread_mutex_unlock(&pw.mu); return NULL;
+}
+static void pw_user(g4_dev *d) {
+  if (d->tr != &vendor_transport || lv.fixed || lv.ps != 6) return;
+  const char *e = getenv("G4_IDLE_MS"); pthread_mutex_lock(&pw.mu); pw.idle_ms = e && *e ? atoi(e) : 500;
+  if (!pw.users) { pw.stop = 0; atomic_store(&pw.up, 0); if (pthread_create(&pw.th, NULL, pw_main, NULL)) { pthread_mutex_unlock(&pw.mu); return; } }
+  pw.users++; d->pw = 1; pthread_mutex_unlock(&pw.mu);
+}
+static void pw_touch(const g4_dev *d) {   // a run starts or ends
+  if (!d->pw) return;
+  atomic_store_explicit(&pw.last, g4_now_ms(), memory_order_relaxed);
+  if (!atomic_load_explicit(&pw.up, memory_order_relaxed)) { pthread_mutex_lock(&pw.mu); atomic_store(&pw.up, 1); pthread_cond_signal(&pw.cv); pthread_mutex_unlock(&pw.mu); }
+}
+static void pw_leave(g4_dev *d) {
+  if (!d->pw) return;
+  d->pw = 0; pthread_mutex_lock(&pw.mu); int last = --pw.users == 0; if (last) { pw.stop = 1; pthread_cond_signal(&pw.cv); } pthread_mutex_unlock(&pw.mu);
+  if (last) pthread_join(pw.th, NULL);
+}
+// ---- the clock, for benchmarks: average over the time between start and stop, NPU off not counted
+static struct { pthread_t th; atomic_int on; double sum; long n, max; } ck;
+static long ck_read(const char *f) { char p[96]; snprintf(p, sizeof p, "/sys/class/devfreq/1a000000.rio/%s", f); FILE *h = fopen(p, "r"); long v = -1; if (h) { if (fscanf(h, "%ld", &v) != 1) v = -1; fclose(h); } return v; }
+static void *ck_main(void *a) { (void)a; while (atomic_load(&ck.on)) { long v = ck_read("cur_freq"); if (v > 0) { ck.sum += (double)v; ck.n++; } usleep(5000); } return NULL; }
+int g4_clock_mhz(void) { long v = ck_read("cur_freq"); return v < 0 ? -1 : (int)(v / 1000000); }
+void g4_clock_start(void) {
+  if (atomic_load(&ck.on)) return;
+  ck.sum = 0; ck.n = 0; ck.max = ck_read("max_freq"); atomic_store(&ck.on, 1); if (pthread_create(&ck.th, NULL, ck_main, NULL)) atomic_store(&ck.on, 0);
+}
+const char *g4_clock_stop(void) {
+  static char s[64]; if (atomic_load(&ck.on)) { atomic_store(&ck.on, 0); pthread_join(ck.th, NULL); }
+  if (ck.n && ck.max > 0) snprintf(s, sizeof s, "NPU at %.0f of %ld MHz", ck.sum / (double)ck.n / 1e6, ck.max / 1000000);
+  else snprintf(s, sizeof s, "NPU clock not readable");
+  return s;
+}
+#else
+static void pw_user(g4_dev *d) { (void)d; }
+static void pw_touch(const g4_dev *d) { (void)d; }
+static void pw_leave(g4_dev *d) { (void)d; }
+void g4_clock_start(void) {}
+int g4_clock_mhz(void) { return -1; }
+const char *g4_clock_stop(void) { return "NPU clock not readable"; }
+#endif
+static void dev_close(g4_dev *d) {
   if (!d) return;
   for (int i = 0; i < d->nring; i++) buf_fini(d, &d->ring[i]);
   buf_fini(d, &d->desc); buf_fini(d, &d->scratch[0]); buf_fini(d, &d->scratch[1]);
@@ -794,7 +868,7 @@ int g4_run(g4_dev *d, g4_model *m, g4_buf **in, g4_buf **out) {
   uint8_t cl = (uint8_t)(0x80 | (1u << (I->cluster & 7)));
   uint8_t qos = I->cluster < 2 ? 1 : 0;   // observed: 1 for cluster 0 models, 0 for a cluster-2 model (heuristic)
   if (getenv("G4_QOS")) qos = (uint8_t)atoi(getenv("G4_QOS"));   // Google's Gemma runtime: 1 on cluster 2
-  return vii(d, &m->desc, dl, 11, qos, cl, 0x40, 1);
+  pw_touch(d); int rc = vii(d, &m->desc, dl, 11, qos, cl, 0x40, 1); pw_touch(d); return rc;
 }
 
 // ---- async submission. The firmware runs one client's commands in order, so a chain of dependent runs (B reads A's output
@@ -831,7 +905,7 @@ int64_t g4_submit_run(g4_dev *d, g4_model *m, g4_buf **in, g4_buf **out) {
   uint8_t t[4096]; size_t dl = g4_desc_exec(t, sizeof t, m->token, iv, I->nin, ov, I->nout);
   if (!dl) { seterr(d, "exec descriptor overflow"); return -1; }
   uint8_t cl = (uint8_t)(0x80 | (1u << (I->cluster & 7))), qos = I->cluster < 2 ? 1 : 0;
-  return submit_desc(d, t, dl, 11, qos, cl, 0x40, 1);
+  pw_touch(d); return submit_desc(d, t, dl, 11, qos, cl, 0x40, 1);
 }
 int64_t g4_submit_load_view(g4_dev *d, const g4_model *base, const g4_buf *params, g4_model **out) {
   *out = NULL; if (!base || !params) { seterr(d, "load_view: null"); return -1; }
@@ -858,7 +932,7 @@ int64_t g4_submit_load_view(g4_dev *d, const g4_model *base, const g4_buf *param
 int g4_wait(g4_dev *d, int64_t seq) {
   if (seq < 0) return -1;
   for (int i = 0; i < d->ninfl; i++) if (d->inflight[i] == (uint64_t)seq) { d->inflight[i] = d->inflight[--d->ninfl]; break; }
-  return d->tr->wait(d, (uint64_t)seq);
+  int rc = d->tr->wait(d, (uint64_t)seq); pw_touch(d); return rc;
 }
 int g4_finish_load(g4_dev *d, g4_model *m, int64_t seq) { if (g4_wait(d, seq)) return -1; m->token = d->retval; return 0; }
 int64_t g4_submit_unload(g4_dev *d, g4_model *m) {    // views only (no buffers to free); frees m

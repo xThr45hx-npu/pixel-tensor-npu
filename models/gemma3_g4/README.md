@@ -5,8 +5,8 @@ Runs the NPU-compiled Gemma 3 1B (`Gemma3-1B-IT_w4a16_int8kv_aot_ekv4096_G4.lite
 on a Pixel 9 (Tensor G4) through `libnpu_g4`: the same binary runs on the vendor driver (root), without root through Google's Tachyon
 service, and on the mainline Linux driver.
 
-It asks for the top power levels (`G4_WL_TPU`, `G4_WL_MEM` and `G4_PSTATE` at 6, as Google's Gemma runtime does) unless
-they are set already: at `libnpu_g4`'s defaults it decodes at 4.75 instead of 19.4 tok/s.
+It runs at the top NPU and memory clock, and `-v` prints the clock it got. At the vendor library's low level (`G4_PSTATE=3`) it decodes at
+4.75 instead of 19.4 tok/s.
 
 The bundle holds three tflites:
 

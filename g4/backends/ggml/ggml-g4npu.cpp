@@ -99,6 +99,7 @@ struct state {
     std::vector<g4_buf *> at_mask, at_o, at_ml; g4_buf * at_q = nullptr; std::vector<std::vector<float>> at_mshadow; std::vector<int> at_mB; long n_attn = 0, n_attn_cpu = 0, n_chk = 0, n_resync = 0; double t_resync = 0; double t_attn = 0, chk_min_cos = 2, chk_sum_cos = 0, chk_max_rel = 0; int attn_check = 0;
     bool async = true; int async_mask = 3; std::unordered_map<const ggml_tensor *, packed *> ready;   // queued submission; MUL_MATs run ahead of their node
     std::map<int, g4_buf *> in_rot[MM_DEPTH], in_plain[MM_DEPTH]; long n_groups = 0;
+    double f_sum = 0; long f_n = 0;   // NPU clock, read once per token
     double t_pack = 0, t_npu = 0, t_be = 0, t_view = 0, t_host = 0, t_cpu = 0, t_hr = 0, t_gap = 0, t_lock = 0, t_end = 0, pf_be = 0, pf_npu = 0, pf_cpu = 0; long n_calls = 0, n_packed = 0, n_graphs = 0, n_tok = 0, stats_from = 0;
 };
 state & S() { static state s; return s; }
@@ -387,6 +388,7 @@ packed * pack(const ggml_tensor * w) {
 }
 
 // ---------------------------------------------------------------- MUL_MAT
+void count_token(state & s) { s.n_tok++; if (const int f = g4_clock_mhz(); f > 0) { s.f_sum += f; s.f_n++; } }
 void run_mul_mat(ggml_tensor * dst) {
     state & s = S(); const ggml_tensor * w = dst->src[0], * x = dst->src[1];
     packed * p = pack(w); GGML_ASSERT(p && "g4npu: weight not packable");
@@ -399,7 +401,7 @@ void run_mul_mat(ggml_tensor * dst) {
             const double th = now_ms(); thread_local std::vector<float> tmp; tmp.assign(xr, xr + K); hr_apply(tmp.data(), K);
             memcpy(xin, tmp.data(), (size_t) K * 4); s.t_hr += now_ms() - th;
         } else memcpy(xin, xr, (size_t) K * 4);
-        if (nsl > 1) s.n_tok++;
+        if (nsl > 1) count_token(s);
         g4_flush(in);
         float * y = (float *) ((char *) dst->data + r * dst->nb[1]);
         for (int sl = 0; sl < nsl; ++sl) {
@@ -489,7 +491,7 @@ void run_mm_group(ggml_cgraph * g, int i) {
         }
     }
     for (int c = std::max(0, nc - MM_DEPTH); c < nc; ++c) finish(c);
-    if (grp[0].second->sl.size() > 1) s.n_tok++;
+    if (grp[0].second->sl.size() > 1) count_token(s);
     for (size_t k = 1; k < grp.size(); ++k) s.ready[grp[k].first] = grp[k].second;
 }
 void collect_packed(ggml_tensor * dst, packed * p) {         // a node computed ahead by run_mm_group: staging -> dst
@@ -978,6 +980,7 @@ void be_free(ggml_backend_t backend) {
     if (s.n_tok) GGML_LOG_INFO("g4npu per token (%ld tokens%s): backend %.1f ms = NPU %.1f + view swaps %.1f + absorbed CPU ops %.1f + rotations %.1f + other host %.1f; %.1f NPU calls\n",
         s.n_tok, s.stats_from ? ", after the warm-up window" : "", s.t_be / s.n_tok, s.t_npu / s.n_tok, s.t_view / s.n_tok, s.t_cpu / s.n_tok, s.t_hr / s.n_tok,
         (s.t_be - s.t_npu - s.t_view - s.t_cpu - s.t_hr) / s.n_tok, (double) s.n_calls / s.n_tok);
+    if (s.f_n) GGML_LOG_INFO("g4npu: NPU at %.0f MHz on average\n", s.f_sum / s.f_n);
     if (s.n_attn || s.n_attn_cpu) GGML_LOG_INFO("g4npu attention: %ld layer-calls on the NPU (%.2f ms each incl. host), %ld fell back to the CPU; %zu mirrored layers\n",
         s.n_attn, s.n_attn ? s.t_attn / s.n_attn : 0.0, s.n_attn_cpu, s.kvm.size());
     if (s.n_resync) GGML_LOG_INFO("g4npu KV mirror: %ld cells re-copied after state restores (%.1f ms)\n", s.n_resync, s.t_resync);

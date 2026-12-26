@@ -57,10 +57,18 @@ and libdl only. `backends/ggml` puts it under llama.cpp.
 3. else, on Android **without root**, Google's Tachyon compute service (`src/npu_g4_tachyon.inc`), next section.
    `G4_TRANSPORT=tachyon` forces it (also as root), `=direct` forbids it.
 
-On both, the wakelock (`G4_WL_TPU`/`G4_WL_MEM`) and the exec power state (`G4_PSTATE`) default to the
-vendor library's {3, 1} and 3. Google's Gemma runtime asks for the top level, 6, for all three: below it the firmware asks
-for less interconnect and memory bandwidth, and Gemma 3 1B decodes at 4.75 instead of 19.4 tok/s on stock Android, so
-`models/gemma3_g4` sets them to 6. Raise them together: a {6, 6} wakelock with power state 3 has stalled the firmware.
+**Speed.** Programs run at the top NPU and memory clock (1119 and 3744 MHz on a Pixel 9), and both go down again after half a second
+without work (`G4_IDLE_MS`, 500). Nothing to set. Before 2026-12-25 the default was the vendor library's low level: 226 MHz, 5x
+slower. EmbeddingGemma, 256 tokens, Pixel 9 Pro XL on the charger:
+
+| | one run | NPU power while running | waiting, device open |
+|---|---|---|---|
+| default | 35 ms | 2.4 W | 226 MHz, 0.003 W |
+| `G4_PSTATE=3` (slower, cooler) | 168 ms | 0.3 W | 226 MHz, 0.001 W |
+
+`G4_WL_TPU` / `G4_WL_MEM` set a fixed wake lock instead, held until `g4_close`, also while nothing runs (memory stays at 3744 MHz, about
+0.3 W more). Never {6, 6} together with `G4_PSTATE=3`: that has stalled the firmware. On mainline Linux the lock is not raised by itself,
+set all three to 6 there, as the programs in `models/` do. `g4_clock_start()` / `g4_clock_stop()` give the average NPU clock: print it with every benchmark.
 On the vendor driver buffers are CPU-cached: `g4_flush` / `g4_flush_range` after writing, `g4_invalidate` before reading.
 
 ## Without root (Android, Tensor G3 and G4)
@@ -101,7 +109,7 @@ Notes:
   leave program and helper waiting for each other. It has not been seen; tested with an 880-token prompt.
   With the screen off (phone dozing, on battery) both get slower: 4.2-4.7 tok/s without root, 10.1-11.4 with.
 - Google's client library ends the process if two threads call it at once: call `libnpu_g4` from one thread at a time.
-- The power levels (`G4_PSTATE`, `G4_WL_MEM`) are set per program here; 6 is the fastest, 7 and 8 are much slower.
+- The power levels are set per program here (default 6, the fastest; `G4_PSTATE`, `G4_WL_MEM`; 7 and 8 are much slower), and the service lets go of them after each run.
 - An app with targetSdk 37 or higher has to declare its NPU use in the manifest, or the service refuses it (from the service's own messages, not tested).
 
 ## Build / run
@@ -112,7 +120,7 @@ out/g4desc parse model.dgc0                 # no device needed
 backends/ggml/wire_g4npu.sh <llama.cpp>     # then cmake -DGGML_G4NPU=ON; patch -p1 < backends/ggml/llama-kv-restore-hook.patch
 ```
 Backend env: `G4NPU_KERNELS=<dir with manifest.txt>` (kernels: see "Not included"), `G4NPU_EXPERTS=rot`, `G4_WL_TPU=6 G4_WL_MEM=6`, `-fa on`,
-`--cache-ram` works with the hook patch (full list at the top of `ggml-g4npu.cpp`). On stock Android it runs with or without root (without: also set `G4_PSTATE=6`, and see "Without root").
+`--cache-ram` works with the hook patch (full list at the top of `ggml-g4npu.cpp`). On stock Android it runs with or without root (see "Without root").
 
 ## Not included
 Compiled NPU programs. The LFM2.5-8B-A1B set for `G4NPU_KERNELS` (FC / expert / attention templates) is on Hugging Face:

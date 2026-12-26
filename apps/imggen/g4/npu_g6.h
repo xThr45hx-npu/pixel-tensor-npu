@@ -16,8 +16,12 @@ static g4_dev *g6__d;
 #ifdef __ANDROID__
 __attribute__((constructor)) static void g6__env(int argc, char **argv) { (void)argc; g4_main_env(argv); }   // without root: see g4_main_env
 #endif
-static inline g6_dev *g6_open(int mps) {   // top power levels, as for the other G4 models; the environment overrides
-  char v[8]; snprintf(v, sizeof v, "%d", mps); setenv("G4_WL_TPU", v, 0); setenv("G4_WL_MEM", v, 0); setenv("G4_PSTATE", v, 0); return g6__d = g4_open();
+static void g6__clock(void) { fprintf(stderr, "[sd_gen] %s\n", g4_clock_stop()); }
+static inline g6_dev *g6_open(int mps) {   // on Android the library itself asks for full speed while it works; the environment overrides
+#ifndef __ANDROID__
+  char v[8]; snprintf(v, sizeof v, "%d", mps); setenv("G4_WL_TPU", v, 0); setenv("G4_WL_MEM", v, 0); setenv("G4_PSTATE", v, 0);
+#endif
+  (void)mps; return g6__d = g4_open();
 }
 static inline g6_prog *g6_load(g6_dev *d, const char *dir) {
   g6_prog *P = calloc(1, sizeof *P); char p[1100]; snprintf(p, sizeof p, "%s/program.dgc0", dir); int one = access(p, R_OK) == 0;
@@ -56,7 +60,7 @@ static inline g6_buf *g6_alloc(g6_dev *d, size_t n) { return g4_alloc(d, n); }
 static inline void g6_flush(g6_buf *b) { g4_flush(b); }
 static inline void g6_invalidate(g6_buf *b) { g4_invalidate(b); }
 static inline double g6_now_ms(void) { return g4_now_ms(); }
-static inline void *g6_submit(g6_dev *d, void *g, g6_buf **in, int nin, g6_buf **out, int nout) {   // runs the pieces in order; wait is a no-op
+static inline void *g6_submit(g6_dev *d, void *g, g6_buf **in, int nin, g6_buf **out, int nout) { static int once; if (!once++) { g4_clock_start(); atexit(g6__clock); }   // runs the pieces in order; wait is a no-op
   g6_prog *P = g; (void)nin; (void)nout; g4_buf *ein[1];
   if (P->eq) {
     const int *id = in[0]->host; float *o = P->eb->host;

@@ -251,8 +251,9 @@ int main(int argc, char **argv) {
   emb_s = (const float *)(fe + 16); emb_q = (const int8_t *)(emb_s + eh[0]); vocab = tok_n_vocab(tk);   // the table has some rows more
   if ((uint32_t)vocab > eh[0]) { fprintf(stderr, "the tokenizer has more tokens than the table\n"); return 1; }
 
-  // The top power levels, as in models/gemma3_g4: at the defaults the firmware asks for less bandwidth.
+#ifndef __ANDROID__   // the top power levels, held until the end. On Android the library asks for them itself, only while it works
   setenv("G4_WL_TPU", "6", 0); setenv("G4_WL_MEM", "6", 0); setenv("G4_PSTATE", "6", 0);
+#endif
   if (!(D = g4_open())) { fprintf(stderr, "open TPU failed\n"); return 1; }
   if (load_programs(fm, nm)) return 1;
   if (P[1].role[LOGITS]->size < vocab * sizeof(float)) { fprintf(stderr, "the tokenizer has more tokens than the logits\n"); return 1; }
@@ -273,7 +274,7 @@ int main(int argc, char **argv) {
     n += tok_encode(tk, line, strlen(line), 0, tok + n, ctx - n);
     if (n < ctx) n += tok_encode(tk, b, strlen(b), 1, tok + n, ctx - n);
     if (pos + n >= ctx) { fprintf(stderr, "context full\n"); break; }
-    double ts = g4_now_ms(), tf = 0; t_pre = t_dec = t_tpu = 0; n_pre = n_dec = 0;
+    double ts = g4_now_ms(), tf = 0; t_pre = t_dec = t_tpu = 0; n_pre = n_dec = 0; if (verbose) g4_clock_start();
     const float *lg = feed(tok, n, &pos); if (!lg) return 1;
     int out = 0;
     for (; out < max_new; out++) {
@@ -286,8 +287,8 @@ int main(int argc, char **argv) {
     }
     fputc('\n', stdout); fflush(stdout);
     if (verbose)
-      fprintf(stderr, "[prompt %d tok, first token %.0f ms (%.1f tok/s prefill) | %d tok, %.2f tok/s decode | ctx %d | TPU %.0f ms]\n", n, tf,
-              n_pre ? n_pre * 1000.0 / t_pre : 0, out, n_dec ? n_dec * 1000.0 / t_dec : 0, pos, t_tpu);
+      fprintf(stderr, "[prompt %d tok, first token %.0f ms (%.1f tok/s prefill) | %d tok, %.2f tok/s decode | ctx %d | TPU %.0f ms | %s]\n", n, tf,
+              n_pre ? n_pre * 1000.0 / t_pre : 0, out, n_dec ? n_dec * 1000.0 / t_dec : 0, pos, t_tpu, g4_clock_stop());
   }
   g4_close(D); tok_free(tk); free(tok);
   return 0;

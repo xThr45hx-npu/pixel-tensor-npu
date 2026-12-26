@@ -9,7 +9,7 @@ static void *rd(const char *p, size_t *n) { FILE *f = fopen(p, "rb"); if (!f) { 
 int main(int argc, char **argv) {
   if (argc < 6) { fprintf(stderr, "usage: %s base.dgc0 paramsA paramsB x.bin outdir [iters]\n", argv[0]); return 1; }
   int it = argc > 6 ? atoi(argv[6]) : 200; size_t na, nb, nx; void *A = rd(argv[2], &na), *B = rd(argv[3], &nb), *x = rd(argv[4], &nx);
-  g4_dev *d = g4_open(); if (!d) return 2;
+  g4_dev *d = g4_open(); if (!d) return 2; g4_clock_start();
   g4_model *base = g4_load_file(d, argv[1]); if (!base) { printf("load: %s\n", g4_last_error(d)); return 3; }
   const g4_info *I = g4_model_info(base);
   int io = getenv("VB_IO_PARAMS") != NULL;   /* map params like I/O buffers (36-bit window) */
@@ -27,5 +27,5 @@ int main(int argc, char **argv) {
   }
   printf("resident run %.3f ms/call | view: load %.3f + run %.3f + unload %.3f = %.3f ms/call (%d iters, %d loads -> slots recycled)\n",
          tres, tl / it, tr / it, tu / it, (tl + tr + tu) / it, it, it);
-  g4_unload(d, base); g4_close(d); return 0;
+  g4_unload(d, base); printf("%s\n", g4_clock_stop()); g4_close(d); return 0;
 }
