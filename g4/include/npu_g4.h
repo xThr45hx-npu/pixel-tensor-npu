@@ -57,6 +57,7 @@ typedef struct {
   uint32_t cluster;               // executable field 24 (default 0)
   char exec_name[96];
   int nin, nout, nseg;
+  int steps;                      // NPU programs inside. More than one: runs only through Google's service (without root, or G4_TRANSPORT=tachyon)
   g4_tensor in[G4_MAX_IO], out[G4_MAX_IO];
   g4_seg seg[G4_MAX_SEG];
 } g4_info;

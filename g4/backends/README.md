@@ -13,8 +13,9 @@ already uses. Underneath is `libnpu_g4`: no LiteRT, no root needed.
 
 **They do not compile models.** A model that is not compiled for the NPU yet has to go through Google's compiler first
 (`ai_edge_litert.aot` in the public package `ai-edge-litert`, target Tensor G4). The result has to be a `.tflite` with exactly **one** compiled
-step. If you get several, the usual reasons are a lookup in a big table (word embeddings) and whole-number math (counting positions): do those
-outside the model and pass the result in.
+step. That step may hold several NPU programs, but then it only runs through Google's service (without root, or `G4_TRANSPORT=tachyon`) and is
+slower. The usual reasons for a split are a lookup in a big table (word embeddings) and whole-number math (counting positions): do those outside
+the model and pass the result in.
 
 ## Use it (Termux on a Pixel 9)
 ```sh
@@ -63,5 +64,8 @@ session = ort.InferenceSession("model.onnx", so)
 The EmbeddingGemma answers were also compared with Google's uncompiled model on the CPU: cosine 0.9991 to 0.9994, each of the 8 sentences closest to its
 own answer. ONNX Runtime's own CPU provider was switched off for the test (`session.disable_cpu_ep_fallback`).
 
-**Not tested:** a Pixel 8 (Tensor G3), an unrooted phone, a normal Android app, other versions of the runtimes, whole-number inputs. If you try one of
+[EmbeddingGemma-300M-Tensor-G4-A17](https://huggingface.co/xThr45hx/EmbeddingGemma-300M-Tensor-G4-A17) is a model to try it with: two NPU programs in one
+file, word IDs in, 2 of 2 sentences the same in all three (without root).
+
+**Not tested:** a Pixel 8 (Tensor G3), an unrooted phone, a normal Android app, other versions of the runtimes. If you try one of
 these, please tell us in an issue.

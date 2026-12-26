@@ -256,10 +256,23 @@ static int parse(const void *dgc, size_t n, g4_info *info, char *err, size_t err
     ex = velem(d, xv, 0);
   }
   if (d->bad || !ex) PERR("no tpu_offload executable found");
-  if (ntpu > 1) PERR("%d tpu_offload ops: multi-op graphs not solved yet", ntpu);
+  int multi = info->steps = ntpu;   // > 1: several NPU programs with helper steps between them; only Google's service knows how to run those
+  multi = multi > 1;
   rstr(d, fld(d, ex, 0), info->exec_name, sizeof info->exec_name);
   info->cluster = fu32(d, ex, 24, 0);
-  for (int io = 0; io < 2; io++) {
+  if (multi) for (int io = 0; io < 2; io++) {   // the graph's own inputs and outputs, not those of one program
+    size_t lv = fld(d, g, io ? 2 : 1); if (!lv) continue;
+    lv = deref(d, lv); uint32_t nl = vlen(d, lv); if (nl > G4_MAX_IO) PERR("%u graph values > G4_MAX_IO", nl);
+    for (uint32_t k = 0; k < nl; k++) {
+      uint32_t vi = fu32(d, velem(d, lv, k), 0, 0); if (vi >= nv) PERR("graph value %u of %u", vi, nv);
+      size_t v = velem(d, vals, vi); g4_tensor *t = io ? &info->out[k] : &info->in[k]; uint8_t ty = fu8(d, v, 1, 0);
+      uint64_t sz = ty == 7 || ty == 4 ? 4 : ty == 1 || ty == 2 ? 1 : 0; if (!sz) PERR("graph value %u: element type %u not known", vi, ty);   // f32, i32, i8, u8
+      size_t dims = deref(d, fld(d, v, 0)); for (uint32_t q = 0; q < vlen(d, dims) && !d->bad; q++) sz *= ru32(d, dims + 4 + 4 * q);
+      if (sz > 0xffffffffu) PERR("graph value %u: too large", vi);
+      t->layer_off = 0; t->size = (uint32_t)sz; rstr(d, fld(d, v, 2), t->name, sizeof t->name);
+    }
+    if (io) info->nout = (int)nl; else info->nin = (int)nl;
+  } else for (int io = 0; io < 2; io++) {
     size_t lv = fld(d, ex, io ? 4 : 3); if (!lv) continue;
     lv = deref(d, lv); uint32_t nl = vlen(d, lv); if (nl > G4_MAX_IO) PERR("%u layers > G4_MAX_IO", nl);
     for (uint32_t k = 0; k < nl; k++) {
@@ -295,6 +308,7 @@ static int parse(const void *dgc, size_t n, g4_info *info, char *err, size_t err
     size_t v = velem(d, vals, k);
     uint8_t storage = fu8(d, v, 5, 0);
     if (fu8(d, v, 1, 0) != 2 || (storage != 5 && storage != 3)) continue;
+    if (multi && storage == 3) continue;   // values handed from step to step: the service makes them itself
     if (info->nseg >= G4_MAX_SEG) PERR("too many external segments");
     size_t dims = deref(d, fld(d, v, 0)); if (vlen(d, dims) != 1) PERR("segment value %u: unexpected dims", k);
     g4_seg *s = &info->seg[info->nseg++];
@@ -743,6 +757,7 @@ g4_model *g4_load(g4_dev *d, const void *dgc, size_t n) {
   if (d->t && d->t->sock >= 0) { if (h_load(d, m, dgc, n)) { free(m); return NULL; } return m; }
   if (d->t) { if (t_load_file_image(d, m, dgc, n, NULL, 0)) { t_unload(d, m); free(m); return NULL; } return m; }
 #endif
+  if (I->steps > 1) { seterr(d, "this file holds %d NPU programs with helper steps between them: only Google's service runs those (G4_TRANSPORT=tachyon)", I->steps); free(m); return NULL; }
   if (buf_init(d, &m->dgc, sz, 0, 0xffffffffu) || buf_init(d, &m->desc, 65536, 0, 0xffffffffu)) goto fail;
   put(&m->dgc, (const uint8_t *)dgc + I->wrapper, sz);
   g4_segva sv[G4_MAX_SEG];
@@ -806,6 +821,7 @@ g4_model *g4_load_ext(g4_dev *d, const void *dgc, size_t n, const uint64_t *ext_
   char e[200];
   if (g4_parse_ext(dgc, n, &m->info, e, sizeof e)) { seterr(d, "parse: %s", e); free(m); return NULL; }
   const g4_info *I = &m->info; size_t sz = n - I->wrapper; int k = 0;
+  if (I->steps > 1 && !d->t) { seterr(d, "this file holds %d NPU programs with helper steps between them: only Google's service runs those (G4_TRANSPORT=tachyon)", I->steps); free(m); return NULL; }
 #ifdef __ANDROID__
   if (d->t && d->t->sock >= 0) { seterr(d, "load_ext: only on the first client"); free(m); return NULL; }
   if (d->t) { if (t_load_file_image(d, m, dgc, n, ext_va, n_ext)) { t_unload(d, m); free(m); return NULL; } return m; }

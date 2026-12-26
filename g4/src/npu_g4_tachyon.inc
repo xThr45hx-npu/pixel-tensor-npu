@@ -353,7 +353,7 @@ static void t_close(g4_dev *d) {                                // programs, con
   for (int i = 0; i < t->nh; i++) thrUnregisterBuffer(t->ctx, t->hs[i]);
   for (int i = 0; i < t->nab; i++) ahb_release(t->ab[i].a);
   if (t->ctx) thrContextDelete(t->ctx);
-  free(t->ab); free(t->wn); free(t->hs); free(t); d->t = NULL;
+  free(t->ab); free(t->wn); free(t->hs); free(t); d->t = NULL; t_clients--;   // the next g4_open may be in this process again
 }
 
 // ---- runs
