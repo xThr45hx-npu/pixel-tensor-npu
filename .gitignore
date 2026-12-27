@@ -27,3 +27,5 @@ g4/backends/onnxruntime/run_onnx
 g4/backends/mnn/run_mnn
 g4/backends/executorch/run_pte
 g4/tools/g4run
+tests/leak_test
+models/lfm2_onecall/lfm_serve

@@ -52,7 +52,7 @@ void g6_buf_free(g6_buf *b);                            // Buffer_Free + unmap +
 int g6_set_param(void *graph, int idx, g6_buf *b);
 int g6_unbind(g6_dev *d, void *graph);                  // DarwinnApi2_VirtualDevice_UnregisterGraph
 void g6_drop_image(g6_prog *p);                          // monolithic program fully bound: unmap the image (driver has its copy); no more binds
-void g6_unload(g6_dev *d, g6_prog *p);                  // free a program after its graphs are unbound (monolithic: munmap)
+void g6_unload(g6_dev *d, g6_prog *p);                  // free a program and its buffers, after its graphs are unbound
 int g6_release_host(g6_dev *d, g6_buf *b);              // weights buffer no longer needed except by graphs bound to it: Tachyon loads
                                                         // their container(s) and frees b's memory (b->host = NULL); direct: no-op
 int g6_wake(g6_dev *d, int on);                         // re-acquire (1) / release (0) the wake lock taken by g6_open (G6_WL_TPU/G6_WL_MEM)

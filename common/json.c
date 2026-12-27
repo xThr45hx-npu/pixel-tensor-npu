@@ -48,9 +48,9 @@ static jval *pval(jp *j) {
       v->items[v->n] = it; v->keys[v->n] = key; v->n++;
       ws(j); if (j->p < j->e && *j->p == ',') { j->p++; continue; } if (j->p < j->e && *j->p == close) { j->p++; break; } goto bad;
     }
-  } else if (!strncmp(j->p, "true", 4) && j->e - j->p >= 4) { v->t = J_BOOL; v->num = 1; j->p += 4; }
-  else if (!strncmp(j->p, "false", 5) && j->e - j->p >= 5) { v->t = J_BOOL; j->p += 5; }
-  else if (!strncmp(j->p, "null", 4) && j->e - j->p >= 4) { v->t = J_NULL; j->p += 4; }
+  } else if (j->e - j->p >= 4 && !memcmp(j->p, "true", 4)) { v->t = J_BOOL; v->num = 1; j->p += 4; }
+  else if (j->e - j->p >= 5 && !memcmp(j->p, "false", 5)) { v->t = J_BOOL; j->p += 5; }
+  else if (j->e - j->p >= 4 && !memcmp(j->p, "null", 4)) { v->t = J_NULL; j->p += 4; }
   else { char *end; char tmp[64]; size_t k = 0; while (j->p + k < j->e && k < 63 && strchr("+-0123456789.eE", j->p[k])) { tmp[k] = j->p[k]; k++; } tmp[k] = 0;
          if (!k) goto bad; v->t = J_NUM; v->num = strtod(tmp, &end); j->p += k; }
   v->rawlen = j->p - v->raw; j->depth--; return v;

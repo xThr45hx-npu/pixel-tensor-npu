@@ -46,7 +46,8 @@ static St (*VirtualDevice_CreateAcquireWakeLockRequest)(void *, void *, void **)
 struct g6_dev { void *vdev, *fac, *mem, *wl; int ps, mps, awake; };
 struct tprog;
 #define G6_MAXP 32   /* parameter blobs per program (SD1.5 CLIP has 27) */
-struct g6_prog { const void *desc; size_t n_desc; void *bp[G6_MAXP]; int np; const char *dir; struct tprog *tp; void *mono; size_t n_mono; int dropped, mono_heap; };
+struct g6_prog { const void *desc; size_t n_desc; void *bp[G6_MAXP]; int np; const char *dir; struct tprog *tp; void *mono; size_t n_mono; int dropped, mono_heap;
+  g6_buf *own[G6_MAXP]; };   // own: the buffers behind bp, freed by g6_unload
 // bp[1] = per-graph weights; mono = monolithic program (SDK 2.3 plugin route: program.dgc0, DIVE image + weights inline), mmapped read-only
 
 static int bad(St s, const char *what) {
@@ -127,10 +128,10 @@ static g6_buf *alloc_heap(g6_dev *d, size_t size, const char *heap) {
   struct dma_heap_allocation_data a = { .len = (size + 4095) & ~(size_t)4095, .fd_flags = O_RDWR | O_CLOEXEC };
   int r = ioctl(h, DMA_HEAP_IOCTL_ALLOC, &a); close(h); if (r < 0) return NULL;
   g6_buf *b = calloc(1, sizeof *b); b->size = size; b->fd = a.fd;
-  b->host = mmap(NULL, a.len, PROT_READ | PROT_WRITE, MAP_SHARED, a.fd, 0); if (b->host == MAP_FAILED) return NULL;
+  b->host = mmap(NULL, a.len, PROT_READ | PROT_WRITE, MAP_SHARED, a.fd, 0); if (b->host == MAP_FAILED) { perror("[g6eng] mmap"); close(a.fd); free(b); return NULL; }
   if (tach) { if (t_reg(b, 0)) { munmap(b->host, a.len); close(a.fd); free(b); return NULL; } return b; }
-  if (bad(BufferFactory_ImportBufferByFd(d->fac, d->mem, 0, a.fd, size, 0, &b->dev), "ImportBufferByFd")) return NULL;
-  if (bad(Buffer_MapToDevice(b->dev), "MapToDevice")) return NULL;
+  if (bad(BufferFactory_ImportBufferByFd(d->fac, d->mem, 0, a.fd, size, 0, &b->dev), "ImportBufferByFd") || bad(Buffer_MapToDevice(b->dev), "MapToDevice")) {
+    if (b->dev) Buffer_Free(b->dev); munmap(b->host, a.len); close(a.fd); free(b); return NULL; }
   return b;
 }
 // ---- G6_GUARD: catch CPU writes into buffers the NPU writes (see npu_g6.h)
@@ -186,37 +187,40 @@ g6_buf *g6_alloc_wc(g6_dev *d, size_t size) { return alloc_heap(d, size, tach ? 
 static int g6_clean(g6_buf *b) { if (tach) return b->host ? dsync(b, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) : 0; return bad(Buffer_FlushCache(b->dev), "FlushCache"); }
 int g6_flush(g6_buf *b) { guard_flush(b); if (tach) return b->host ? dsync(b, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) : 0; return bad(Buffer_FlushCache(b->dev), "FlushCache"); }
 int g6_invalidate(g6_buf *b) { if (tach) return b->host ? dsync(b, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ) : 0; return bad(Buffer_InvalidateCache(b->dev), "InvalidateCache"); }
-static void *import_file(g6_dev *d, const char *path) {
+static g6_buf *import_file(g6_dev *d, const char *path) {
   FILE *f = fopen(path, "rb"); if (!f) { fprintf(stderr, "[g6eng] missing %s\n", path); return NULL; }   // straight into the dma-buf:
   fseek(f, 0, SEEK_END); size_t n = (size_t)ftell(f); fseek(f, 0, SEEK_SET);                                 // no heap copy (SD UNet p1 = 1.76 GB)
   g6_buf *b = g6_alloc(d, n ? n : 1); if (!b) { fclose(f); return NULL; }
-  size_t got = fread(b->host, 1, n, f); fclose(f); if (got != n) { fprintf(stderr, "[g6eng] short read %s\n", path); return NULL; }
-  if (g6_flush(b)) return NULL; return b->dev;
+  size_t got = fread(b->host, 1, n, f); fclose(f); if (got != n) { fprintf(stderr, "[g6eng] short read %s\n", path); g6_buf_free(b); return NULL; }
+  if (g6_flush(b)) { g6_buf_free(b); return NULL; } return b;
 }
+static struct gown { void *g; g6_buf *b; struct gown *next; } *gowns;   // weights that g6_bind read from a file for one graph: freed with it
+static void gown_add(void *g, g6_buf *b) { struct gown *w = malloc(sizeof *w); if (!w) return; w->g = g; w->b = b; w->next = gowns; gowns = w; }
+static void gown_drop(const void *g) { for (struct gown **pp = &gowns; *pp;) { struct gown *w = *pp; if (w->g != g) { pp = &w->next; continue; } *pp = w->next; g6_buf_free(w->b); free(w); } }
 g6_prog *g6_load(g6_dev *d, const char *dir) {
-  char path[600]; g6_prog *p = calloc(1, sizeof *p); p->dir = strdup(dir);
-  if (tach) { if (!(p->tp = t_prog_load(dir))) { free(p); return NULL; } return p; }
+  char path[600]; g6_prog *p = calloc(1, sizeof *p); if (!p || !(p->dir = strdup(dir))) { free(p); return NULL; }
+  if (tach) { if (!(p->tp = t_prog_load(dir))) { g6_unload(d, p); return NULL; } return p; }
   snprintf(path, sizeof path, "%s/desc.bin", dir);
   if (access(path, R_OK)) {                                  // no desc.bin: monolithic program.dgc0 (SDK 2.3 plugin route)
     snprintf(path, sizeof path, "%s/program.dgc0", dir); struct stat st; int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0 || fstat(fd, &st)) { if (fd >= 0) close(fd); fprintf(stderr, "[g6eng] %s: no desc.bin or program.dgc0\n", dir); return NULL; }
+    if (fd < 0 || fstat(fd, &st)) { if (fd >= 0) close(fd); fprintf(stderr, "[g6eng] %s: no desc.bin or program.dgc0\n", dir); g6_unload(d, p); return NULL; }
     p->n_mono = st.st_size;
     if (getenv("G6_MONO_READ")) {                            // read() into memory (large sequential reads) instead of mmap + faults
       p->mono = malloc(p->n_mono); p->mono_heap = 1; size_t got = 0;
       while (p->mono && got < p->n_mono) { ssize_t r = read(fd, (char *)p->mono + got, p->n_mono - got > (8u << 20) ? (8u << 20) : p->n_mono - got); if (r <= 0) break; got += r; }
       if (getenv("G6_DROP_FILE_CACHE")) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);   // our copy (then the driver's) is enough
-      close(fd); if (!p->mono || got != p->n_mono) { fprintf(stderr, "[g6eng] read %s failed\n", path); return NULL; }
+      close(fd); if (!p->mono || got != p->n_mono) { fprintf(stderr, "[g6eng] read %s failed\n", path); g6_unload(d, p); return NULL; }
       return p;
     }
     p->mono = mmap(NULL, p->n_mono, PROT_READ, MAP_PRIVATE, fd, 0); close(fd);
-    if (p->mono == MAP_FAILED) { perror("[g6eng] mmap program.dgc0"); return NULL; }
+    if (p->mono == MAP_FAILED) { perror("[g6eng] mmap program.dgc0"); p->mono = NULL; g6_unload(d, p); return NULL; }
     return p;
   }
-  p->desc = read_file(path, &p->n_desc); if (!p->desc) return NULL;
+  p->desc = read_file(path, &p->n_desc); if (!p->desc) { g6_unload(d, p); return NULL; }
   p->np = 0;                                               // params = 1 + highest pK.bin present (p1 = weights may be absent: template dirs)
   for (int k = 0; k < G6_MAXP; ++k) { snprintf(path, sizeof path, "%s/p%d.bin", dir, k); if (!access(path, R_OK)) p->np = k + 1; }
   if (p->np < 2) p->np = 2;
-  for (int k = 0; k < p->np; ++k) if (k != 1) { snprintf(path, sizeof path, "%s/p%d.bin", dir, k); if (!(p->bp[k] = import_file(d, path))) return NULL; }
+  for (int k = 0; k < p->np; ++k) if (k != 1) { snprintf(path, sizeof path, "%s/p%d.bin", dir, k); if (!(p->own[k] = import_file(d, path))) { g6_unload(d, p); return NULL; } p->bp[k] = p->own[k]->dev; }
   return p;
 }
 void *g6_bind(g6_dev *d, g6_prog *p, const char *p1) {
@@ -232,9 +236,9 @@ void *g6_bind(g6_dev *d, g6_prog *p, const char *p1) {
     if (bad(VirtualDevice_RegisterGraph(d->vdev, p->mono, p->n_mono, 0, 0, 1, 0, &g), "RegisterGraph(monolithic)")) return NULL;
     return g;
   }
-  void *bp[G6_MAXP], *g = NULL; memcpy(bp, p->bp, sizeof bp); if (!(bp[1] = import_file(d, p1))) return NULL;
-  if (bad(VirtualDevice_RegisterGraphWithExternalParameter(d->vdev, p->desc, p->n_desc, 0, 0, 1, 0, bp, p->np, &g), "RegisterGraph")) return NULL;
-  return g;
+  void *bp[G6_MAXP], *g = NULL; memcpy(bp, p->bp, sizeof bp); g6_buf *w = import_file(d, p1); if (!w) return NULL; bp[1] = w->dev;
+  if (bad(VirtualDevice_RegisterGraphWithExternalParameter(d->vdev, p->desc, p->n_desc, 0, 0, 1, 0, bp, p->np, &g), "RegisterGraph")) { g6_buf_free(w); return NULL; }
+  gown_add(g, w); return g;
 }
 void *g6_bind_scratch(g6_dev *d, g6_prog *p, g6_buf *scratch) {   // register with a caller-owned intermediate (scratch) buffer
   if (p->dropped) { fprintf(stderr, "[g6eng] bind after g6_drop_image\n"); return NULL; }
@@ -247,10 +251,10 @@ void *g6_bind_scratch(g6_dev *d, g6_prog *p, g6_buf *scratch) {   // register wi
     return g;
   }
   char path[600]; snprintf(path, sizeof path, "%s/p1.bin", p->dir);
-  void *bp[G6_MAXP]; memcpy(bp, p->bp, sizeof bp); if (!(bp[1] = import_file(d, path))) return NULL;
+  void *bp[G6_MAXP]; memcpy(bp, p->bp, sizeof bp); g6_buf *w = import_file(d, path); if (!w) return NULL; bp[1] = w->dev;
   if (bad(VirtualDevice_RegisterGraphWithIntermediateBuffers(d->vdev, p->desc, p->n_desc, 0, 0, 1, 0, bp, p->np, NULL, 0, scratch->dev, &g),
-          "RegisterGraphWithIntermediateBuffers")) return NULL;
-  return g;
+          "RegisterGraphWithIntermediateBuffers")) { g6_buf_free(w); return NULL; }
+  gown_add(g, w); return g;
 }
 void *g6_bind_buf(g6_dev *d, g6_prog *p, g6_buf *p1) {
   if (tach) { if (!p1->host) { fprintf(stderr, "[g6eng] tachyon: bind to a released buffer\n"); return NULL; } return t_bind_buf(p->tp, p1); }
@@ -310,10 +314,9 @@ int g6_wait_timing(void *r, double t[3]) {
 }
 g6_buf *g6_import_fd(g6_dev *d, int fd, size_t size, int map_host) {
   g6_buf *b = calloc(1, sizeof *b); b->size = size; b->fd = fd; b->host = NULL;
-  if (map_host && (b->host = mmap(NULL, (size + 4095) & ~(size_t)4095, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) == MAP_FAILED) return NULL;
-  if (tach) return t_reg(b, 0) ? NULL : b;
-  if (bad(BufferFactory_ImportBufferByFd(d->fac, d->mem, 0, fd, size, 0, &b->dev), "ImportBufferByFd")) return NULL;
-  if (bad(Buffer_MapToDevice(b->dev), "MapToDevice")) return NULL;
+  if (map_host && (b->host = mmap(NULL, (size + 4095) & ~(size_t)4095, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)) == MAP_FAILED) { free(b); return NULL; }
+  if (tach ? t_reg(b, 0) : bad(BufferFactory_ImportBufferByFd(d->fac, d->mem, 0, fd, size, 0, &b->dev), "ImportBufferByFd") || bad(Buffer_MapToDevice(b->dev), "MapToDevice")) {   // fd stays the caller's
+    if (!tach && b->dev) Buffer_Free(b->dev); if (b->host) munmap(b->host, (size + 4095) & ~(size_t)4095); free(b); return NULL; }
   return b;
 }
 g6_buf *g6_view(g6_dev *d, g6_buf *b, size_t off, size_t size) {   // [off, off+size) of b as its own device buffer (same memory)
@@ -323,7 +326,7 @@ g6_buf *g6_view(g6_dev *d, g6_buf *b, size_t off, size_t size) {   // [off, off+
   g6_buf *v = calloc(1, sizeof *v); v->size = size; v->fd = fd; v->host = b->host ? (char *)b->host + off : NULL;
   if (tach) { if (t_reg(v, off)) { close(fd); free(v); return NULL; } return v; }
   if (bad(BufferFactory_ImportBufferByFd(d->fac, d->mem, 0, fd, size, off, &v->dev), "ImportBufferByFd(view)")) { close(fd); free(v); return NULL; }
-  if (bad(Buffer_MapToDevice(v->dev), "MapToDevice(view)")) { close(fd); free(v); return NULL; }
+  if (bad(Buffer_MapToDevice(v->dev), "MapToDevice(view)")) { Buffer_Free(v->dev); close(fd); free(v); return NULL; }
   return v;
 }
 void g6_view_free(g6_buf *v) { if (tach) t_unreg(v); else Buffer_Free(v->dev); close(v->fd); free(v); }   // the parent keeps the host mapping
@@ -336,14 +339,15 @@ void g6_buf_free(g6_buf *b) {
   Buffer_Free(b->dev); if (b->host) munmap(b->host, (b->size + 4095) & ~(size_t)4095); close(b->fd); free(b);
 }
 int g6_set_param(void *g, int idx, g6_buf *b) { if (tach) return t_set_param(g, idx, b); return bad(Graph_SetExternalParameter(g, idx, b->dev), "SetExternalParameter"); }
-int g6_unbind(g6_dev *d, void *g) { if (tach) return t_unbind(g); return bad(VirtualDevice_UnregisterGraph(d->vdev, g), "UnregisterGraph"); }
+int g6_unbind(g6_dev *d, void *g) { if (tach) return t_unbind(g); if (bad(VirtualDevice_UnregisterGraph(d->vdev, g), "UnregisterGraph")) return 1; gown_drop(g); return 0; }
 void g6_drop_image(g6_prog *p) {                          // monolithic: the driver copied the image at bind; drop our mapping
   if (p && p->mono) { if (p->mono_heap) free(p->mono); else munmap(p->mono, p->n_mono); p->mono = NULL; p->n_mono = 0; p->dropped = 1; }
 }
-void g6_unload(g6_dev *d, g6_prog *p) {                  // after g6_unbind of every graph bound to p: drop the monolithic mmap
-  (void)d; if (!p) return;                                // (split programs keep their shared pK buffers: not freed here)
+void g6_unload(g6_dev *d, g6_prog *p) {                  // after g6_unbind of every graph bound to p
+  (void)d; if (!p) return;
   if (p->mono) { if (p->mono_heap) free(p->mono); else munmap(p->mono, p->n_mono); }
-  free((void *)p->dir); free(p);
+  for (int k = 0; k < G6_MAXP; ++k) if (p->own[k]) g6_buf_free(p->own[k]);
+  t_prog_free(p->tp); free((void *)p->desc); free((void *)p->dir); free(p);
 }
 int g6_wake(g6_dev *d, int on) {                         // acquire (1) / release (0) the device wake lock created by g6_open
   if (tach || !!on == d->awake) return 0;

@@ -277,7 +277,7 @@ static void t_met_dump(void) {                                  // sum each metr
   for (struct tmrec *r = tmlist; r; r = r->next) {
     struct ThrMetrics m = { 0 }; if (thrInvocationContextStopMetricsCollection(r->ic, &m)) continue;
     for (int i = 0; i < m.num_metrics; ++i) {
-      int k = 0; while (k < na && !(a[k].dir == r->dir && !strcmp(a[k].key, m.keys[i]))) ++k;
+      int k = 0; while (k < na && (strcmp(a[k].dir, r->dir) || strcmp(a[k].key, m.keys[i]))) ++k;
       if (k == na && na < 256) { a[na].dir = r->dir; snprintf(a[na].key, 64, "%s", m.keys[i]); a[na].v = 0; ++na; }
       if (k < na) a[k].v += m.values[i];
     }
@@ -286,21 +286,23 @@ static void t_met_dump(void) {                                  // sum each metr
 }
 static void t_met_add(ThrIC *ic, const char *dir) {
   if (!tmet || thrInvocationContextStartMetricsCollection(ic, tmet)) return;
-  struct tmrec *r = malloc(sizeof *r); r->ic = ic; r->dir = dir; r->next = tmlist; if (!tmlist) atexit(t_met_dump); tmlist = r;
+  struct tmrec *r = malloc(sizeof *r); r->ic = ic; r->dir = strdup(dir); r->next = tmlist; if (!tmlist) atexit(t_met_dump); tmlist = r;
 }
+static void t_met_drop(const ThrIC *ic) { for (struct tmrec **pp = &tmlist; *pp;) { struct tmrec *r = *pp; if (r->ic != ic) { pp = &r->next; continue; } *pp = r->next; free((void *)r->dir); free(r); } }   // the context goes away
 static int t_reg(g6_buf *b, size_t off) {                       // register b (dma-buf fd, window [off, off + size)) with the service
   struct tb *t = calloc(1, sizeof *t); int fd = b->fd;
   if (!t || tbad(thrRegisterBufferWithOffset(tctx, 3 /* dma-buf */, &fd, off, b->size, &t->h), "RegisterBuffer")) { free(t); return -1; }
   b->dev = t; return 0;
 }
 static void t_unreg(g6_buf *b) { if (b->dev) { thrUnregisterBuffer(tctx, ((struct tb *)b->dev)->h); free(b->dev); b->dev = NULL; } }
+static void t_prog_free(struct tprog *p) { if (!p) return; free(p->desc); for (int k = 0; k < 8; ++k) free(p->par[k]); free(p->dir); free(p); }
 static struct tprog *t_prog_load(const char *dir) {
   char path[600]; struct tprog *p = calloc(1, sizeof *p); p->dir = strdup(dir);
-  snprintf(path, sizeof path, "%s/desc.bin", dir); if (!(p->desc = read_file(path, &p->ndesc))) { fprintf(stderr, "[g6eng] missing %s\n", path); return NULL; }
-  if (g6c_desc_io(p->desc, p->ndesc, p->in, &p->nin, p->out, &p->nout, T_NI) || p->nout > T_NO) { fprintf(stderr, "[g6eng] tachyon: cannot read the I/O ports of %s\n", path); return NULL; }
+  snprintf(path, sizeof path, "%s/desc.bin", dir); if (!(p->desc = read_file(path, &p->ndesc))) { fprintf(stderr, "[g6eng] missing %s\n", path); t_prog_free(p); return NULL; }
+  if (g6c_desc_io(p->desc, p->ndesc, p->in, &p->nin, p->out, &p->nout, T_NI) || p->nout > T_NO) { fprintf(stderr, "[g6eng] tachyon: cannot read the I/O ports of %s\n", path); t_prog_free(p); return NULL; }
   for (int k = 0; k < 8; ++k) { snprintf(path, sizeof path, "%s/p%d.bin", dir, k); if (!access(path, R_OK)) p->np = k + 1; }
   if (p->np < 2) p->np = 2;
-  for (int k = 0; k < p->np; ++k) if (k != 1) { snprintf(path, sizeof path, "%s/p%d.bin", dir, k); if (!(p->par[k] = read_file(path, &p->plen[k]))) { fprintf(stderr, "[g6eng] missing %s\n", path); return NULL; } }
+  for (int k = 0; k < p->np; ++k) if (k != 1) { snprintf(path, sizeof path, "%s/p%d.bin", dir, k); if (!(p->par[k] = read_file(path, &p->plen[k]))) { fprintf(stderr, "[g6eng] missing %s\n", path); t_prog_free(p); return NULL; } }
   return p;
 }
 static struct tgraph *t_add(struct tcont *c, struct tprog *p) {
@@ -484,7 +486,7 @@ static int t_set_param(struct tgraph *g, int idx, g6_buf *b) {   // weight swap 
 }
 static void t_free_graph(struct tgraph *g) {
   for (int k = 0; k < g->nl; ++k) t_finish(g->l[k]);               // nothing of it may stay in flight
-  for (int k = 0; k < g->nl; ++k) { if (g->l[k]->ic) thrInvocationContextDelete(g->tg, g->l[k]->ic); free(g->l[k]); }
+  for (int k = 0; k < g->nl; ++k) { if (g->l[k]->ic) { t_met_drop(g->l[k]->ic); thrInvocationContextDelete(g->tg, g->l[k]->ic); } free(g->l[k]); }
   if (g->tg) thrGraphDelete(g->tg);
   struct tcont *c = g->c; int j = 0;
   for (int k = 0; k < c->ng; ++k) if (c->g[k] != g) c->g[j++] = c->g[k];

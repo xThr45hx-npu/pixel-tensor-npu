@@ -26,10 +26,10 @@ static const size_t TS[] = { [G4P_F32] = 4, [G4P_F16] = 2, [G4P_I8] = 1, [G4P_U8
 
 // ---- the little of a .tflite that is needed: inputs and outputs of the first graph, with names, shapes and types
 typedef struct { const uint8_t *b; size_t n; int bad; } fb;
-static uint32_t u32(fb *f, size_t o) { uint32_t v = 0; if (o + 4 <= f->n) memcpy(&v, f->b + o, 4); else f->bad = 1; return v; }
+static uint32_t u32(fb *f, size_t o) { uint32_t v = 0; if (f->n >= 4 && o <= f->n - 4) memcpy(&v, f->b + o, 4); else f->bad = 1; return v; }   // o can be anything: a sum like o + 4 would wrap around
 static size_t fld(fb *f, size_t t, int i) {
   size_t vt = t - (size_t)(int32_t)u32(f, t); uint32_t vs = u32(f, vt) & 0xffff; if (4u + 2 * i >= vs || f->bad) return 0;
-  uint16_t o = 0; if (vt + 6 + 2 * i <= f->n) memcpy(&o, f->b + vt + 4 + 2 * i, 2); return o ? t + o : 0;
+  uint16_t o = 0; const size_t at = vt + 4 + 2 * (size_t)i; if (at <= f->n - 2) memcpy(&o, f->b + at, 2); else f->bad = 1; return o ? t + o : 0;
 }
 static size_t ref(fb *f, size_t a) { return a ? a + u32(f, a) : 0; }
 static int graph_io(const void *data, size_t n, int out, g4p_io *p) {   // number of them, -1: not a readable .tflite
@@ -38,12 +38,13 @@ static int graph_io(const void *data, size_t n, int out, g4p_io *p) {   // numbe
   if (f->bad || !T || !O || u32(f, O) != 1 || k > G4_MAX_IO) return -1;   // more than one step: not one finished program
   for (int i = 0; i < k; i++) {
     uint32_t ti = u32(f, L + 4 + 4 * (size_t)i); if (ti >= u32(f, T)) return -1;
-    size_t t = ref(f, T + 4 + 4 * (size_t)ti), s = ref(f, fld(f, t, 0)), ty = fld(f, t, 1), nm = ref(f, fld(f, t, 3)); int tt = ty ? f->b[ty] : 0;
+    size_t t = ref(f, T + 4 + 4 * (size_t)ti), s = ref(f, fld(f, t, 0)), ty = fld(f, t, 1), nm = ref(f, fld(f, t, 3)); if (ty >= n) return -1;
+    const int tt = ty ? f->b[ty] : 0;
     p[i].rank = s ? (int)u32(f, s) : 0; if (p[i].rank > 8 || f->bad) return -1;
-    p[i].size = 1; for (int d = 0; d < p[i].rank; d++) { p[i].shape[d] = (int32_t)u32(f, s + 4 + 4 * (size_t)d); p[i].size *= (size_t)p[i].shape[d]; }
+    p[i].size = 1; for (int d = 0; d < p[i].rank; d++) { p[i].shape[d] = (int32_t)u32(f, s + 4 + 4 * (size_t)d); if (p[i].shape[d] <= 0) return -1; p[i].size *= (size_t)p[i].shape[d]; }
     switch (tt) { case 0: p[i].type = G4P_F32; break; case 1: p[i].type = G4P_F16; break; case 2: p[i].type = G4P_I32; break; case 3: p[i].type = G4P_U8; break;
       case 7: p[i].type = G4P_I16; break; case 9: p[i].type = G4P_I8; break; default: return -1; }
-    p[i].size *= TS[p[i].type]; uint32_t l = nm ? u32(f, nm) : 0; if (l > 95) l = 95; if (nm + 4 + l > n) return -1;
+    p[i].size *= TS[p[i].type]; uint32_t l = nm ? u32(f, nm) : 0; if (l > 95) l = 95; if (f->bad || nm > n - 4 || l > n - 4 - nm) return -1;
     if (l) memcpy(p[i].name, f->b + nm + 4, l); p[i].name[l] = 0;
   }
   return f->bad ? -1 : k;

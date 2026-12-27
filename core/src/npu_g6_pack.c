@@ -48,8 +48,9 @@ enum { MAP_DIM = 1 << 20 };                                     // no layer has 
 static int map_run(uint32_t p1, uint32_t off, uint32_t len) { return off <= p1 && len <= p1 - off; }   // a piece of a map lies inside the weights
 static int map_scale(uint32_t p1, int32_t w) { return w >= 0 && 4 * (int64_t)w + 4 <= (int64_t)p1; }                  // and so does a row's scale (word w)
 struct g6_rotmap { uint32_t p1; struct { uint32_t N, K; int64_t p00; int32_t *B, *S, *W; } m[2]; uint32_t nruns; uint32_t *roff, *rlen; uint8_t **rdat; int8_t d1[2048]; };
+static void rotmap_free(g6_rotmap *r) { if (!r) return; for (int i = 0; i < 2; ++i) { free(r->m[i].B); free(r->m[i].S); free(r->m[i].W); } for (uint32_t i = 0; r->rdat && i < r->nruns; ++i) free(r->rdat[i]); free(r->roff); free(r->rlen); free(r->rdat); free(r); }
 g6_rotmap *g6_rotmap_load(const char *path) {
-  FILE *f = fopen(path, "rb"); if (!f) { perror(path); return NULL; } char mg[8]; uint32_t v[2]; g6_rotmap *r = calloc(1, sizeof *r);
+  FILE *f = fopen(path, "rb"); if (!f) { perror(path); return NULL; } char mg[8]; uint32_t v[2]; g6_rotmap *r = calloc(1, sizeof *r); if (!r) { fclose(f); return NULL; }
   if (fread(mg, 1, 8, f) != 8 || memcmp(mg, "G6MAPROT", 8) || fread(v, 4, 2, f) != 2) goto bad; r->p1 = v[1];
   for (int i = 0; i < 2; ++i) {
     if (fread(&r->m[i].N, 4, 1, f) != 1 || fread(&r->m[i].K, 4, 1, f) != 1 || fread(&r->m[i].p00, 8, 1, f) != 1) goto bad;
@@ -68,7 +69,7 @@ g6_rotmap *g6_rotmap_load(const char *path) {
   char tag[2]; uint32_t nd; if (fread(tag, 1, 2, f) != 2 || memcmp(tag, "D1", 2) || fread(&nd, 4, 1, f) != 1 || nd != 2048 || fread(r->d1, 1, 2048, f) != 2048) goto bad;
   fclose(f); return r;
 bad:
-  fprintf(stderr, "[npu_g6] bad rot map %s\n", path); fclose(f); free(r); return NULL;
+  fprintf(stderr, "[npu_g6] bad rot map %s\n", path); fclose(f); rotmap_free(r); return NULL;
 }
 size_t g6_rotmap_p1_size(const g6_rotmap *r) { return r->p1; }
 const int8_t *g6_rotmap_d1(const g6_rotmap *r) { return r->d1; }
@@ -121,8 +122,9 @@ static void i4map_bytemode(g6_i4map *m) {
   for (uint32_t n = 0; n < m->N; ++n) m->Bb[n] = (m->P00 + m->B[n]) >> 1;
   for (uint32_t j = 0; j < m->K / 2; ++j) m->Sb[j] = m->S[2 * j] >> 1;
 }
+static void i4map_free(g6_i4map *m) { for (uint32_t i = 0; m->rb && i < m->nruns; ++i) free(m->rb[i]); free(m->B); free(m->S); free(m->sw); free(m->ro); free(m->rl); free(m->rb); free(m->Bb); free(m->Sb); free(m); }
 g6_i4map *g6_i4map_load(const char *path) {
-  FILE *f = fopen(path, "rb"); if (!f) return NULL; char mg[8]; g6_i4map *m = calloc(1, sizeof *m); int ok = 1;
+  FILE *f = fopen(path, "rb"); if (!f) return NULL; char mg[8]; g6_i4map *m = calloc(1, sizeof *m); int ok = 1; if (!m) { fclose(f); return NULL; }
   ok &= fread(mg, 1, 8, f) == 8 && !memcmp(mg, "G6I4MAP1", 8);
   ok &= ok && fread(&m->p1, 4, 1, f) == 1 && fread(&m->N, 4, 1, f) == 1 && fread(&m->K, 4, 1, f) == 1 && fread(&m->P00, 8, 1, f) == 1;
   ok = ok && m->N && m->K && m->N <= MAP_DIM && m->K <= MAP_DIM;
@@ -132,7 +134,7 @@ g6_i4map *g6_i4map_load(const char *path) {
     for (uint32_t i = 0; ok && i < m->nruns; ++i) { ok &= fread(&m->ro[i], 4, 1, f) == 1 && fread(&m->rl[i], 4, 1, f) == 1 && map_run(m->p1, m->ro[i], m->rl[i]);
       if (ok) { m->rb[i] = malloc(m->rl[i] + 1u); ok = m->rb[i] && fread(m->rb[i], 1, m->rl[i], f) == m->rl[i]; } } }
   for (uint32_t i = 0; ok && i < m->N; ++i) ok = map_scale(m->p1, m->sw[i]);
-  fclose(f); if (!ok) { free(m); return NULL; } i4map_bytemode(m); return m;
+  fclose(f); if (!ok) { i4map_free(m); return NULL; } i4map_bytemode(m); return m;
 }
 size_t g6_i4map_p1_size(const g6_i4map *m) { return m->p1; }
 int g6_i4map_N(const g6_i4map *m) { return (int)m->N; }

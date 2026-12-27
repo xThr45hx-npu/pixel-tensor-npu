@@ -43,8 +43,8 @@ spm *spm_load(const char *path) {
   FILE *f = fopen(path, "rb"); if (!f) { perror(path); return NULL; }
   fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
   if (n <= 0) { fclose(f); return NULL; }
-  spm *m = calloc(1, sizeof *m); m->raw = malloc(n); if (!m->raw || fread(m->raw, 1, n, f) != (size_t)n) { fclose(f); return NULL; } fclose(f);
-  m->bos = 1; m->eos = 2; m->unk = 0; m->escape_ws = 1; m->add_dummy_prefix = 1; int cap = 1024; m->p = malloc(sizeof(piece) * cap);
+  spm *m = calloc(1, sizeof *m); if (m) m->raw = malloc(n); const int got = m && m->raw && fread(m->raw, 1, n, f) == (size_t)n; fclose(f); if (!got) goto no;
+  m->bos = 1; m->eos = 2; m->unk = 0; m->escape_ws = 1; m->add_dummy_prefix = 1; int cap = 1024; m->p = malloc(sizeof(piece) * cap); if (!m->p) goto no;
   const uint8_t *q = m->raw, *e = m->raw + n, *b; int fl, w, bl; uint64_t v;
   while (next_field(&q, e, &fl, &w, &v, &b, &bl) > 0) {
     if (fl == 1 && w == 2) {                                 // SentencePiece { 1 piece, 2 score, 3 type }
@@ -58,19 +58,19 @@ spm *spm_load(const char *path) {
       const uint8_t *q2 = b, *e2 = b + bl, *b2; int f2, w2, bl2; uint64_t v2;
       while (next_field(&q2, e2, &f2, &w2, &v2, &b2, &bl2) > 0) {
         if (w2 != 0) continue;
-        if (f2 == 3 && v2 != 2) { fprintf(stderr, "spm: model_type %d is not BPE\n", (int)v2); return NULL; }
+        if (f2 == 3 && v2 != 2) { fprintf(stderr, "spm: model_type %d is not BPE\n", (int)v2); goto no; }
         if (f2 == 35) m->byte_fallback = (int)v2; else if (f2 == 40) m->unk = (int)v2; else if (f2 == 41) m->bos = (int)v2; else if (f2 == 42) m->eos = (int)v2;
       }
     } else if (fl == 3 && w == 2) {                          // NormalizerSpec: 1 name, 2 charsmap, 3 add_dummy_prefix, 5 escape_whitespaces
       const uint8_t *q2 = b, *e2 = b + bl, *b2; int f2, w2, bl2; uint64_t v2;
       while (next_field(&q2, e2, &f2, &w2, &v2, &b2, &bl2) > 0) {
-        if (f2 == 1 && w2 == 2 && !(bl2 == 8 && !memcmp(b2, "identity", 8))) { fprintf(stderr, "spm: normalizer '%.*s' not supported (identity only)\n", bl2, b2); return NULL; }
-        if (f2 == 4 && w2 == 0 && v2) { fprintf(stderr, "spm: remove_extra_whitespaces not supported\n"); return NULL; }
+        if (f2 == 1 && w2 == 2 && !(bl2 == 8 && !memcmp(b2, "identity", 8))) { fprintf(stderr, "spm: normalizer '%.*s' not supported (identity only)\n", bl2, b2); goto no; }
+        if (f2 == 4 && w2 == 0 && v2) { fprintf(stderr, "spm: remove_extra_whitespaces not supported\n"); goto no; }
         if (f2 == 3 && w2 == 0) m->add_dummy_prefix = (int)v2; else if (f2 == 5 && w2 == 0) m->escape_ws = (int)v2;
       }
     }
   }
-  if (!m->n) { fprintf(stderr, "%s: no tokens in it\n", path); return NULL; }
+  if (!m->n) { fprintf(stderr, "%s: no tokens in it\n", path); goto no; }
   uint32_t hs = 1; while (hs < (uint32_t)m->n * 2) hs <<= 1; m->hmask = hs - 1; m->ht = malloc(sizeof(int32_t) * hs); memset(m->ht, 0xff, sizeof(int32_t) * hs);
   for (int i = 0; i < 256; ++i) m->byte_id[i] = -1;
   m->ctr = 1024; m->tr = malloc(sizeof(tnode) * m->ctr); m->tr[0] = (tnode){-1, -1, -1, 0}; m->ntr = 1;
@@ -83,6 +83,8 @@ spm *spm_load(const char *path) {
     if (pc->type == T_USER) { int nd = 0; for (int k = 0; k < pc->len; ++k) nd = trie_child(m, nd, pc->s[k], 1); m->tr[nd].id = i; }
   }
   return m;
+no:
+  spm_free(m); return NULL;
 }
 static int one_char_len(uint8_t c) { return "\1\1\1\1\1\1\1\1\1\1\1\1\2\2\3\4"[c >> 4]; }
 typedef struct { int left, right, size; float score; } spair;
