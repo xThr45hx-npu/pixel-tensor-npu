@@ -1,0 +1,21 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'io.github.xthr45hx.lfmstudio'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'io.github.xthr45hx.lfmstudio'
+        minSdk 35
+        targetSdk 36            // 37 and up must declare the NPU in the manifest: see README.md
+        versionCode 1
+        versionName '0.1'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+    // One fixed test key, so that a new build installs over the old one and the 7.7 GB model stays. It is public: test builds only.
+    signingConfigs {
+        debug { storeFile file('../test-only.p12'); storeType 'PKCS12'; storePassword 'android'; keyAlias 'test'; keyPassword 'android' }
+    }
+    // The server is a program, started from the app's native library folder: it has to be unpacked at install.
+    packaging { jniLibs { useLegacyPackaging true } }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}
