@@ -53,7 +53,7 @@ struct lfm_engine {
   g6_buf *xin, *cosb, *sinb, *zE, *zw, *lg, *nid;
   int nbk, ctx; void *grb[NBK][NLMAX], *pgb[NBK][NLMAX]; g6_buf *maskb[NBK], *pmaskb[NBK][8]; int mlastb[NBK][8]; g6_buf *p1c[NLMAX][8]; int np1c[NLMAX];   /* cache buckets; shared attention p1 buffers */
   g6_buf *x2[NLMAX], *cs[NLMAX][2], *csr[NLMAX], *ein[NLMAX], *xrv[NLMAX], *idv[NLMAX], *eout[NLMAX], *Ev[NLMAX], *wb[NLMAX];
-  g6_buf *kc[NLMAX], *ks[NLMAX], *vc[NLMAX], *vs[NLMAX], *kn[NLMAX], *vn[NLMAX]; int v8[NLMAX];
+  g6_buf *kc[NLMAX], *ks[NLMAX], *vc[NLMAX], *vs[NLMAX], *kn[NLMAX], *vn[NLMAX]; int v8[NLMAX], k8[NLMAX];   /* cache formats: 1 = int8, 0 = packed uint4 */
   g6_buf *cur[NLMAX], *pcs[NLMAX][2][8]; int pbank, canon, body; snap *asn; int nasn;
   int n_past, pf_min, kv_hi, head_ok; int32_t *hist; float *logits; int logits_ok;   // kv_hi: mirror cells [0, kv_hi) may hold data; head_ok: logits / argmax belong to the last token
   snap snaps[NSNAP]; int snap_next_p, snap_next_s;
@@ -125,7 +125,8 @@ static void quant_v(const float *v, uint8_t *pk, float *s) {
 }
 static void kv_write(lfm_engine *e, int l, const float *K, const float *V, int pos) {   // one token's K/V rows (8 heads) into the mirror
   for (int h = 0; h < KVH; ++h) { const size_t cell = (size_t)(pos / SEG) * KVH * SEG + (size_t)h * SEG + pos % SEG; int8_t q8[HD]; uint8_t q4[HD / 2]; float s1, s2;
-    quant_k(K + h * HD, q8, &s1); memcpy((int8_t *)e->kc[l]->host + cell * HD, q8, HD); memcpy((float *)e->ks[l]->host + cell, &s1, 4);
+    if (e->k8[l]) { quant_k(K + h * HD, q8, &s1); memcpy((int8_t *)e->kc[l]->host + cell * HD, q8, HD); } else { quant_v(K + h * HD, q4, &s1); memcpy((uint8_t *)e->kc[l]->host + cell * (HD / 2), q4, HD / 2); }   /* uint4 K: the rows arrive rotated */
+    memcpy((float *)e->ks[l]->host + cell, &s1, 4);
     if (e->v8[l]) { quant_k(V + h * HD, q8, &s2); memcpy((int8_t *)e->vc[l]->host + cell * HD, q8, HD); } else { quant_v(V + h * HD, q4, &s2); memcpy((uint8_t *)e->vc[l]->host + cell * (HD / 2), q4, HD / 2); }
     memcpy((float *)e->vs[l]->host + cell, &s2, 4); }
   if (pos + 1 > e->kv_hi) e->kv_hi = pos + 1;
@@ -322,7 +323,8 @@ lfm_engine *lfm_open(const lfm_opts *o) {
       else for (int g = 0; g < e->nseg; ++g) { e->kcv[l][g] = g6_view(d, e->kc[l], g * z5, z5); e->ksv[l][g] = g6_view(d, e->ks[l], g * z6, z6); e->vcv[l][g] = g6_view(d, e->vc[l], g * z7, z7); e->vsv[l][g] = g6_view(d, e->vs[l], g * z8, z8);
         if (!e->kcv[l][g] || !e->ksv[l][g] || !e->vcv[l][g] || !e->vsv[l][g]) { fprintf(stderr, "[lfm] mirror views L%d seg %d\n", l, g); return NULL; } }
       if (e->lng) { e->xa[l] = alloc0(d, D * 4); if (g6_in_size(e->lapre[l], 0) != D * 4 || g6_out_size(e->lapre[l], 1) != (size_t)KVH * 4 * HD * 4 || g6_in_size(e->lseg[2], 1) != z5 || g6_in_size(e->lseg[2], 4) != z8) { fprintf(stderr, "[lfm] long program sizes L%d\n", l); return NULL; } }
-      e->kn[l] = alloc0(d, KVH * HD * 4); e->vn[l] = alloc0(d, KVH * HD * 4); e->v8[l] = z7 == (size_t)KVH * SEG * HD;
+      e->kn[l] = alloc0(d, KVH * HD * 4); e->vn[l] = alloc0(d, KVH * HD * 4); e->v8[l] = z7 == (size_t)KVH * SEG * HD; e->k8[l] = z5 == (size_t)KVH * SEG * HD;
+      if ((!e->k8[l] && z5 != (size_t)KVH * SEG * HD / 2) || (!e->v8[l] && z7 != (size_t)KVH * SEG * HD / 2) || z6 != (size_t)KVH * SEG * 4 || z8 != z6) { fprintf(stderr, "[lfm] layer %d: these programs keep the attention cache in a format this engine cannot write (K %zu, V %zu bytes)\n", l, z5, z7); return NULL; }
       if (e->gfz[l] && (g6_in_size(e->gfz[l], 5) != z5 || g6_in_size(e->gfz[l], 6) != z6 || g6_in_size(e->gfz[l], 7) != z7 || g6_in_size(e->gfz[l], 8) != z8 || g6_in_size(e->gfz[l], 9) != (size_t)4 * e->fzB * 4)) { fprintf(stderr, "[lfm] fused attention sizes L%d\n", l); return NULL; }
       if (!e->dch) for (int k = 0; k < e->nbk; ++k) if (g6_in_size(e->grb[k][l], 5) != (size_t)KVH * SEG * HD || g6_in_size(e->grb[k][l], 9) != (size_t)4 * BKS[k] * 4) { fprintf(stderr, "[lfm] attn sizes L%d bucket %d\n", l, BKS[k]); return NULL; } }
   }
@@ -567,7 +569,7 @@ static void zero_kv_from(lfm_engine *e, int pos) {    // stale cells change an E
   if (pos >= e->kv_hi) return;                         // (measured, leak/job2.sh); zero them so a truncated state = a fresh one
   for (int p0 = pos; p0 < e->kv_hi; p0 = (p0 / SEG + 1) * SEG) { const int p1 = (p0 / SEG + 1) * SEG < e->kv_hi ? (p0 / SEG + 1) * SEG : e->kv_hi, nk = p1 - p0;   /* per segment */
     for (int l = 0; l < e->nl; ++l) if (is_attn(l)) for (int h = 0; h < KVH; ++h) { const size_t c0 = (size_t)(p0 / SEG) * KVH * SEG + (size_t)h * SEG + p0 % SEG;
-      memset((int8_t *)e->kc[l]->host + c0 * HD, 0, (size_t)nk * HD); memset((float *)e->ks[l]->host + c0, 0, (size_t)nk * 4); memset((float *)e->vs[l]->host + c0, 0, (size_t)nk * 4);
+      if (e->k8[l]) memset((int8_t *)e->kc[l]->host + c0 * HD, 0, (size_t)nk * HD); else memset((uint8_t *)e->kc[l]->host + c0 * (HD / 2), 0, (size_t)nk * (HD / 2)); memset((float *)e->ks[l]->host + c0, 0, (size_t)nk * 4); memset((float *)e->vs[l]->host + c0, 0, (size_t)nk * 4);
       if (e->v8[l]) memset((int8_t *)e->vc[l]->host + c0 * HD, 0, (size_t)nk * HD); else memset((uint8_t *)e->vc[l]->host + c0 * (HD / 2), 0, (size_t)nk * (HD / 2)); } }
   __sync_synchronize(); e->kv_hi = pos;
 }
