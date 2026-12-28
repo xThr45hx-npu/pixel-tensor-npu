@@ -3,8 +3,9 @@
 An Android app that runs [LFM2.5-8B-A1B](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6) on the NPU of a Pixel 11 with 16 GB: no root, no Termux.
 It downloads the model, starts [`lfm_serve`](../../models/lfm2_onecall/README.md) and shows its chat page.
 
-**Status: built, not yet run on a phone.** The same server, started the same way from Termux without root, is what the numbers in its README come from. New
-here, and to be tried first: starting it from an app of its own that targets Android 16.
+**Status: runs on a Pixel 11 Pro XL** (Android 17, 2026-12-28): the 7.7 GB download took about 4 minutes, the model loaded with 32,768 tokens of context, and
+chats over several turns worked, all as a normal app user through Google's Tachyon service. That phone is rooted with SELinux permissive. Not tested yet:
+SELinux enforcing, a phone that was never rooted, speed and heat over a long chat.
 
 ## Install
 Builds are made by GitHub (workflow "LFM Studio app"). In Termux, with `gh` signed in:
