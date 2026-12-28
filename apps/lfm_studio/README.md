@@ -4,8 +4,8 @@ An Android app that runs [LFM2.5-8B-A1B](https://huggingface.co/xThr45hx/LFM2.5-
 It downloads the model, starts [`lfm_serve`](../../models/lfm2_onecall/README.md) and shows its chat page.
 
 **Status: runs on a Pixel 11 Pro XL** (Android 17, 2026-12-28): the 7.7 GB download took about 4 minutes, the model loaded with 32,768 tokens of context, and
-chats over several turns worked, all as a normal app user through Google's Tachyon service. That phone is rooted with SELinux permissive. Not tested yet:
-SELinux enforcing, a phone that was never rooted, speed and heat over a long chat.
+chats over several turns worked, all as a normal app user through Google's Tachyon service. It works with SELinux enforcing too, no denials logged:
+29.9 tok/s in a 64-token answer, 16 s for a repeated load. Not tested yet: a phone that was never rooted, speed and heat over a long chat.
 
 ## Install
 Builds are made by GitHub (workflow "LFM Studio app"). In Termux, with `gh` signed in:
