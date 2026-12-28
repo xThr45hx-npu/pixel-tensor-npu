@@ -101,5 +101,5 @@ own answer. ONNX Runtime's own CPU provider was switched off for the test (`sess
 [EmbeddingGemma-300M-Tensor-G4-A17](https://huggingface.co/xThr45hx/EmbeddingGemma-300M-Tensor-G4-A17) is a model to try it with: two NPU programs in one
 file, word IDs in, 2 of 2 sentences the same in all three (without root).
 
-**Not tested:** a Pixel 8 (Tensor G3), an unrooted phone, a normal Android app, other versions of the runtimes. If you try one of
+**Not tested with these plug-ins:** a Pixel 8 (Tensor G3; the library under them [runs there](../../TESTED.md)), an unrooted phone, a normal Android app, other versions of the runtimes. If you try one of
 these, please tell us in an issue.

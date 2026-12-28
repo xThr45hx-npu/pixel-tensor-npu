@@ -32,8 +32,8 @@ Options: `-n` max new tokens, `-t` temperature (0 = greedy, the default), `-k` t
 
 ## Pixel 8 (Tensor G3), without root
 
-The G3 build of the same model goes through the same program. **It has not run on a Tensor G3 phone through this library yet:** on a Pixel 9 it gives the
-same text as the G4 build, and on a Pixel 8a (not rooted) the file itself runs with Google's LiteRT-LM. Reports are welcome, failures too.
+The G3 build of the same model goes through the same program. **It runs on a Pixel 8:** [a user](https://github.com/xThr45hx-npu/pixel-tensor-npu/issues/4#issuecomment-8034805361) built it in Termux and got 21.7 tok/s, without root and with SELinux enforcing,
+multi-turn chat included. On a Pixel 9 it gives the same text as the G4 build.
 
 **Older Pixel 8 client libraries:** Google's NPU client library on the phone has a version of its own, printed at the start (`southbound 0.14` on a Pixel 8a). Below 0.15 it cannot take buffers the usual
 way, so this program then uses AHardwareBuffers. **That should work now, but nobody has confirmed it on such a phone yet**: it was tested by forcing the old path on a Pixel 9 (`G4_SB_VERSION=0.14`), with the same

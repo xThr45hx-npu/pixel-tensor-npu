@@ -89,7 +89,7 @@ never opened. The library loads the programs through the public vendor library `
   LFM2.5-8B-A1B the same way as the adb shell user (server and helpers), and the helper test also as a plain app user.
 - **Against Google's app:** Edge Gallery 1.0.25 with the same Gemma 3 G4 file on the NPU, same 17-token prompt, 491 tokens, on battery, three alternating rounds:
   **24.1-24.2 tok/s** here, 21.5 there. First token 323-344 ms here, 320-344 ms there.
-- **Not tested:** a phone that was never rooted (this one is), and the G3 file on a Tensor G3 through this library. Reports are welcome.
+- **Confirmed on a Pixel 8 (Tensor G3)** by [a user](https://github.com/xThr45hx-npu/pixel-tensor-npu/issues/4#issuecomment-8034805361): Gemma 3 1B through this library in Termux, no root, SELinux enforcing, 21.7 tok/s. All reports: [TESTED.md](../TESTED.md).
 
 Notes:
 - `g4_open` prints `using Google's Tachyon service (no root needed)` when it goes this way.
