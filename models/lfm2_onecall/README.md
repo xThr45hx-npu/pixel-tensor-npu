@@ -117,6 +117,6 @@ for the whole phone, same time to the next answer (0.24 against 0.23 s).
 | `get_model.sh` | downloads the model files from Hugging Face, resumes, checks them |
 | `chat.c`, `chat.h` | chat template in C (byte-identical to llama-server's rendering on 12 agent-style prompts) and the tool-call parser |
 | `tok.c`, `tok.h`, `unicode_flags.h` | byte-level BPE tokenizer (`tok.bin` from the HF assets) |
-| `pack24.c`, `pack24.h` | experimental LFM2.5-24B-A2B expert packing (not part of the 8B path; no 24B programs are published) |
+| `pack24.c`, `pack24.h` | expert packing for LFM2.5-24B-A2B (programs and how to start it: [LFM2.5-24B-A2B-Tensor_G6](https://huggingface.co/xThr45hx/LFM2.5-24B-A2B-Tensor_G6)) |
 
 cJSON comes from `apps/agentc/`.

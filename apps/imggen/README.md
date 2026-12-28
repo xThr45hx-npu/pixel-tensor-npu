@@ -20,9 +20,9 @@ make            # sd_gen, qwen_gen (clang, links core/src/npu_g6.c; needs zlib)
 
 ## sd_gen (Stable Diffusion 1.5)
 C CLIP BPE tokenizer (matches diffusers), CLIP / UNet / VAE on the NPU, DDIM "trailing" for few-step distilled UNets (batch 1,
-no CFG) or k-Euler + CFG for batch-2 UNets, PNG writer. Run as root:
+no CFG) or k-Euler + CFG for batch-2 UNets, PNG writer. Run as root (tried without root on 2026-12-27: it stops at the text encoder, the no-root loader does not take programs of that kind yet):
 ```sh
-G6_MPS=6 G6_WL_TPU=6 G6_WL_MEM=6 LD_LIBRARY_PATH=/vendor/lib64:/system/lib64 \
+G6_MPS=6 G6_WL_TPU=6 G6_WL_MEM=6 LD_LIBRARY_PATH=/system/lib64:/vendor/lib64 \
   ./sd_gen --models <model dir> --unet <dir>/unet --vae <dir>/vae --clip <dir>/clip -p "a red fox in a snowy forest" -o fox.png
 ```
 `--vae <dir>/taesd` = fast decoder, `--count N` = N seeds per process, `-n "..." --cfg G` = negative prompt (2 UNet calls/step).
@@ -44,7 +44,7 @@ cut a transformer block from 340 to 90 ms.
   on a thread while the text encoder runs (`--wait-te`), and step 0 starts each block as soon as it is registered.
 ```sh
 QWEN_TE_NO_REPACK=1 ./llama-qwen-te te_q4_0_nohead.gguf te.f32 14 "a wooden sign that says \"FRESH EGGS\"" 6
-G6_MPS=6 G6_WL_TPU=6 G6_WL_MEM=6 G6_MONO_READ=1 G6_DROP_FILE_CACHE=1 LD_LIBRARY_PATH=/vendor/lib64:/system/lib64 \
+G6_MPS=6 G6_WL_TPU=6 G6_WL_MEM=6 G6_MONO_READ=1 G6_DROP_FILE_CACHE=1 LD_LIBRARY_PATH=/system/lib64:/vendor/lib64 \
   ./qwen_gen <prog dir> te.f32 -o out.png --seed 100 [--count N]
 ```
 **Text encoder on the NPU** (the default in our wrapper): build `qwen-te` against a llama.cpp with this repo's G6 NPU backend

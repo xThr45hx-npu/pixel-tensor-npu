@@ -13,4 +13,4 @@ One line per real run. A new report goes in here in the same commit that uses it
 | Our no-root code inside [FreeTPU](https://github.com/freesilicon/freetpu/pull/89) | another Pixel 11 Pro XL | no (adb shell user) | enforcing | everything passed | 2026-12-27, FreeTPU's author |
 | LFM Studio (app), LFM2.5-8B-A1B | Pixel 11 Pro XL, Tensor G6 | no (phone is rooted) | permissive | download, loading, multi-turn chat | 2026-12-27, us, [PR #6](https://github.com/xThr45hx-npu/pixel-tensor-npu/pull/6) |
 
-**Only run as root so far:** LFM2.5-24B-A2B, Bonsai 27B, Qwen4 35B, Stable Diffusion on the Tensor G6.
+**Needs root today:** Stable Diffusion on the Tensor G6 (tried without on 2026-12-27: the text encoder does not load), Bonsai 27B, Qwen4 35B. LFM2.5-24B-A2B (without root it loads, but then 16 GB of RAM are not enough, 2026-12-27).

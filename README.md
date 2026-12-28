@@ -20,8 +20,10 @@ own device. (The Tensor G4 runtime in `g4/` goes one step further: raw ioctls, n
 
 **Ready-to-run models (Tensor_G6) on Hugging Face:**
 [`xThr45hx/LFM2.5-8B-A1B-Tensor_G6`](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6) (GGUF + NPU program
-templates for `backends/ggml`) and [`xThr45hx/Bonsai-27B-Tensor_G6`](https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6)
-(compiled NPU programs for `models/bonsai27`).
+templates for `backends/ggml` and `models/lfm2_onecall`), [`xThr45hx/Bonsai-27B-Tensor_G6`](https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6)
+(compiled NPU programs for `models/bonsai27`), [`xThr45hx/LFM2.5-24B-A2B-Tensor_G6`](https://huggingface.co/xThr45hx/LFM2.5-24B-A2B-Tensor_G6) (for `models/lfm2_onecall`)
+and [`xThr45hx/Qwen4-35B-A3B-Tensor_G6`](https://huggingface.co/xThr45hx/Qwen4-35B-A3B-Tensor_G6) (with its own engine, [qwen4-tensor-g6](https://github.com/xThr45hx-npu/qwen4-tensor-g6)).
+Who ran what on which phone, with and without root: [TESTED.md](TESTED.md).
 
 **New: Gemma 4 E4B for Pixel 8, 9, 10 and 11:** [`litert-community/Gemma4-E4B-IT-Tensor-NPU`](https://huggingface.co/litert-community/Gemma4-E4B-IT-Tensor-NPU).
 Text, vision and audio on the NPU, 18 to 22 tok/s on a Pixel 11 Pro XL. These are `.litertlm` files for Google's Edge Gallery and
@@ -139,8 +141,8 @@ LiteRT-LM, so they don't need this runtime. The Pixel 8 and Pixel 10 files still
     per-head programs, NPU attention time 9.3 ms/token lower (12.8 vs 11.0 t/s, on battery). LFM2.5 has 6 attention layers: about
     1.5 ms/token. `G6NPU_ATTN_NOLANES=1` = per-head programs only.
 - **Bonsai-27B (1-bit) end to end on the NPU** (`models/bonsai27`; programs:
-  [`xThr45hx/Bonsai-27B-Tensor_G6`](https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6)): 3.76 GB of weights at ~1.17
-  bits/weight (132 per-layer programs on 2026-11-04; the published set uses the later fused layout, 69 programs + 65 T=4
+  [`xThr45hx/Bonsai-27B-Tensor_G6`](https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6)): 1-bit weights in the chip's own
+  1-bit format since 2026-12-27, Huffman-compressed before (132 per-layer programs on 2026-11-04; the published set uses the later fused layout, 69 programs + 65 T=4
   variants on the same weights), logits match llama.cpp (cos ≥ 0.99997, identical greedy text); decode 4.88 tok/s; 5,462-token needle with
   prefill 13.3 tok/s, ~10 tok/s generation with speculative drafting, 0.49 J per prompt token, 0.13 CPU cores.
   **It has vision too**: ask about a photo on its own chat page (`bonsai-web`) or through an OpenAI-style server.

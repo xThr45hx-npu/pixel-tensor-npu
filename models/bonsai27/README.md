@@ -5,8 +5,8 @@ weight matmul on the G6 NPU. It chats in the terminal, as an OpenAI-style server
 **vision**. llama.cpp is used for the vocabulary (tokenizer / detokenizer) and for the vision encoder.
 
 ## Results (Pixel 11 Pro XL)
-- **69 NPU programs**, plus 65 for four tokens at a time that share their weights. **3.76 GB of weights at
-  ~1.17 bits/weight** (1-bit weights + fp16 scales, Huffman-compressed parameters), all resident in dma-buf. Load about 5 s.
+- **69 NPU programs**, plus 65 for four tokens at a time that share their weights. **1-bit weights in the chip's own 1-bit format,
+  plus fp16 scales** (until 2026-12-26: Huffman-compressed), all resident in dma-buf. Load about 5 s.
 - **Matches llama.cpp** (2026-11-04): "The capital of France is" + 12 greedy tokens (17 positions) vs llama.cpp CPU
   (`ref_logits.c`): same top-1 and top-5 at every position, logit cos ≥ 0.99997, KL ≤ 0.0002, identical greedy text.
 - **Decode 4.88 tok/s** (2026-11-04, plain decode, then still 132 programs): per token NPU 187 ms over 132 calls (~20 GB/s weight streaming), DeltaNet
@@ -18,7 +18,7 @@ weight matmul on the G6 NPU. It chats in the terminal, as an OpenAI-style server
 - **Speculative decoding:** prompt-lookup drafts or PrismML's DSpark drafter (`dspark.c`, CPU trunk, LM head shared with the
   target on the NPU), verified in one T=4 pass.
 
-- **With the drafter** (2026-12-24, greedy, same text every run): a story 6.2 tok/s, code 11.8 tok/s.
+- **With the drafter** (greedy, same text every run): a story 6.2 tok/s, code 11.8 tok/s (2026-12-24, Huffman-compressed weights); 6.4 and 11.7 with the 1-bit weights (2026-12-27).
 
 ## Chat page and vision
 ```sh
@@ -61,7 +61,7 @@ The server needs root (`su`) and listens on the phone only (127.0.0.1).
 ## Not included
 The compiled NPU programs (`desc`/`p0`/`p1`/`p2` parts under `<model_dir>`) are published on Hugging Face:
 [`xThr45hx/Bonsai-27B-Tensor_G6`](https://huggingface.co/xThr45hx/Bonsai-27B-Tensor_G6) (`Bonsai-27B-Tensor_G6/` = the
-`<model_dir>`; fused layout, 4.4 GB incl. the DSpark drafter programs). `attn_w/`, `dn/t4d` and `dn/cm4` were added for this version. The offline tooling that builds them is not part of
+`<model_dir>`; fused layout, 4.7 GB incl. the DSpark drafter programs; since 2026-12-27 with the chip's own 1-bit weights, checked with this engine). `attn_w/`, `dn/t4d` and `dn/cm4` were added for this version. The offline tooling that builds them is not part of
 this repository (see `NOTICE`). The engine runs as root today (`/dev/edgetpu-soc`); the no-root app
 path documented for the LFM backend has not been tried with it yet.
 
