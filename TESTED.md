@@ -17,6 +17,7 @@ One line per real run. A new report goes in here in the same commit that uses it
 | LFM Studio (app), LFM2.5-8B-A1B | Pixel 11 Pro XL, Tensor G6 | no (phone is rooted) | permissive | download, loading, multi-turn chat | 2026-12-27, us, [PR #6](https://github.com/xThr45hx-npu/pixel-tensor-npu/pull/6) |
 | `jax.jit` through `backends/pjrt` (10 simple steps, 4-bit matrix) | Pixel 11 Pro XL, Tensor G6 | yes | permissive | off by 3.5e-4 at most | 2026-12-29, us |
 | `torch.compile(backend="tpu")` with torch_tpu, and torch_xla 2.9.0, through `backends/pjrt`, x86 under FEX | Pixel 11 Pro XL, Tensor G6 | yes | permissive | adding two arrays, exact | 2026-12-29, us |
+| torch_tpu 0.3.0 built for ARM, PyTorch 2.15.0, through `backends/pjrt`, native, no FEX (`tests/torch_tpu_arm.py`) | Pixel 11 Pro XL, Tensor G6 | yes | permissive | adding two arrays, exact; an unknown step stops with its name | 2026-12-30, us |
 | `torch.compile` with `backends/pytorch`, native in Termux | Pixel 11 Pro XL, Tensor G6 | yes | permissive | whole transformer layer (width 2,048, 32 / 8 heads, 16 words), off by 1.2e-4 | 2026-12-29, us |
 
 **Needs root today:** Stable Diffusion on the Tensor G6 (tried without on 2026-12-27: the text encoder does not load), Bonsai 27B, Qwen4 35B. LFM2.5-24B-A2B (without root it loads, but then 16 GB of RAM are not enough, 2026-12-27).

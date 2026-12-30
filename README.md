@@ -166,7 +166,7 @@ LiteRT-LM, so they don't need this runtime. All four files have run on their own
   C OpenAI `/v1/embeddings` server with a C SentencePiece tokenizer (1,680/1,680 lines identical to sentencepiece).
 - **PyTorch and JAX on the Tensor G6, no compiler** (2026-12-29, experiment): `torch.compile(model, backend=tensor_g6)` runs whole
   transformer layers as one NPU call ([`backends/pytorch`](backends/pytorch/README.md)). `jax.jit`, torch_tpu's
-  `torch.compile(backend="tpu")` and torch_xla reach the NPU through a plug-in in `libtpu`'s place, with a small set of steps so far
+  `torch.compile(backend="tpu")` (since 2026-12-30 also without FEX) and torch_xla reach the NPU through a plug-in in `libtpu`'s place, with a small set of steps so far
   ([`backends/pjrt`](backends/pjrt/README.md)). The NPU's instructions are written while the model loads (`kernels/jit`).
 - **LiteRT compiler plugin** (`backends/litert_plugin`) that serves precompiled programs to unchanged LiteRT apps.
 - **LFM3-Omni speech generator** (`apps/lfm3_omni`): depthformer + codec as NPU programs (on-device parity pending).
@@ -219,6 +219,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | 2026-12-12 | LFM2.5 one-call engine: the whole token as one chain of 47 NPU calls (decode ~31 tok/s), batched prefill, segmented attention to 131,072 cells; OpenAI server `lfm_serve` | `models/lfm2_onecall/`, [Hugging Face](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6) `onecall/` |
 | 2026-12-26 | LFM2.5 attention on the NPU at every length, short chats included (`G6NPU_ATTN_MIN` default 1024 → 0): same score as CPU attention on 48 short questions, 6 calls of 0.35 ms per token, writing 4–9 % slower than with CPU attention while the phone is cool (not solved yet: fewer calls), but faster once it is warm. 12 minutes of non-stop short chats on battery, one run each: with NPU attention steady at 14.3 tok/s in the first 3 minutes and 14.2 in the last 3 (battery 37.6 °C), with CPU attention 15.1 → 11.1 tok/s (battery 40.0 °C; that run started 0.6 °C warmer) | `backends/ggml/ggml-g6npu-attn.inc` |
 | 2026-12-29 | PyTorch and JAX without a compiler: `torch.compile` for whole layers, and `jax.jit`, torch_tpu and torch_xla through a PJRT plug-in | `backends/pytorch/`, `backends/pjrt/`, `kernels/jit/` |
+| 2026-12-30 | torch_tpu runs as a native ARM package, no FEX: start script and helper; adding two arrays is exact, larger models not tried yet | `backends/pjrt/torch_tpu.sh`, `backends/pjrt/export/g6tpu.py` |
 
 
 ## Layout
