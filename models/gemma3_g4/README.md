@@ -28,10 +28,11 @@ The tokenizer is `common/spm_bpe.c`; `hf2spm.py` makes its model from the Huggin
     ./gemma3 Gemma3-1B-IT_w4a16_int8kv_aot_ekv4096_G4.litertlm gemma3.spm -v -p "What is the capital of France?"
     ./gemma3 Gemma3-1B-IT_w4a16_int8kv_aot_ekv4096_G4.litertlm gemma3.spm      # chat: one turn per line
 
-Options: `-n` max new tokens, `-t` temperature (0 = greedy, the default), `-k` top-k, `-s` seed, `-v` timings.
+Options: `-n` max new tokens, `-t` temperature, `-k` top-k, `-P` top-p, `-s` seed, `-v` timings. Without `-t`, `-k` and `-P` it uses the settings in the bundle's
+metadata, and if there are none 1.0 / 64 / 0.95, as in Google's Gemma files and Edge Gallery. `-t 0` always takes the likeliest word (this was the default before).
 
-**Long chats with `-t 0` can get stuck** on repeating the last answer. It comes from how the file was converted, not from the phone or this program: a Pixel 8 and a Pixel 9 repeat the
-same words at the same places, Google's LiteRT-LM gets stuck with the G4 file too, and the unquantized model did not in the turns we checked. `-t 1.0 -k 64` helps a lot: 1 repeated answer in 36 (three runs of the first 12 questions), against 7 in 36 at `-t 0.7 -k 40`.
+**Long chats can get stuck** replaying earlier answers, from about the eighth question on. It comes from how the file was converted, not from the phone or this program: a Pixel 8 and a
+Pixel 9 do it at the same places, and Google's LiteRT-LM does it with the G4 file too. Sampling makes the copies less exact but does not cure it. Starting a new chat helps. We are working on it.
 
 ## Pixel 8 (Tensor G3), without root
 

@@ -8,7 +8,8 @@
 // the same KV cache buffers (52 = 26 layers x K, V; K is [4096][256], V [256][4096]) and return the new tokens' K/V
 // rows, which are written into the cache here.
 //
-// usage: gemma3 MODEL.litertlm TOKENIZER.spm [-p PROMPT] [-n MAX_TOKENS] [-t TEMP] [-k TOP_K] [-s SEED] [-v]
+// usage: gemma3 MODEL.litertlm TOKENIZER.spm [-p PROMPT] [-n MAX_TOKENS] [-t TEMP] [-k TOP_K] [-P TOP_P] [-s SEED] [-v]
+//        -t, -k, -P: default = what the bundle's metadata says, else 1.0, 64, 0.95 as in Google's Gemma files; -t 0 = always the likeliest word
 //        without -p: chat, one user turn per line of stdin
 #include "g4_tflite.h"
 #include "spm_bpe.h"
@@ -166,7 +167,47 @@ static const float *feed(const int32_t *tok, int n, int *pos) {
   return p->io[LOGITS];
 }
 
-static float temp; static int topk = 40;
+static float temp = 1.0f, topp = 0.95f; static int topk = 64;
+// The bundle's own sampling settings: LlmMetadata.sampler_params { type, k, p, temperature } in the section of type 5. The file is not trusted.
+static uint32_t rd32(const uint8_t *f, size_t n, size_t o) { uint32_t v = 0; if (n >= 4 && o <= n - 4) memcpy(&v, f + o, 4); return v; }
+static size_t fbf(const uint8_t *f, size_t n, size_t t, int i) {   // offset of FlatBuffer table T's field I, 0 if absent
+  size_t vt = t - (int32_t)rd32(f, n, t); if (vt >= n || (uint32_t)(4 + 2 * i) >= (rd32(f, n, vt) & 0xffff)) return 0;
+  uint32_t o = rd32(f, n, vt + 4 + 2 * i) & 0xffff; return o ? t + o : 0;
+}
+static int varint(const uint8_t *b, size_t n, size_t *i, uint64_t *v) { *v = 0; for (int s = 0; *i < n && s < 64; s += 7) { uint8_t c = b[(*i)++]; *v |= (uint64_t)(c & 127) << s; if (c < 128) return 1; } return 0; }
+static int pb_next(const uint8_t *b, size_t n, size_t *i, int *field, uint64_t *v, const uint8_t **d) {   // next protobuf field: number in V, or V bytes at D
+  uint64_t key; if (*i >= n || !varint(b, n, i, &key)) return 0; *field = (int)(key >> 3); *d = NULL;
+  switch (key & 7) {
+    case 0: return varint(b, n, i, v);
+    case 2: if (!varint(b, n, i, v) || *v > n - *i) return 0; *d = b + *i; *i += *v; return 1;
+    case 5: if (n - *i < 4) return 0; *v = rd32(b, n, *i); *i += 4; return 1;
+    case 1: if (n - *i < 8) return 0; *v = 0; *i += 8; return 1;
+    default: return 0;
+  }
+}
+static int bundle_sampling(const uint8_t *f, size_t n) {   // 1 if the bundle has settings (then in temp, topk, topp)
+  if (n < 64 || memcmp(f, "LITERTLM", 8)) return 0;
+  size_t root = 32 + (size_t)rd32(f, n, 32), a = fbf(f, n, root, 1); if (!a) return 0;
+  size_t v = fbf(f, n, a + rd32(f, n, a), 0); if (!v) return 0; v += rd32(f, n, v);
+  uint32_t ns = rd32(f, n, v); int found = 0;
+  for (uint32_t k = 0; k < ns && k < 256; k++) {
+    size_t e = v + 4 + 4 * (size_t)k, t = e + rd32(f, n, e), b = fbf(f, n, t, 1), z = fbf(f, n, t, 2), y = fbf(f, n, t, 3);
+    if (!b || !z || !y || y >= n || f[y] != 5) continue;
+    uint64_t lo = rd32(f, n, b) | (uint64_t)rd32(f, n, b + 4) << 32, hi = rd32(f, n, z) | (uint64_t)rd32(f, n, z + 4) << 32; if (lo >= hi || hi > n) continue;
+    size_t i = 0; int fi; uint64_t val; const uint8_t *d;
+    while (pb_next(f + lo, hi - lo, &i, &fi, &val, &d)) if (fi == 4 && d) {
+      size_t j = 0, m = val; int g; uint64_t w; const uint8_t *q;
+      while (pb_next(d, m, &j, &g, &w, &q)) {
+        float x; uint32_t u = (uint32_t)w; memcpy(&x, &u, 4); if (q) continue;
+        if (g == 1) { found = w != 0; if (w == 3) temp = 0; }                       // 3 = greedy
+        else if (g == 2 && w >= 1 && w <= 1024) topk = (int)w;
+        else if (g == 3 && x > 0 && x <= 1) topp = x;
+        else if (g == 4 && x >= 0 && x <= 10) temp = x;
+      }
+    }
+  }
+  return found;
+}
 static int sample(const float *lg) {
   int best = 0;
   if (temp <= 0) { for (int i = 1; i < vocab; i++) if (lg[i] > lg[best]) best = i; return best; }
@@ -177,6 +218,7 @@ static int sample(const float *lg) {
     val[j] = x; idx[j] = i;
   }
   double sum = 0, pr[1024]; for (int i = 0; i < n; i++) sum += pr[i] = exp((val[i] - val[0]) / temp);
+  if (topp < 1) { double c = 0; int m = 0; while (m < n && c < topp * sum) c += pr[m++]; n = m; sum = c; }   // the likeliest words that make up TOP_P
   double r = drand48() * sum; for (int i = 0; i < n; i++) if ((r -= pr[i]) <= 0) return idx[i];
   return idx[n - 1];
 }
@@ -227,16 +269,17 @@ static int load_programs(const uint8_t *f, size_t n) {
 int main(int argc, char **argv) {
   g4_main_env(argv);
   if (argc < 3) {
-    fprintf(stderr, "usage: %s MODEL.litertlm TOKENIZER.spm [-p PROMPT] [-n MAX] [-t TEMP] [-k TOP_K] [-s SEED] [-v]\n", argv[0]);
+    fprintf(stderr, "usage: %s MODEL.litertlm TOKENIZER.spm [-p PROMPT] [-n MAX] [-t TEMP] [-k TOP_K] [-P TOP_P] [-s SEED] [-v]\n", argv[0]);
     return 2;
   }
-  const char *prompt = NULL; int max_new = 1024; long seed = 0;
+  const char *prompt = NULL, *a_t = NULL, *a_k = NULL, *a_p = NULL; int max_new = 1024; long seed = 0;
   for (int a = 3; a < argc; a++) {
     if (!strcmp(argv[a], "-v")) verbose = 1;
     else if (a + 1 < argc && !strcmp(argv[a], "-p")) prompt = argv[++a];
     else if (a + 1 < argc && !strcmp(argv[a], "-n")) max_new = atoi(argv[++a]);
-    else if (a + 1 < argc && !strcmp(argv[a], "-t")) temp = (float)atof(argv[++a]);
-    else if (a + 1 < argc && !strcmp(argv[a], "-k")) topk = atoi(argv[++a]);
+    else if (a + 1 < argc && !strcmp(argv[a], "-t")) a_t = argv[++a];
+    else if (a + 1 < argc && !strcmp(argv[a], "-k")) a_k = argv[++a];
+    else if (a + 1 < argc && !strcmp(argv[a], "-P")) a_p = argv[++a];
     else if (a + 1 < argc && !strcmp(argv[a], "-s")) seed = atol(argv[++a]);
   }
   srand48(seed ? seed : (long)g4_now_ms());
@@ -247,6 +290,11 @@ int main(int argc, char **argv) {
   const uint8_t *f = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
   if (f == MAP_FAILED) { perror("mmap"); return 1; }
   double t0 = g4_now_ms();
+  int own = bundle_sampling(f, st.st_size);
+  if (a_t) temp = (float)atof(a_t);
+  if (a_k) topk = atoi(a_k);
+  if (a_p) topp = (float)atof(a_p);
+  if (verbose) fprintf(stderr, "sampling: temperature %.2f, top-k %d, top-p %.2f (%s%s)\n", temp, topk, topp, own ? "from the bundle" : "Gemma's usual settings, the bundle has none", a_t || a_k || a_p ? ", changed by you" : "");
 
   g4_tfl_tensor E;
   if (!(emb_bits = find_embedder(f, st.st_size, &E)) || E.nscale != E.shape[0]) { fprintf(stderr, "not a Gemma 3 G4 bundle\n"); return 1; }
