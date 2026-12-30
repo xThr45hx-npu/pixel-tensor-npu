@@ -25,3 +25,5 @@ backends, tools, apps, models/*/ code, docs). It does not cover:
   offline tooling that builds the programs are not included. g4/backends/ggml/llama-kv-restore-hook.patch is a patch to
   llama.cpp (MIT, The ggml authors).
 - apps/agentc/cJSON.c, cJSON.h (also used by models/bonsai27): cJSON (MIT, Copyright (c) 2009-2017 Dave Gamble and cJSON contributors).
+- backends/pjrt/inc/pjrt_c_api.h: the PJRT C interface from OpenXLA (Apache-2.0, Copyright 2022 The OpenXLA Authors), unchanged.
+- kernels/jit, kernels/expert and backends/pytorch are built with the packet encoders of FreeTPU (Apache-2.0, https://github.com/freesilicon/freetpu), which are not included.

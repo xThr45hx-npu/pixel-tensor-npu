@@ -1,0 +1,60 @@
+// JIT blocks for the steps between the matrices, one row per tile: 16 rows of PER values (PER a multiple of 32, at most 2,048), f32 in and out. Every tile takes its own row, computes in f16 and writes the row back.
+// add, multiply, SiLU(g) x u, normalize (sum of squares, then x * w * r), position rotation. Packet builders: kernels/expert/gen.hpp, FreeTPU encoders (Apache-2.0).
+#pragma once
+#include "gen.hpp"
+namespace jit {
+using namespace gen;
+struct Rows : Gen {
+  using Gen::chunks;
+  struct Place { uint32_t chunk, off, input /* 0, 1, .. ; 255 = output */, bytes; }; std::vector<Place> places; uint32_t inputs = 0;
+  enum : uint32_t { LAND = 0 /* 32 KB */, S0 = 32768, OUT = S0 + 10 * 4096, TOP = OUT + 8192 };
+  static uint32_t slot(uint32_t i) { return S0 + i * 4096; }
+  Rows() { P.K = 32768; P.N = 1024; P.bits = 4; P.cores = 4; P.cells = 16; P.rows = 16; P.ccores = 4; P.obase = OUT; P.last = false; P.blocks = 1; P.scale = 1.f; L = {P}; }
+  void sync() { wait_all(); fence(0xffff, FPlain); barrier(0xffff, 0xf9, false); }
+  void start() { open(); sync_reg(0xffff, 33); fence(0xffff, FReg); barrier(0xffff, 0xff, true); fence(0xffff, FStart); open(); barrier(0xffff, 0xf9, false); wait_all(); fence(0xffff, FPlain); }
+  void land(uint32_t to, uint32_t n) { load(0, n, false, true, to); }
+  void load(uint32_t s, uint32_t n, bool same = false, bool raw32 = false, uint32_t at = LAND) {                                   // n f32 values per tile (a multiple of 16) -> f16 in slot s; same: all tiles get the same n values
+    const uint32_t b = n * 4, all = same ? b : 16 * b; open(); places.push_back({uint32_t(chunks.size() - 1), 0, inputs++, 0}); dma(2, 1 + inputs, all, false); open(); const Ring r{1, 14, all / 64}; pop(false, r, wunits); infeed(false, r, 2, 0xffff, 2, wunits); wunits += r.units;
+    for (uint32_t t = 0; t < (same ? 1u : 16u); ++t) { RingReceiveDesc d; d.header.tile_mask = same ? 0xffffu : 1u << t; d.header.seq = seq++; d.destination.base = at; d.destination.loops[0] = {64, b / 64 - 1, true}; d.destination.tail_bytes_m1 = d.destination.beat_bytes_m1 = 63; d.produce = {true, 0}; d.channel_mask = 2; d.filter_a = {1, 0}; if (!same) d.filter_b = {t * b, 0, (15 - t) * b}; d.core_mask = 1; put(d); }
+    ++f17; sync(); if (raw32) return;
+    const uint32_t tr = n / 16; for (uint32_t c = 0; c < 4; ++c) { base_reg(0xffff, 0, 1u << c, LAND + c * tr * 16); base_reg(0xffff, 2, 1u << c, slot(s) + c * tr * 8); }
+    TensorOpDesc o; o.opcode = TensorOpcode::PARTIAL_SUM_ADD; o.header.tile_mask = 0xffff; o.header.seq = seq++; o.header.base_register_enable = 5; o.trips[1] = tr - 1; o.activation.loops[0] = {16, tr - 1, true}; o.activation.tail_mask = 2; o.activation.tail_bytes_m1 = o.activation.beat_bytes_m1 = 15; o.output.loops[0] = {8, 0, true}; o.output.loops[1] = {8, tr - 1, tr > 1}; o.output.tail_bytes_m1 = o.output.beat_bytes_m1 = 7;
+    o.accumulator.loops[0].step = 1; o.accumulator.loops[1].trip = tr - 1; if (tr > 1) { o.accumulator.ring_loop = 1; o.accumulator.ring_size = 4; } base(o, 4, false, 0); put(o); barrier(0xffff, 0xf9, false); }
+  void base(TensorOpDesc &o, uint32_t cells, bool f32, uint32_t curve_lo, uint32_t cores = 0xf) { o.produce_output = {true, 1}; o.mode_2220 = 1; o.mode_2222 = true; o.core_mask = cores; o.activation_type = o.weight_type = OperandType::FP16; o.gemm_loop_depth = 1; o.active_cells_a_m1 = o.active_cells_b_m1 = cells - 1; o.output_type = f32 ? OutputType::FP32 : OutputType::FP16; o.scale_bits = 0x3f800000; o.clamp_max_bits = 0x7f800000; o.clamp_min_bits = curve_lo ? curve_lo : 0xff800000; if (curve_lo) o.mode_2367 = 1; }
+  // Loop 0 adds up `terms` products, loop 1 moves on to the next output. Mode bit 2219 must be 0 here: with it (as in the compiled 0x040 and 0x240) a zero or an f16 number below 2^-14 is read as about 1 and damages the value four places on. The other accumulator fields made no difference in 16 combinations (2026-12-28).
+  void summing(TensorOpDesc &o, uint32_t terms, uint32_t trips) { o.reduction_loop_mask = 1; o.accumulator.loops[0] = {0, terms - 1, false}; o.accumulator.loops[2].trip = trips - 1; if (trips > 1) { o.accumulator.ring_loop = 2; o.accumulator.ring_size = 4; } o.produce_accumulator = {true, 2}; }
+  // to[j] = sum over i < terms of a[i * da + j * 16], f32 in, 4 values x cores per j; f32 or f16 out. The step that turns f32 into f16, with more than one term
+  void sum(uint32_t a, int32_t da, uint32_t to, uint32_t terms, uint32_t trips, bool f32) { const uint32_t es = f32 ? 4 : 2; for (uint32_t c = 0; c < 4; ++c) { base_reg(0xffff, 0, 1u << c, a + c * trips * 16); base_reg(0xffff, 2, 1u << c, to + c * trips * 4 * es); }
+    TensorOpDesc o; o.opcode = TensorOpcode::PARTIAL_SUM_ADD; o.header.tile_mask = 0xffff; o.header.seq = seq++; o.header.base_register_enable = 5; o.trips[0] = terms - 1; o.trips[1] = trips - 1; o.activation.loops[0] = {da, terms - 1, true}; o.activation.loops[1] = {16, trips - 1, true}; o.activation.tail_mask = 2; o.activation.tail_bytes_m1 = o.activation.beat_bytes_m1 = 15;
+    o.output.loops[0] = {int32_t(4 * es), 0, true}; o.output.loops[1] = {int32_t(4 * es), trips - 1, true}; o.output.tail_bytes_m1 = o.output.beat_bytes_m1 = 4 * es - 1; base(o, 4, f32, 0); summing(o, terms, trips); put(o); barrier(0xffff, 0xf9, false); }
+  struct Op { uint32_t a; int32_t da; int32_t astep; uint32_t b; int32_t db; int32_t bstep; bool one; /* one: every core reads the same 8 values of b */ uint32_t to, ostep; uint32_t terms, trips; uint32_t cores; bool f32; uint32_t curve_lo; float scale = 1.f; };
+  // to[j] = sum over i < terms of a[i * da + j * astep] * b[i * db + j * bstep], 8 values x cores per j
+  void op(const Op &q) { const uint32_t es = q.f32 ? 4 : 2; for (uint32_t c = 0; c < q.cores; ++c) { base_reg(0xffff, 0, 1u << c, q.a + c * 16); base_reg(0xffff, 1, 1u << c, q.b + (q.one ? 0 : c * 16)); base_reg(0xffff, 2, 1u << c, q.to + c * 8 * es); }
+    TensorOpDesc o; o.opcode = TensorOpcode::PARALLEL_DOT_PRODUCT; o.header.tile_mask = 0xffff; o.header.seq = seq++; o.header.base_register_enable = 7; o.trips[0] = q.terms - 1; o.trips[1] = q.trips - 1; const bool many = q.terms > 1;
+    o.activation.loops[0] = {many ? q.da : 16, q.terms - 1, true}; o.activation.loops[1] = {q.astep, q.trips - 1, q.trips > 1 && q.astep}; o.activation.tail_mask = 2; o.activation.tail_bytes_m1 = o.activation.beat_bytes_m1 = 15; o.weight.loops[0] = {many ? q.db : 16, q.terms - 1, !many || q.db != 0}; o.weight.loops[1] = {q.bstep, q.trips - 1, q.trips > 1 && q.bstep};
+    o.output.loops[0] = {int32_t(8 * es), 0, true}; o.output.loops[1] = {int32_t(q.ostep), q.trips - 1, q.trips > 1}; o.output.tail_bytes_m1 = o.output.beat_bytes_m1 = 8 * es - 1; base(o, 8, q.f32, q.curve_lo, (1u << q.cores) - 1); o.element_mode = 4; memcpy(&o.scale_bits, &q.scale, 4);
+    if (!many) { o.accumulator.loops[0].step = 1; o.accumulator.loops[1].trip = q.trips - 1; if (q.trips > 1) { o.accumulator.ring_loop = 1; o.accumulator.ring_size = 4; } }
+    else summing(o, q.terms, q.trips);
+    put(o); barrier(0xffff, 0xf9, false); }
+  void store(uint32_t n) { const uint32_t b = n * 4; wait_all(); fence(0xffff, FPlain); barrier(0xffff, 0xff, true); fence(0xffff, FStart); barrier(0xffff, 0xf9, false); open();
+    for (uint32_t t = 0; t < 16; ++t) { RingTransmitDesc x; x.header.tile_mask = 1u << t; x.header.seq = seq++; x.source.base = OUT; x.source.loops[0] = {64, b / 64 - 1, true}; x.source.tail_bytes_m1 = x.source.beat_bytes_m1 = 63; x.produce_a = {true, 0}; x.produce_b = {true, 1}; x.watchers[0].flag = 17; x.watchers[0].target = int32_t(t); x.watchers[0].enable = true; x.channel_mask = 1; x.target_mask = kRingSharedMemoryTarget; put(x);
+      places.push_back({uint32_t(chunks.size() - 1), uint32_t(chunks.back().size()), 255, t * b}); dma(3, 20 + t, b, true); RingOutfeedDesc f; f.seq = seq++; f.bytes = b; f.channel_mask = 1; Bytes y; std::string e; need(encode_ring_outfeed(prof, f, &y, nullptr, &e), e.c_str()); g6::put(y.data(), 301, 3, 0); raw(y); drain_fence(2 * t + 1); }
+    wait_all(); fence(0xffff, FPlain); sync_reg(0xffff, 32); fence(0xffff, FReg); sleep_sync(); fence(0xffff, FEnd); halt(); }
+  // ---- the blocks. In brackets: the inputs in order, values per tile
+  void add32(uint32_t per) { start(); land(0, per); land(per * 4, per); sum(0, int32_t(per * 4), OUT, 2, per / 16, true); store(per); }      // [a per, b per], all in f32
+  void mul(uint32_t per) { start(); load(0, per); load(1, per); op({slot(0), 0, 64, slot(1), 0, 64, false, OUT, 128, 1, per / 32, 4, true, 0}); store(per); }                                                        // [a, b]
+  void swiglu(uint32_t per) { start(); load(0, per); load(1, per); load(2, 16); silu_table(0xf); op({slot(0), 0, 64, slot(2), 0, 0, true, slot(3), 64, 1, per / 32, 4, false, 0xc139999a}); op({slot(3), 0, 64, slot(1), 0, 64, false, OUT, 128, 1, per / 32, 4, true, 0}); store(per); }   // [g, u, ones]
+  void squares(uint32_t per) { start(); load(0, per); op({slot(0), 64, 0, slot(0), 64, 0, false, OUT, 128, per / 32, 1, 4, true, 0}); store(32); }                                                                 // [x]: 32 partial sums of x^2 per row
+  void scale(uint32_t per) { start(); load(0, per); load(1, per, true); load(2, 16); op({slot(0), 0, 64, slot(1), 0, 64, false, slot(3), 64, 1, per / 32, 4, false, 0}); op({slot(3), 0, 64, slot(2), 0, 0, true, OUT, 128, 1, per / 32, 4, true, 0}); store(per); }   // [x, w the same for all, r 16 times per row]
+  void rotate(uint32_t heads, uint32_t hd) { const uint32_t h = hd / 2, hb = h * 2, c = h / 8; need(hd % 16 == 0 && hd <= 64 && heads * hd % 32 == 0, "rotation: 16 to 64 values per head"); start(); load(0, heads * hd); load(1, 2 * hd);                       // [x: heads x hd, table: cos1, -sin1, cos2, sin2, each hd / 2]
+    op({slot(0), int32_t(hb), int32_t(hd * 2), slot(1), int32_t(hb), 0, false, OUT, hd * 4, 2, heads, c, true, 0}); op({slot(0) + hb, -int32_t(hb), int32_t(hd * 2), slot(1) + 2 * hb, int32_t(hb), 0, false, OUT + h * 4, hd * 4, 2, heads, c, true, 0}); store(heads * hd); }
+  // ---- attention with the heads side by side: a row = [hd][rep][8]; 8 key / value heads next to each other fill the 8 lanes of a core, core c takes repetition c. So a sum over hd (or over the words) is finished in its lane, nothing has to be added across lanes.
+  // The order comes for free: the weights of the q, k, v and output matrices are packed in this order.
+  void rotate8(uint32_t rep, uint32_t hd) { const uint32_t H = rep * 8, h = hd / 2; const int32_t row = int32_t(H * 2), far = int32_t(h * H * 2), q = int32_t(h * 16); need(rep >= 1 && rep <= 4 && hd % 16 == 0 && hd * H <= 2048, "rotation: 1 to 4 x 8 heads"); start(); load(0, hd * H); load(1, 16 * hd);   // [x, table per row: cos1, -sin1, cos2, sin2, each hd / 2 values, every value 8 times]
+    op({slot(0), far, row, slot(1), q, 16, true, OUT, H * 4, 2, h, rep, true, 0}); op({slot(0) + uint32_t(far), -far, row, slot(1) + 2 * uint32_t(q), q, 16, true, OUT + h * H * 4, H * 4, 2, h, rep, true, 0}); store(hd * H); }
+  void scores(uint32_t T, uint32_t rep, uint32_t hd) { const uint32_t H = rep * 8; need(T * H <= 2048 && T * hd * 8 <= 8192 && rep <= 4 && hd * H <= 2048, "attention: too many words for one block"); start(); load(0, hd * H); load(4, T * hd * 8, true);   // [q per row, k of all T words, the same for all rows] -> per row [T][rep][8], divided by sqrt(hd)
+    op({slot(0), int32_t(H * 2), 0, slot(4), 16, int32_t(hd * 16), true, OUT, H * 4, hd, T, rep, true, 0, 1.f / __builtin_sqrtf(float(hd))}); store(T * H); }
+  void mix(uint32_t T, uint32_t rep, uint32_t hd) { const uint32_t H = rep * 8; need(T * H <= 2048 && T * hd * 8 <= 8192 && rep <= 4 && hd * H <= 2048, "attention: too many words for one block"); start(); load(0, T * H); load(4, T * hd * 8, true);      // [p per row: T x rep x 8, v of all T words] -> per row [hd][rep][8]
+    op({slot(0), int32_t(H * 2), 0, slot(4), int32_t(hd * 16), 16, true, OUT, H * 4, T, hd, rep, true, 0}); store(hd * H); }
+};
+}  // namespace jit
