@@ -43,10 +43,10 @@ JAX_PLATFORMS=g6 G6_PJRT_PLATFORM=g6 bash run.sh ~/pjrt 60 env -u LD_PRELOAD OPE
 ```
 `run.sh` starts the worker as root for at most the given number of seconds, runs your command and stops it. The worker's messages are in `~/pjrt/run/worker.log`. Without `OPENBLAS_CORETYPE=ARMV8` numpy's float64 matrix product stops with "Illegal instruction" on this chip.
 
-**torch_tpu without FEX:** Google publishes torch_tpu for x86 only, but its source supports ARM. [torch_tpu-aarch64](https://github.com/Thr45hx/torch_tpu-aarch64) builds it on GitHub's ARM machine (unofficial). The package leaves the place of `libtpu` empty, and our library goes there. `PK` is a new, empty folder:
+**torch_tpu without FEX:** Google publishes torch_tpu for x86 only, but its source supports ARM. [torch_tpu-aarch64](https://github.com/Thr45hx/torch_tpu-aarch64) builds it on GitHub's ARM machine and has the package as a [release](https://github.com/Thr45hx/torch_tpu-aarch64/releases) (unofficial). The package leaves the place of `libtpu` empty, and our library goes there. `PK` is a new, empty folder:
 ```sh
 PK=~/torch_arm; PY=$PREFIX/glibc/bin/python3.12; ON="--target $PK --python $PY --python-platform aarch64-manylinux_2_31"
-gh run download 52685126685 -R Thr45hx/torch_tpu-aarch64 -n wheel          # needs a GitHub login; there until 2027-01-29, after that run the build job yourself
+curl -LO https://github.com/Thr45hx/torch_tpu-aarch64/releases/download/v0.3.0.dev20261230051616-aarch64/torch_tpu-0.3.0.dev20261230051616-cp312-cp312-manylinux_2_31_aarch64.whl   # sha256 ac97c2bf1179378d21e014635bcf1cbbaab5161226b341b6ed4241c318a776dd
 uv pip install $ON --no-deps --index-url https://download.pytorch.org/whl/cpu "torch==2.15.0+cpu"
 uv pip install $ON --no-deps torch_tpu-*.whl
 uv pip install $ON --only-binary :all: numpy absl-py frozendict immutabledict typing_extensions sympy networkx jinja2 fsspec filelock setuptools portpicker pyzmq
