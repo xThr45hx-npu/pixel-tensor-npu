@@ -10,15 +10,17 @@
 //        layout file: int32 N, K, C, uint32 base[N], cls[N], off[C*K]; params nibble e = base[n] + off[cls[n]][k]
 //        (byte e>>1, high nibble if e&1, value q+8)
 //   bf16 (G4NPU_W=bf16): f32-weight template (params = bf16), layout element(n,k) = base[n] + (k>>1)*S + (k&1).
-// MUL_MAT with at most G4NPU_MAX_M activation rows (default 1 = decode) runs on the NPU, one call per row; larger batches
-// (prefill) stay on the CPU.
+// MUL_MAT runs on the NPU for any number of activation rows (16-row programs take 16 per call, one-row programs one).
+// G4NPU_MAX_M=n (with G4NPU_ALLOW_CPU=1) leaves batches of more than n rows to the CPU, for comparisons.
+// The NPU does the work: where it cannot (no program for a matrix, experts or attention), llama.cpp stops at start with the reason.
+// G4NPU_ALLOW_CPU=1 (default off) goes on on the CPU with a warning instead (see no_npu).
 // MoE experts (G4NPU_EXPERTS=rot, GGUF with Gnarl's rotated per-channel Q4_0 experts, e.g. npu-recipe-thinkswitch3):
 // MUL_MAT_ID(gate) + MUL_MAT_ID(up) + GLU(swiglu) + MUL_MAT_ID(down) run fused at the down node, per (token, expert):
 // x' = H2048 (d1 . x) / sqrt(2048) on the host; NPU int4 gate|up program (3584 x 2048); host scales + silu(g) * u +
 // blockdiag(H256)/16; NPU int4 down program (2048 x 1792); host scales. The Q4_0 nibbles are used verbatim (row scale = the
 // block scale, required equal across the row). Rotated experts are wrong on the CPU, so every token count is taken.
 // Absorb mode (G4NPU_ABSORB=1, default): the backend also claims every op the CPU backend supports except matmuls without an
-// NPU template (lm_head, batched prefill), and runs those small ops inline on an internal single-thread CPU backend
+// NPU template, and runs those small ops inline on an internal single-thread CPU backend
 // (G4NPU_CPU_THREADS, default 1). The scheduler then sees one long G4NPU segment per token instead of ~160 CPU<->NPU
 // hops (each hop costs a thread-pool wake or a spinning pool: measured 74 ms/token with --poll 0). Use -fa on.
 // Clocks: the G4's DRAM controller (devfreq_mif, interactive governor) follows CPU load and ignores NPU traffic (idles at
@@ -37,7 +39,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,6 +49,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <string>
 #include <unordered_map>
@@ -59,6 +64,21 @@ namespace {
 
 double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 bool verbose() { static int v = getenv("G4NPU_VERBOSE") ? 1 : 0; return v; }
+// The NPU does the work. Where it cannot, stop and say why: a run that slips onto the CPU looks healthy, and is slow and hot.
+// Not meant by this: the small steps between programs (norms, RoPE, router, conv, KV cache), which this backend still does on the CPU.
+bool allow_cpu() { static const bool a = getenv("G4NPU_ALLOW_CPU") && atoi(getenv("G4NPU_ALLOW_CPU")) != 0; return a; }
+__attribute__((format(printf, 1, 2))) void no_npu(const char * fmt, ...) {   // returns only with G4NPU_ALLOW_CPU=1
+    char why[1200]; va_list ap; va_start(ap, fmt); vsnprintf(why, sizeof why, fmt, ap); va_end(ap);
+    static std::mutex mu; std::lock_guard<std::mutex> lk(mu);
+    if (allow_cpu()) {
+        static std::set<std::string> said; if (said.insert(why).second) fprintf(stderr, "g4npu: on the CPU: %s\n", why);   // not the ggml log: llama.cpp mutes that while it plans
+        return;
+    }
+    fflush(stdout);
+    fprintf(stderr, "\ng4npu: STOPPED, this would run on the CPU: %s\n"
+                    "g4npu: G4NPU_ALLOW_CPU=1 allows the CPU where the NPU cannot do it, G4NPU_DISABLE=1 leaves the NPU out.\n", why);
+    fflush(stderr); _exit(1);                                  // no abort(): its backtrace would bury the message
+}
 #define G4LOG(...) do { if (verbose()) { fprintf(stderr, "[g4npu] " __VA_ARGS__); } } while (0)
 
 enum wkind { W_BF16, W_I4 };
@@ -83,7 +103,7 @@ struct state {
     std::vector<tpl> tpls;
     std::unordered_map<const void *, packed *> cache;     // key: weight data pointer
     std::unordered_map<size_t, g4_buf *> bufs;            // I/O buffers shared by size (calls are sequential)
-    int max_m = 1; wkind want = W_I4; bool hr = true; int max_slices = 16, n_resident = 0;
+    int max_m = INT_MAX; wkind want = W_I4; bool hr = true; int max_slices = 16, n_resident = 0;
     bool experts = false; const tpl * t_gu = nullptr, * t_dn = nullptr; g4_model * base_gu = nullptr, * base_dn = nullptr; int n_moe = 0;
     tpl fx; bool has_fx = false; size_t fx_off[4] = {0, 0, 0, 0}; g4_model * base_fx = nullptr; std::vector<moe_client *> mcs; int max_clients = 4; bool no_root = false;   // fused expert program
     struct view_ent { uint64_t key; g4_model * m; uint64_t used; }; std::vector<view_ent> views; uint64_t tick = 0; int max_views = 150; long v_hit = 0, v_miss = 0; std::vector<float> d1; std::unordered_map<const void *, packed_moe *> moe_cache;
@@ -95,7 +115,7 @@ struct state {
     struct kv_mirror { std::vector<g4_buf *> seg; std::vector<uint8_t> written; bool bad = false; };
     std::vector<attn_prog> aps, aps16; int attn_seg = 0;   // aps16: 16-token chunk programs (prompts), same buckets
     std::vector<g4_buf *> b_mask, b_o, b_ml; g4_buf * b_q = nullptr; long n_attn16 = 0; double t_attn16 = 0;
-    bool attn_on = false, attn_warned = false; std::map<int, kv_mirror> kvm;
+    bool attn_on = false; std::map<int, kv_mirror> kvm;
     std::vector<g4_buf *> at_mask, at_o, at_ml; g4_buf * at_q = nullptr; std::vector<std::vector<float>> at_mshadow; std::vector<int> at_mB; long n_attn = 0, n_attn_cpu = 0, n_chk = 0, n_resync = 0; double t_resync = 0; double t_attn = 0, chk_min_cos = 2, chk_sum_cos = 0, chk_max_rel = 0; int attn_check = 0;
     bool async = true; int async_mask = 3; std::unordered_map<const ggml_tensor *, packed *> ready;   // queued submission; MUL_MATs run ahead of their node
     std::map<int, g4_buf *> in_rot[MM_DEPTH], in_plain[MM_DEPTH]; long n_groups = 0;
@@ -163,7 +183,7 @@ bool init_state() {
     if (const char * e = getenv("G4NPU_W")) s.want = strcmp(e, "bf16") ? W_I4 : W_BF16;
     if (const char * e = getenv("G4NPU_HR")) s.hr = atoi(e) != 0;
     std::string kd = kernels_dir(); FILE * f = fopen((kd + "/manifest.txt").c_str(), "r");
-    if (!f) { GGML_LOG_WARN("g4npu: no %s/manifest.txt — backend disabled\n", kd.c_str()); return false; }
+    if (!f) { no_npu("cannot read %s/manifest.txt (set G4NPU_KERNELS to the folder with the NPU programs)", kd.c_str()); return false; }
     char line[512]; int n_bf = 0, n_i4 = 0;
     while (fgets(line, sizeof line, f)) {
         if (line[0] == '#') continue; char kind[16], name[256]; int N, K;
@@ -192,23 +212,23 @@ bool init_state() {
         int TM = 1; if (sscanf(line, "%15s %d %d %255s %d", kind, &N, &K, name, &TM) < 4) continue;
         wkind k = !strcmp(kind, "fc") ? W_BF16 : !strcmp(kind, "i4") ? W_I4 : (wkind) -1;
         if ((int) k < 0) continue;
-        s.tpls.emplace_back(); if (!load_tpl(kd, k, N, K, name, s.tpls.back(), std::max(1, TM))) { fclose(f); return false; }
+        s.tpls.emplace_back(); if (!load_tpl(kd, k, N, K, name, s.tpls.back(), std::max(1, TM))) { fclose(f); no_npu("cannot load the NPU program %s/%s, see above", kd.c_str(), name); return false; }
         (k == W_I4 ? n_i4 : n_bf)++;
     }
     fclose(f);
     s.dev = g4_open();
-    if (!s.dev) { GGML_LOG_WARN("g4npu: g4_open failed (see above) — backend disabled\n"); return false; }
+    if (!s.dev) { no_npu("the NPU cannot be opened, the libnpu_g4 lines above say why"); return false; }
     if (const char * ex = getenv("G4NPU_EXPERTS"); ex && !strcmp(ex, "rot")) {
         for (auto & t : s.tpls) if (t.kind == W_I4) { if (t.N == 3584 && t.K == 2048) s.t_gu = &t; if (t.N == 2048 && t.K == 1792) s.t_dn = &t; }
         std::vector<uint8_t> d; if (read_file(kd + "/lfm2moe_d1.bin", d) && d.size() == 2048) { s.d1.resize(2048); for (int i = 0; i < 2048; ++i) s.d1[i] = (float) (int8_t) d[i]; }
         s.experts = s.t_gu && s.t_dn && !s.d1.empty();
         if (s.experts && s.has_fx && s.t_dn->M != s.fx.M) { GGML_LOG_WARN("g4npu: fused expert has %d rows but the i4 2048x1792 layout is for %d — fused path off\n", s.fx.M, s.t_dn->M); s.has_fx = false; }
-        if (!s.experts) GGML_LOG_WARN("g4npu: G4NPU_EXPERTS=rot but i4 3584x2048 / i4 2048x1792 templates or lfm2moe_d1.bin missing — experts stay on the CPU\n");
+        if (!s.experts) no_npu("the MoE experts: i4 3584x2048, i4 2048x1792 or lfm2moe_d1.bin is missing in %s", kd.c_str());
     }
     if (!s.aps.empty()) {
         std::sort(s.aps.begin(), s.aps.end(), [](const state::attn_prog & a, const state::attn_prog & b) { return a.B < b.B; });
         std::sort(s.aps16.begin(), s.aps16.end(), [](const state::attn_prog & a, const state::attn_prog & b) { return a.B < b.B; });
-        if (!s.aps16.empty() && s.attn_seg % s.aps16.back().B) { GGML_LOG_WARN("g4npu: the largest attn16 bucket must divide the attn segment length — prompt attention stays on the CPU\n"); s.aps16.clear(); }
+        if (!s.aps16.empty() && s.attn_seg % s.aps16.back().B) { no_npu("attention of prompts: the largest attn16 bucket must divide the largest attn bucket (%s/manifest.txt)", kd.c_str()); s.aps16.clear(); }
         s.attn_seg = s.aps.back().B; s.attn_on = !getenv("G4NPU_ATTN") || atoi(getenv("G4NPU_ATTN")) != 0;
         if (const char * e = getenv("G4NPU_ATTN_CHECK")) s.attn_check = atoi(e);   // recompute every NPU attention on the CPU, compare
     }
@@ -217,17 +237,6 @@ bool init_state() {
     if (const char * e = getenv("G4NPU_EXPERT_CLIENTS")) s.max_clients = std::max(0, atoi(e));
     if (const char * e = getenv("G4NPU_MAX_SLICES")) s.max_slices = std::max(1, atoi(e));
     if (const char * e = getenv("G4NPU_ABSORB")) s.absorb = atoi(e) != 0;
-    if (s.absorb) {                                              // internal CPU backend for the small ops between NPU calls
-        ggml_backend_dev_t cdev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-        s.cpu = cdev ? ggml_backend_dev_init(cdev, nullptr) : nullptr;
-        if (!s.cpu) { GGML_LOG_WARN("g4npu: no CPU backend for absorb mode — off\n"); s.absorb = false; }
-        else {
-            s.set_threads = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(cdev), "ggml_backend_set_n_threads");
-            if (const char * e = getenv("G4NPU_CPU_THREADS")) s.cpu_threads = std::max(1, atoi(e));
-            if (const char * e = getenv("G4NPU_CPU_THREADS_BATCH")) s.cpu_threads_batch = std::max(1, atoi(e));
-            if (s.set_threads) s.set_threads(s.cpu, s.cpu_threads); s.cur_threads = s.cpu_threads;
-        }
-    }
     if (const char * e = getenv("G4NPU_MIF")) s.mif_boost = atol(e);
     if (const char * e = getenv("G4NPU_TPU_HZ")) s.tpu_boost = atol(e);
     if (const char * e = getenv("G4NPU_IDLE_MS")) s.idle_ms = std::max(50, atoi(e));
@@ -240,7 +249,7 @@ bool init_state() {
     }
     if (const char * e = getenv("G4NPU_ASYNC")) { s.async_mask = atoi(e); s.async = s.async_mask != 0; }
     // bit 0: MUL_MAT groups, bit 1: MoE; 0: one synchronous VII round trip per call
-    if (s.no_root && s.experts && (!s.has_fx || (!(s.async_mask & 2) && s.fx.M == 1) || s.max_clients < 1)) { GGML_LOG_WARN("g4npu: without root the experts need the fused program and helper clients — they stay on the CPU\n"); s.experts = false; }
+    if (s.no_root && s.experts && (!s.has_fx || (!(s.async_mask & 2) && s.fx.M == 1) || s.max_clients < 1)) { no_npu("the MoE experts: without root they need the fused program (fx in manifest.txt), G4NPU_ASYNC with bit 1 and G4NPU_EXPERT_CLIENTS of at least 1"); s.experts = false; }
     if (s.no_root && s.experts) {                                       // Google's service keeps its own copy of every expert's weights. Short of memory, runs can hang for seconds
         long mb = 0; if (FILE * f = fopen("/proc/meminfo", "r")) { char l[128]; while (fgets(l, sizeof l, f)) if (sscanf(l, "MemAvailable: %ld", &mb) == 1) break; fclose(f); mb /= 1024; }
         const long need = getenv("G4NPU_MIN_FREE_MB") ? atol(getenv("G4NPU_MIN_FREE_MB")) : 6500;
@@ -257,8 +266,8 @@ bool init_state() {
                 std::lock_guard<std::mutex> lk(st.mu); if (st.boosted && now_ms() - st.last_use > st.idle_ms) mif_set(false); } }).detach();
         }
     }
-    GGML_LOG_INFO("g4npu: Tensor G4 NPU ready (libnpu_g4, raw): %d int4 + %d bf16 FC templates (%s); weights %s%s, max %d row(s) per call, clock floors while active: memory %ld kHz, NPU %ld Hz%s\n",
-                  n_i4, n_bf, kd.c_str(), s.want == W_I4 ? "int4" : "bf16", s.want == W_I4 ? (s.hr ? " + Hadamard" : " (no rotation)") : "", s.max_m, s.mif_boost, s.tpu_boost, s.experts ? (s.has_fx ? "; MoE experts on the NPU (rotated int4, fused expert program)" : "; MoE experts on the NPU (rotated int4, gate|up + down programs)") : "");
+    GGML_LOG_INFO("g4npu: Tensor G4 NPU ready (libnpu_g4, raw): %d int4 + %d bf16 FC templates (%s); weights %s%s, clock floors while active: memory %ld kHz, NPU %ld Hz%s\n",
+                  n_i4, n_bf, kd.c_str(), s.want == W_I4 ? "int4" : "bf16", s.want == W_I4 ? (s.hr ? " + Hadamard" : " (no rotation)") : "", s.mif_boost, s.tpu_boost, s.experts ? (s.has_fx ? "; MoE experts on the NPU (rotated int4, fused expert program)" : "; MoE experts on the NPU (rotated int4, gate|up + down programs)") : "");
     return true;
 }
 #ifdef __ANDROID__
@@ -266,6 +275,22 @@ bool init_state() {
 __attribute__((constructor)) void g4npu_env(int, char ** argv) { g4_main_env(argv); }
 #endif
 bool ready() { static bool ok = init_state(); return ok; }
+// the CPU helper for the small steps. Not part of init_state: that can run while llama.cpp is still making its list of devices (reg_get_device_count)
+void absorb_init() {
+    state & s = S();
+    if (s.absorb) {                                              // internal CPU backend for the small ops between NPU calls
+        ggml_backend_dev_t cdev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        s.cpu = cdev ? ggml_backend_dev_init(cdev, nullptr) : nullptr;
+        if (!s.cpu) { GGML_LOG_WARN("g4npu: no CPU backend for absorb mode — off\n"); s.absorb = false; }
+        else {
+            s.set_threads = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(cdev), "ggml_backend_set_n_threads");
+            if (const char * e = getenv("G4NPU_CPU_THREADS")) s.cpu_threads = std::max(1, atoi(e));
+            if (const char * e = getenv("G4NPU_CPU_THREADS_BATCH")) s.cpu_threads_batch = std::max(1, atoi(e));
+            if (s.set_threads) s.set_threads(s.cpu, s.cpu_threads); s.cur_threads = s.cpu_threads;
+        }
+    }
+}
+bool ready_all() { if (!ready()) return false; static const bool once = (absorb_init(), true); return once; }
 
 const tpl * find_tpl(int N, int K) {          // the wanted kind first, else any; else an int4 template whose N divides N (slices)
     const tpl * other = nullptr, * slice = nullptr;
@@ -751,9 +776,8 @@ bool supports_mul_mat(const ggml_tensor * op) {
     if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || op->type != GGML_TYPE_F32) return false;
     if (w->type != GGML_TYPE_F32 && !ggml_get_type_traits(w->type)->to_float) return false;
     if (!find_tpl((int) w->ne[1], (int) w->ne[0])) return false;
-    const tpl * tt = find_tpl((int) w->ne[1], (int) w->ne[0]);
-    if (ggml_nrows(x) > (tt->M > 1 && !getenv("G4NPU_MAX_M") ? INT32_MAX : S().max_m)) {
-        // a batch (warm-up, prompt) runs on the CPU, but pack the weight now: otherwise its NPU copy is built (seconds) on the
+    if (ggml_nrows(x) > S().max_m) {
+        // a batch (warm-up, prompt) runs on the CPU (G4NPU_MAX_M), but pack the weight now: otherwise its NPU copy is built (seconds) on the
         // first single-token decode and lands in the generation time
         static const bool prepack = !getenv("G4NPU_PREPACK") || atoi(getenv("G4NPU_PREPACK")) != 0;
         if (prepack && w->data) { std::lock_guard<std::mutex> lk(S().mu); pack(w); }
@@ -829,6 +853,20 @@ void kv_resync() {                                                   // s.mu is 
     }
     pend.clear(); s.t_resync += now_ms() - t0;
 }
+// why the NPU cannot do this attention, nullptr = it can. Asked while llama.cpp plans a graph, so a stop comes at start
+const char * attn_why(const ggml_tensor * node) {
+    const state & s = S(); const ggml_tensor * q = node->src[0], * k = node->src[1], * v = node->src[2], * m = node->src[3]; float p[3]; memcpy(p, node->op_params, sizeof p);
+    if (s.aps.empty()) return "no attention programs (attn lines) in manifest.txt";
+    if (!s.attn_on) return "G4NPU_ATTN=0";
+    if (!s.absorb) return "it needs G4NPU_ABSORB=1";
+    if (is_turbo(k->type) || is_turbo(v->type)) return "a turbo KV cache rotates q, k and v in the graph, use -ctk / -ctv f16 or q8_0";
+    if (q->ne[0] != 64 || q->ne[2] != 32 || q->ne[3] != 1 || k->ne[0] != 64 || k->ne[2] != 8 || v->ne[0] != 64) return "the programs are for 32 heads of 64 with 8 K/V heads";
+    if (q->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32 || (m && m->type != GGML_TYPE_F16)) return "its input, output or mask has another type";
+    if (node->src[4] || p[1] != 0.0f || p[2] != 0.0f) return "sinks, ALiBi and softcap are not supported";
+    if (kv_layer(k, 'k') < 0 || kv_layer(v, 'v') != kv_layer(k, 'k')) return "K and V do not come from the chat memory";
+    if (q->ne[1] > 1 && s.aps16.empty()) return "no programs for prompts (attn16 lines) in manifest.txt";
+    return nullptr;
+}
 // FLASH_ATTN_EXT for one token from the mirror: chunk programs per segment (queued), log-sum-exp merge. false = run on the CPU.
 bool attn_npu(ggml_tensor * node) {
     state & s = S(); const ggml_tensor * q = node->src[0], * k = node->src[1], * v = node->src[2], * mask = node->src[3];
@@ -836,8 +874,7 @@ bool attn_npu(ggml_tensor * node) {
     if (node->src[4] || prm[1] != 0.0f || prm[2] != 0.0f || q->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32) return false;
     if (q->ne[0] != 64 || q->ne[1] != 1 || q->ne[2] != 32 || q->ne[3] != 1 || k->ne[0] != 64 || k->ne[2] != 8 || v->ne[0] != 64) return false;
     if (is_turbo(k->type) || is_turbo(v->type)) {
-        if (!s.attn_warned) { s.attn_warned = true; GGML_LOG_WARN("g4npu: turbo KV cache rotates q/k/v in the graph; NPU attention needs -ctk/-ctv f16 or q8_0 — attention stays on the CPU\n"); }
-        return false;
+        return false;                                                              // attn_why() has said it
     }
     const int il = kv_layer(k, 'k'); if (il < 0 || kv_layer(v, 'v') != il) return false;
     auto it = s.kvm.find(il); if (it == s.kvm.end() || it->second.bad) return false; auto & m = it->second;
@@ -1048,6 +1085,8 @@ ggml_status be_graph_compute(ggml_backend_t, ggml_cgraph * cgraph) {
                     }
                     continue;
                 }
+                const char * why = attn_why(node);                       // planned for the NPU, so what is left is the copy of K and V
+                no_npu("attention (%s): %s", node->name, why ? why : "some of the words it looks at are not in the NPU's copy of the chat memory");
             }
             if (c0 < 0) c0 = i;
             continue;
@@ -1103,19 +1142,34 @@ void dev_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
     props->caps = { /* async */ false, /* host_buffer */ false, /* buffer_from_host_ptr */ true, /* events */ false };
 }
 ggml_backend_t dev_init_backend(ggml_backend_dev_t dev, const char *) {
-    if (!ready()) return nullptr;
+    if (!ready_all()) return nullptr;
     return new ggml_backend{ be_guid(), be_iface, dev, nullptr };
 }
 ggml_backend_buffer_type_t dev_get_buffer_type(ggml_backend_dev_t) { return ggml_backend_cpu_buffer_type(); }
 ggml_backend_buffer_t dev_buffer_from_host_ptr(ggml_backend_dev_t, void * ptr, size_t size, size_t) { return ggml_backend_cpu_buffer_from_ptr(ptr, size); }
+// a weight matrix or MoE expert the NPU does not take. Asked while llama.cpp plans a graph, so a stop comes at start, not in the middle of a chat
+void layer_on_cpu(const ggml_tensor * op) {
+    const ggml_tensor * w = op->src[0], * x = op->src[1]; if (!is_weight(w) || !ggml_backend_buffer_is_host(w->buffer)) return;   // (not a weight, or a GPU has it)
+    const long long N = w->ne[1], K = w->ne[0]; const char * why;
+    if (op->op == GGML_OP_MUL_MAT_ID) why = !S().experts ? "MoE experts need G4NPU_EXPERTS=rot and a model file made for it" : "no NPU program for experts of this size or type";
+    else if (N < 256 || K < 512) return;                       // small: a step between programs
+    else if (w->ne[2] != 1 || w->ne[3] != 1 || !ggml_is_contiguous(w)) why = "not a plain matrix";
+    else if (x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(x)) why = "its input or output is not plain f32";
+    else if (w->type != GGML_TYPE_F32 && !ggml_get_type_traits(w->type)->to_float) why = "weight type not known";
+    else if (!find_tpl((int) N, (int) K)) why = "no NPU program for this size";
+    else why = "more rows than G4NPU_MAX_M";
+    no_npu("%s, %lld x %lld %s: %s", w->name, N, K, ggml_type_name(w->type), why);
+}
 bool dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
-    if (!ready()) return false;
+    if (!ready_all()) return false;
     switch (op->op) {
         case GGML_OP_NONE: case GGML_OP_RESHAPE: case GGML_OP_VIEW: case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE: return true;
-        case GGML_OP_MUL_MAT: return supports_mul_mat(op);
-        case GGML_OP_MUL_MAT_ID: return supports_moe_node(op);
+        case GGML_OP_MUL_MAT: { const bool ok = supports_mul_mat(op); if (!ok) layer_on_cpu(op); return ok; }
+        case GGML_OP_MUL_MAT_ID: { const bool ok = supports_moe_node(op); if (!ok) layer_on_cpu(op); return ok; }
         case GGML_OP_GLU: if (supports_moe_node(op)) return true; [[fallthrough]];
         default: {
+            if (op->op == GGML_OP_FLASH_ATTN_EXT) { if (const char * why = attn_why(op)) no_npu("attention (%s): %s", op->name, why); }
+            if (op->op == GGML_OP_SOFT_MAX && op->src[1]) no_npu("attention (%s) without flash attention: start llama.cpp with -fa on", op->name);
             if (!S().absorb || !S().cpu) return false;
             ggml_backend_dev_t cdev = ggml_backend_get_device(S().cpu); return cdev && ggml_backend_dev_supports_op(cdev, op);
         }
@@ -1140,7 +1194,9 @@ const ggml_backend_device_i dev_iface = {
     /* .event_synchronize    = */ nullptr,
 };
 const char * reg_get_name(ggml_backend_reg_t) { return "G4NPU"; }
-size_t reg_get_device_count(ggml_backend_reg_t) { return getenv("G4NPU_DISABLE") ? 0 : 1; }
+size_t reg_get_device_count(ggml_backend_reg_t) {              // llama.cpp gives up when a device it was shown does not start, so with G4NPU_ALLOW_CPU=1 look first
+    return getenv("G4NPU_DISABLE") || (allow_cpu() && !ready()) ? 0 : 1;
+}
 ggml_backend_dev_t reg_get_device(ggml_backend_reg_t reg, size_t index) {
     GGML_ASSERT(index == 0); static ggml_backend_device dev = { dev_iface, reg, nullptr }; return &dev;
 }

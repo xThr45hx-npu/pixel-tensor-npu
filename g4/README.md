@@ -122,6 +122,10 @@ backends/ggml/wire_g4npu.sh <llama.cpp>     # then cmake -DGGML_G4NPU=ON; patch 
 Backend env: `G4NPU_KERNELS=<dir with manifest.txt>` (kernels: see "Not included"), `G4NPU_EXPERTS=rot`, `-fa on`,
 `--cache-ram` works with the hook patch (full list at the top of `ggml-g4npu.cpp`). On stock Android it runs with or without root (see "Without root").
 
+**No silent CPU runs:** when the NPU cannot be opened, or a weight matrix, the MoE experts or attention would land on the CPU, llama.cpp stops at start and says
+which and why. `G4NPU_ALLOW_CPU=1` allows the CPU for those (off by default; experts rotated for the NPU give nonsense there), `G4NPU_DISABLE=1` leaves the NPU out. Norms, RoPE, the router, the short convolutions
+and the KV cache still run on the CPU between the NPU programs.
+
 ## Programs written without a compiler
 23 small programs (256 outputs, 8, 4, 2 and 1 bit weights, one row per call), the generator that writes them and a tool to pour in your own weights:
 [`no_compiler/`](https://huggingface.co/xThr45hx/Tensor_G4-NPU-kernels/tree/main/no_compiler) on Hugging Face. `g4run` checks them on the phone. Thanks to
