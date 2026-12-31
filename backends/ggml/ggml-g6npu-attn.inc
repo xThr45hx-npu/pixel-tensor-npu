@@ -81,7 +81,7 @@ struct st {
     double t_sync = 0, t_npu = 0, t_all = 0; long n_nodes = 0, n_calls = 0, n_cells = 0, n_fast = 0, n_full = 0, n_sentinel = 0, n_lanes = 0;
     struct bprof { long n = 0, nv = 0; double wall = 0, sub = 0, dev = 0, fw = 0, tpu = 0; } bp[NSET][2][NBK];   // G6NPU_PROF: per set/tokens/bucket
 };
-st & A() { static st a; return a; }
+st & A() { static st & a = *new st; return a; }             // never destroyed, like S()
 
 void dcclean(const void * p, size_t n) {                     // clean CPU cache lines [p, p+n) to the point of coherency
     uintptr_t a = (uintptr_t) p & ~(uintptr_t) 63, e = (uintptr_t) p + n;
@@ -177,6 +177,20 @@ seg * seg_new(const layer & L) {
     }
     return s;
 }
+void seg_free(seg * s) {                                     // windows first (v[BSEG] are the ones in a), then the buffers under them
+    for (int b = 0; b < NBK; ++b) for (int w = 0; w < 4; ++w) for (int h = 0; h < PL; ++h) if (b != BSEG && s->v[b][w][h]) g6_view_free(s->v[b][w][h]);
+    for (int w = 0; w < 4; ++w) { for (int h = 0; h < PL; ++h) if (s->a[w][h]) g6_view_free(s->a[w][h]); if (s->hm[w]) g6_buf_free(s->hm[w]); }
+    delete s;
+}
+int drop_range(const char * lo, const char * hi) {           // the KV cache in [lo, hi) goes: so do its mirrors. The next cache may get the same address
+    st & a = A(); int n = 0;
+    for (auto it = a.layers.begin(); it != a.layers.end();) {
+        const char * k = (const char *) it->first; if (k < lo || k >= hi) { ++it; continue; }
+        for (seg * s : it->second.segs) seg_free(s); it = a.layers.erase(it); ++n;
+    }
+    if (a.layers.empty()) a.turbo64 = -1;                    // a property of the model
+    return n;
+}
 void quant_row(const float * x, int hd, uint8_t * codes, float * scale) {   // per-row symmetric int4, MSE-searched clip -> nibbles (code + 8)
     float32x4_t vx[HDM / 4]; float32x4_t am = vdupq_n_f32(0); const int nv = hd / 4;
     for (int i = 0; i < nv; ++i) { vx[i] = vld1q_f32(x + 4 * i); am = vmaxq_f32(am, vabsq_f32(vx[i])); }
@@ -269,7 +283,7 @@ bool setrows_ok(const ggml_tensor * op) {
 void set_rows(ggml_tensor * op) {
     const ggml_tensor * src = op->src[0], * idx = op->src[1]; const int64_t n = src->ne[0], rows = src->ne[1];
     const ggml_tensor * base = op->view_src ? op->view_src : op;
-    layer * L = &A().layers[base->data];                       // created here if attention has not run yet (run() fills it in)
+    watch(base); layer * L = &A().layers[base->data];          // created here if attention has not run yet (run() fills it in)
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t c = idx->type == GGML_TYPE_I64 ? ((const int64_t *) idx->data)[r] : ((const int32_t *) idx->data)[r];
         GGML_ASSERT(c >= 0 && c < op->ne[1]);
@@ -364,7 +378,7 @@ void run(ggml_tensor * dst) {
         if (!a.turbo64 && !a.ps[1].on) GGML_ABORT("g6npu attention: q has %.3g%% of its energy outside 64 dims (a real 128-dim head) and there are no head-dim-128 programs", 100.0 * out / (in + out));
     }
     const int hd = node_hd(k); GGML_ASSERT(hd > 0);
-    layer & L = a.layers[k->data];
+    watch(k); layer & L = a.layers[k->data];
     if (L.segs.empty()) { L.hd = hd; L.set = hd == 64 ? 0 : 1; L.kvh = (int) k->ne[2]; }
     GGML_ASSERT(L.hd == hd && L.kvh == k->ne[2]);
     pset & ps = a.ps[L.set];

@@ -280,6 +280,9 @@ programs and weights for the two models above are on Hugging Face:
   the best int4). Decode with `-t 1`: with more threads an idle OpenMP worker spins through every NPU call (~2 W) and the phone
   heats as if the CPU did the work; `OMP_WAIT_POLICY=passive` still matters for the 4 prompt threads. With the kernel set's
   `tile4cmd` lines, hidden-2048 and hidden-3072 models are chained automatically (one NPU call per layer; `G6NPU_CHAIN=0` = off). Packed tiles go to `$HOME/.cache/g6npu` (`G6NPU_PACK_CACHE=<dir>`, `=0` off).
+- Several models in one process (apps): `llama_model_free` and `llama_free` give the NPU copies back, and the next model can be loaded in the same process
+  (since 2026-12-31, [#7](https://github.com/xThr45hx-npu/pixel-tensor-npu/issues/7); before, the memory stayed in use and a second model could get the first
+  one's weights). Without root, the memory of a big model comes back a moment later. Test: `tests/ggml_switch_test.cpp`.
 - Bonsai-27B: `bonsai_npu <dir>/Bonsai-27B-Q1_0.gguf <dir>/Bonsai-27B-Tensor_G6 --chat -p "..."` (root), or `bonsai-web <dir>` for the chat page with vision.
 - Device access: root or an app uid on the EdgeTPU allowlist (direct path), or any app uid through the Tachyon service
   (automatic when the device cannot be opened; `G6_TRANSPORT=tachyon` forces it). Keep `/system/lib64` before `/vendor/lib64`.

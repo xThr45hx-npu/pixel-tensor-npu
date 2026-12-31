@@ -127,6 +127,7 @@ struct state {
     std::unordered_map<const void *, packed_fc *> fc_cache;   // key: weight data pointer (or first member's, for groups)
     struct group {                                            // weights sharing one input → one NPU call (q|k|v, gate|up)
         std::vector<const ggml_tensor *> w; std::vector<int> off; int ntot = 0; packed_fc * p = nullptr; bool tried = false;
+        std::vector<const void *> d, of;                      // the members' data; the data p was packed from
         std::vector<float> x, y; int64_t M = 0; unsigned served = 0;   // last fused result, valid while the input matches
     };
     std::map<std::string, group> groups;                      // "L.attn" / "L.ffn"
@@ -135,10 +136,13 @@ struct state {
     // chaining (manifest `tile4cmd`): per layer c one merged weight buffer [o_c | gate|up_c | down_c | q|k|v_{c+1}] on 1024xD tiles (D = hidden 2048 or 3072),
     // run in decode as ONE command list with the glue (RMSNorm, SwiGLU, rotations) on the NPU control core (kernels/tile4_cmd)
     std::vector<tpl_tile4> cmds;
-    struct chain_t { bool tried = false, ok = false, tail = false; g6_buf * buf = nullptr; packed_fc * part[4] = {}; const ggml_tensor * w[7] = {};
+    struct chain_t { bool tried = false, ok = false, tail = false; g6_buf * buf = nullptr; packed_fc * part[4] = {}; const ggml_tensor * w[7] = {}; const void * d[7] = {};
                      int D = 0, H = 0, Kd = 0, Pd = 0, Qgu = 0, Qqkv = 0, Nqkv = 0; };
     std::map<int, chain_t> chains;
-    std::unordered_map<std::string, const ggml_tensor *> wnames;    // weight name -> tensor (seen by supports_op)
+    struct named { const ggml_tensor * t; const void * d; };
+    std::unordered_map<std::string, named> wnames;                  // weight name -> tensor and its data (seen by supports_op)
+    int chain_w = 0; size_t chain_seen = 0;                         // chain_width()
+    std::atomic<bool> exiting{false};
     g6_buf * ch_in0 = nullptr, * ch_in1 = nullptr, * ch_out = nullptr; int ch_H = 0, ch_D = 0; size_t ch_o[16] = {};
     long n_chain = 0, n_tail = 0; double t_chain[3] = {0, 0, 0}, t_tail = 0;
     std::atomic<double> last_use{0};
@@ -149,7 +153,7 @@ struct state {
     double t_moe[2] = {0, 0}, t_wait[2] = {0, 0};   // run_moe wall time without packing / time blocked on the NPU: [decode, batch]
     long n_calls = 0, n_moe[2] = {0, 0}, n_moe_calls[2] = {0, 0};
 };
-state & S() { static state s; return s; }
+state & S() { static state & s = *new state; return s; }     // never destroyed: a model freed while the process ends still comes by
 std::vector<std::string> & attn_dirs() { static std::vector<std::string> d; return d; }   // manifest `attn <dir>` lines (ggml-g6npu-attn.inc)
 
 const tpl_fc * find_fc(int N, int K, int rows) {      // exact N, else the largest template N that divides N (slices)
@@ -301,6 +305,7 @@ bool init_state() {
                        "G6NPU_EXLOOP not 0)");
     }
     s.last_use = now_ms();
+    atexit([] { S().exiting = true; });                       // from here on the vendor library may be gone: free nothing on the NPU
     s.idle = std::thread([] {
         state & st = S();
         for (;;) {
@@ -327,6 +332,30 @@ bool init_state() {
 bool ready() { static bool ok = init_state(); return ok; }
 
 void wake() { state & s = S(); if (!s.awake) { g6_wake(s.dev, 1); s.awake = true; } s.last_use = now_ms(); }
+
+// ---------------------------------------------------------------- unloading
+// Everything packed here is keyed by the address of a weight (or of a KV cache) and by layer names, and llama.cpp gives the same names, and
+// often the same addresses, to the next model. So the NPU copies have to go together with the llama.cpp buffer they were made from: the first
+// time a buffer is seen its free_buffer is replaced by on_buffer_free(), which drops the copies (drop_range) and then calls the original.
+// Works with any llama.cpp tree: llama_model_free() gives the weights back, llama_free() the attention mirrors.
+void drop_range(const char * a, const char * e);
+struct watch_list { std::mutex mu; std::unordered_map<ggml_backend_buffer_t, void (*)(ggml_backend_buffer_t)> orig; };
+watch_list & W() { static watch_list & w = *new watch_list; return w; }
+void on_buffer_free(ggml_backend_buffer_t b) {
+    void (*orig)(ggml_backend_buffer_t) = nullptr;
+    { std::lock_guard<std::mutex> lk(W().mu); auto it = W().orig.find(b); if (it != W().orig.end()) { orig = it->second; W().orig.erase(it); } b->iface.free_buffer = orig; }
+    state & s = S();
+    if (!s.exiting && b->iface.get_base) { std::lock_guard<std::mutex> lk(s.mu); const char * a = (const char *) b->iface.get_base(b); if (a) drop_range(a, a + b->size); }
+    if (orig) orig(b);
+}
+void watch(const ggml_tensor * t) {
+    if (!t) return; if (t->view_src) t = t->view_src;
+    ggml_backend_buffer_t b = t->buffer; if (!b) return;
+    std::lock_guard<std::mutex> lk(W().mu); if (b->iface.free_buffer == on_buffer_free) return;
+    W().orig[b] = b->iface.free_buffer; b->iface.free_buffer = on_buffer_free;
+}
+void free_packed(packed_fc * p);
+void cache_fc(const void * d, packed_fc * p) { auto & e = S().fc_cache[d]; if (e && e != p && !e->cmd) free_packed(e); e = p; }
 
 // ---------------------------------------------------------------- weight packing
 // After a weight is packed into its NPU buffer the backend never reads the source again; hand its pages back to the
@@ -597,7 +626,7 @@ packed_fc * pack_tiled4(const std::vector<const ggml_tensor *> & ws, int N, int 
 // control core in one call; the glue ops' rotation is one D-slice). G6NPU_CHAIN=0 turns it off.
 bool chain_enabled() { static const bool off = getenv("G6NPU_CHAIN") && !strcmp(getenv("G6NPU_CHAIN"), "0"); return !off && !S().cmds.empty(); }
 const ggml_tensor * wname(int L, const char * role) {
-    auto & m = S().wnames; auto it = m.find("blk." + std::to_string(L) + "." + role + ".weight"); return it == m.end() ? nullptr : it->second;
+    auto & m = S().wnames; auto it = m.find("blk." + std::to_string(L) + "." + role + ".weight"); return it == m.end() ? nullptr : it->second.t;
 }
 int last_layer() {                                              // highest L with blk.L.attn_output among the weights seen
     int m = -1; for (const auto & kv : S().wnames) { int L; char r[64]; if (sscanf(kv.first.c_str(), "blk.%d.%63[^.].weight", &L, r) == 2 && !strcmp(r, "attn_output")) m = std::max(m, L); }
@@ -606,20 +635,20 @@ int last_layer() {                                              // highest L wit
 // Hidden size the chains run at: the first dense layer seen with o [D, D], ffn_gate [D, *], ffn_down [*, D] and a tile4cmd program of
 // width D; 0 = none (yet). Gates the glue ops (supports_op), so models without such layers (MoE, hybrids) keep them on the CPU backend.
 int chain_width() {
-    state & s = S(); static int w = 0; static size_t seen = 0;
-    if (w || s.wnames.size() == seen) return w;
-    seen = s.wnames.size();
+    state & s = S(); int & w = s.chain_w;                        // forgotten when a model goes (drop_range)
+    if (w || s.wnames.size() == s.chain_seen) return w;
+    s.chain_seen = s.wnames.size();
     for (const auto & kv : s.wnames) {
         int L; char r[64]; if (sscanf(kv.first.c_str(), "blk.%d.%63[^.].weight", &L, r) != 2 || strcmp(r, "attn_output")) continue;
-        const ggml_tensor * o = kv.second, * g = wname(L, "ffn_gate"), * dn = wname(L, "ffn_down"); const int D = (int) o->ne[0];
+        const ggml_tensor * o = kv.second.t, * g = wname(L, "ffn_gate"), * dn = wname(L, "ffn_down"); const int D = (int) o->ne[0];
         if (!g || !dn || o->ne[1] != D || g->ne[0] != D || dn->ne[1] != D) continue;
         for (const auto & t : s.cmds) if (t.tk == D) { w = D; return w; }
     }
     return 0;
 }
 const ggml_tensor * head_weight() {                             // the vocab head: output.weight, or the tied token_embd.weight (TENSOR_DUPLICATED)
-    auto & m = S().wnames; auto it = m.find("output.weight"); if (it != m.end()) return it->second;
-    it = m.find("token_embd.weight"); return it == m.end() ? nullptr : it->second;
+    auto & m = S().wnames; auto it = m.find("output.weight"); if (it != m.end()) return it->second.t;
+    it = m.find("token_embd.weight"); return it == m.end() ? nullptr : it->second.t;
 }
 // Chain c < last layer: [o_c | gate|up_c | down_c | q|k|v_{c+1}]; tail chain c = last layer: [o | gate|up | down | vocab head].
 int chain_part(const ggml_tensor * w0, int nmem, int & c) {   // which chain / part a (group's first) weight belongs to, or -1
@@ -667,8 +696,8 @@ bool build_chain(int c) {
         ch.part[i] = v; off += (size_t) v->Q * v->P * tws;
         for (const ggml_tensor * t : pt[i].ws) release_src(t);
     }
-    s.fc_cache[w[0]->data] = ch.part[0]; s.fc_cache[w[3]->data] = ch.part[2]; if (tail) s.fc_cache[w[4]->data] = ch.part[3];
-    for (int i = 0; i < 7; ++i) ch.w[i] = w[i];
+    cache_fc(w[0]->data, ch.part[0]); cache_fc(w[3]->data, ch.part[2]); if (tail) cache_fc(w[4]->data, ch.part[3]);
+    for (int i = 0; i < 7; ++i) { ch.w[i] = w[i]; ch.d[i] = w[i] ? w[i]->data : nullptr; watch(w[i]); }
     ch.tail = tail;
     ch.buf = buf; ch.D = D; ch.H = H; ch.Pd = pt[2].P; ch.Kd = pt[2].P * TK; ch.Qgu = pt[1].Q; ch.Qqkv = pt[3].Q; ch.Nqkv = pt[3].N;
     s.t_pack += now_ms() - a;
@@ -685,6 +714,7 @@ packed_fc * chain_view(const std::vector<const ggml_tensor *> & ws) {
 }
 packed_fc * pack_fc_multi(const std::vector<const ggml_tensor *> & ws) {
     state & s = S(); const ggml_tensor * w = ws[0]; auto it = s.fc_cache.find(w->data); if (it != s.fc_cache.end() && ws.size() == 1) return it->second;
+    for (auto * t : ws) watch(t);
     if (packed_fc * v = chain_view(ws)) return v;
     int N = 0; const int K = (int) w->ne[0]; for (auto * t : ws) { if ((int) t->ne[0] != K) return nullptr; N += (int) t->ne[1]; }
     const tpl_fc * t16 = find_fc(N, K, 16), * t128 = find_fc(N, K, 128);
@@ -956,10 +986,10 @@ bool group_of(const ggml_tensor * w, std::string & key, int & idx) {
 // saw an incomplete group at q's first call and packed q by itself (later freed).
 void note_group_member(const ggml_tensor * w) {
     static const bool off = getenv("G6NPU_NOGROUP") != nullptr; std::string key; int idx;
-    if (off || !w || !group_of(w, key, idx)) return;
+    if (off || !w || !w->data || !group_of(w, key, idx)) return;       // (no data: llama.cpp only estimates memory with a model that is not loaded)
     auto & g = S().groups[key]; const int nmem = key.find(".attn") != std::string::npos ? 3 : 2;
-    if ((int) g.w.size() < nmem) g.w.resize(nmem, nullptr);
-    if (!g.w[idx]) g.w[idx] = w;
+    if ((int) g.w.size() < nmem) { g.w.resize(nmem, nullptr); g.d.resize(nmem, nullptr); }
+    if (!g.w[idx]) { g.w[idx] = w; g.d[idx] = w->data; watch(w); }
 }
 // A group member computed alone before the group was complete (its siblings sat in another split) keeps a packed copy that
 // the group makes redundant once the group serves every batch size the single would: free it (graphs, buffers, cache entry).
@@ -992,18 +1022,19 @@ void run_mul_mat(ggml_tensor * dst) {
     std::string key; int idx = -1;
     if (!getenv("G6NPU_NOGROUP") && group_of(w, key, idx)) {
         auto & g = s.groups[key]; const int nmem = key.find(".attn") != std::string::npos ? 3 : 2;
-        if ((int) g.w.size() < nmem) g.w.resize(nmem, nullptr);
-        g.w[idx] = w;
+        if ((int) g.w.size() < nmem) { g.w.resize(nmem, nullptr); g.d.resize(nmem, nullptr); }
+        g.w[idx] = w; g.d[idx] = w->data;
         bool all = true; for (auto * t : g.w) all = all && t;
         if (all && !g.p && !g.tried) {
             g.tried = true; g.p = pack_fc_multi(g.w);
-            if (g.p) { g.off.assign(nmem, 0); g.ntot = 0; for (int i = 0; i < nmem; ++i) { g.off[i] = g.ntot; g.ntot += (int) g.w[i]->ne[1]; } }
+            if (g.p) { g.of = g.d; g.off.assign(nmem, 0); g.ntot = 0; for (int i = 0; i < nmem; ++i) { g.off[i] = g.ntot; g.ntot += (int) g.w[i]->ne[1]; } }
             if (g.p) for (const ggml_tensor * m : g.w) free_single_if_covered(g.p, m);   // a member packed before its group completed
         }
         // group if its largest bucket is not smaller than the member's own (else large prefill batches loop more)
         auto max_rows = [](const packed_fc * q) { int r = 0; for (auto & gg : q->graphs[0]) r = std::max(r, gg.rows); return r; };
         const int mrows = find_fc((int) w->ne[1], (int) w->ne[0], 128) ? 128 : 16;
-        if (g.p && ggml_is_contiguous(x) && (max_rows(g.p) >= mrows || 2 * M <= max_rows(g.p))) {
+        // (two models loaded at once share the layer names: the copy serves only the weights it was made from)
+        if (g.p && g.of[idx] == w->data && ggml_is_contiguous(x) && (max_rows(g.p) >= mrows || 2 * M <= max_rows(g.p))) {
             const size_t xb = (size_t) M * x->ne[0] * sizeof(float); const int n = (int) w->ne[1];
             const bool hit = g.M == M && !(g.served & (1u << idx)) && g.x.size() * sizeof(float) == xb && !memcmp(g.x.data(), x->data, xb);
             if (!hit) {                                                                        // run the fused call for all members
@@ -1013,7 +1044,7 @@ void run_mul_mat(ggml_tensor * dst) {
             }
             for (int64_t t = 0; t < M; ++t) memcpy((char *) dst->data + t * dst->nb[1], g.y.data() + (size_t) t * g.ntot + g.off[idx], n * sizeof(float));
             g.served |= 1u << idx;
-            if (oneshot() && g.served == (1u << nmem) - 1) {                 // every member served: drop the group's NPU copy
+            if (oneshot() && !g.p->cmd && g.served == (1u << nmem) - 1) {    // every member served: drop the group's NPU copy (a chain keeps its own)
                 free_packed(g.p); g.p = nullptr; std::vector<float>().swap(g.x); std::vector<float>().swap(g.y); g.M = 0;
             }
             return;
@@ -1028,6 +1059,7 @@ void run_mul_mat(ggml_tensor * dst) {
 bool is_exps(const ggml_tensor * w, const char * kind) { return w && strstr(w->name, kind) && strstr(w->name, "_exps"); }
 packed_moe * pack_moe(const ggml_tensor * gate, const ggml_tensor * up, const ggml_tensor * down) {
     state & s = S(); auto it = s.moe_cache.find(down->data); if (it != s.moe_cache.end()) return it->second;
+    watch(gate); watch(up); watch(down);
     double a = now_ms(); auto * p = new packed_moe; const int E = (int) down->ne[2]; const size_t sz = g6_rotmap_p1_size(s.ex.rmap);
     if (s.ex_loop) { GGML_ASSERT(sz == 0x553000 && "looped program stride"); p->all = g6_alloc(s.dev, sz * E); GGML_ASSERT(p->all); }
     for (int e = 0; e < E; ++e) {
@@ -1287,17 +1319,64 @@ bool run_chain(ggml_cgraph * cg, int i, std::vector<char> & done) {
     if (ch.tail) memcpy(qn->data, ob + QKV, (size_t) ch.Nqkv * 4);                 // logits
     else {
         auto & g = s.groups[std::to_string(c + 1) + ".attn"];
-        if ((int) g.w.size() < 3) g.w.resize(3, nullptr);
-        g.w[0] = W[4]; g.w[1] = W[5]; g.w[2] = W[6];
-        if (!g.p) { g.tried = true; g.p = ch.part[3]; g.off = { 0, (int) W[4]->ne[1], (int) (W[4]->ne[1] + W[5]->ne[1]) }; g.ntot = ch.Nqkv; }
-        g.x.assign((const float *) mul2->data, (const float *) mul2->data + D); g.M = 1;
-        g.y.assign((const float *) (ob + QKV), (const float *) (ob + QKV) + ch.Nqkv); g.served = 1u;
-        memcpy(qn->data, g.y.data(), (size_t) W[4]->ne[1] * 4);
+        g.w = { W[4], W[5], W[6] }; g.d = { W[4]->data, W[5]->data, W[6]->data };
+        if (!g.p) { g.tried = true; g.of = g.d; g.p = ch.part[3]; g.off = { 0, (int) W[4]->ne[1], (int) (W[4]->ne[1] + W[5]->ne[1]) }; g.ntot = ch.Nqkv; }
+        if (g.of == g.d) {                                                          // else: another loaded model's layer of this name
+            g.x.assign((const float *) mul2->data, (const float *) mul2->data + D); g.M = 1;
+            g.y.assign((const float *) (ob + QKV), (const float *) (ob + QKV) + ch.Nqkv); g.served = 1u;
+        }
+        memcpy(qn->data, ob + QKV, (size_t) W[4]->ne[1] * 4);
     }
     for (int j : used) done[j] = 1;
     s.n_chain++; s.t_chain[0] += t1 - t0; s.t_chain[1] += t2 - t1; s.t_chain[2] += now_ms() - t2;
     if (ch.tail) { s.n_tail++; s.t_tail += t2 - t1; }
     return true;
+}
+
+// ---------------------------------------------------------------- unloading: the copies made from the llama.cpp buffer [a, e)
+void free_chain(state::chain_t & ch) {                        // the four parts are views of one buffer and share its graphs
+    state & s = S(); auto part_of = [&](const packed_fc * p) { return p && (p == ch.part[0] || p == ch.part[1] || p == ch.part[2] || p == ch.part[3]); };
+    for (auto it = s.fc_cache.begin(); it != s.fc_cache.end();) it = part_of(it->second) ? s.fc_cache.erase(it) : std::next(it);
+    for (auto & kv : s.groups) if (part_of(kv.second.p)) { auto g = std::move(kv.second); kv.second = state::group(); kv.second.w = g.w; kv.second.d = g.d; }
+    for (auto & gg : ch.part[0]->graphs[0]) g6_unbind(s.dev, gg.g);
+    for (packed_fc * p : ch.part) delete p;
+    g6_buf_free(ch.buf);
+}
+void free_experts() {                                         // all layers: one graph serves them all, layers still in use are packed again
+    state & s = S(); if (s.ex_graph) { g6_unbind(s.dev, s.ex_graph); s.ex_graph = nullptr; }
+    for (auto & kv : s.moe_cache) { for (g6_buf * b : kv.second->p1) g6_buf_free(b); if (kv.second->all) g6_buf_free(kv.second->all); delete kv.second; }
+    s.moe_cache.clear();
+    for (auto * v : { &s.ex_in, &s.ex_out, &s.ex_in1, &s.ex_out1 }) { for (g6_buf * b : *v) g6_buf_free(b); v->clear(); }
+}
+void drop_range(const char * a, const char * e) {             // S().mu held, so nothing is running
+    state & s = S(); auto in = [&](const void * p) { return p && (const char *) p >= a && (const char *) p < e; };
+    if (!s.dev) return; wake();
+    if (s.t4prep) { g6_discard(s.t4prep); s.t4prep = nullptr; }
+    s.t4succ.clear(); s.t4last = nullptr;
+    int n = 0;
+    for (auto it = s.chains.begin(); it != s.chains.end();) {
+        bool hit = !it->second.ok; for (const void * d : it->second.d) hit |= in(d);     // (one that could not be built may be possible with the next model)
+        if (!hit) { ++it; continue; }
+        if (it->second.ok) { free_chain(it->second); ++n; } it = s.chains.erase(it);
+    }
+    for (auto it = s.groups.begin(); it != s.groups.end();) {
+        auto & g = it->second; bool own = false; for (const void * d : g.of) own |= in(d);
+        if (g.p && own) { if (!g.p->cmd) free_packed(g.p); auto w = g.w; auto d = g.d; g = state::group(); g.w = w; g.d = d; ++n; }
+        bool left = g.p != nullptr; for (size_t i = 0; i < g.w.size(); ++i) { if (in(g.d[i])) { g.w[i] = nullptr; g.d[i] = nullptr; } left |= g.w[i] != nullptr; }
+        if (left) ++it; else it = s.groups.erase(it);
+    }
+    for (auto it = s.fc_cache.begin(); it != s.fc_cache.end();) {
+        if (!in(it->first)) { ++it; continue; }
+        if (!it->second->cmd) free_packed(it->second); it = s.fc_cache.erase(it); ++n;
+    }
+    bool moe = false; for (const auto & kv : s.moe_cache) moe |= in(kv.first);
+    if (moe) { n += (int) s.moe_cache.size(); free_experts(); }
+    for (auto it = s.wnames.begin(); it != s.wnames.end();) it = in(it->second.d) ? s.wnames.erase(it) : std::next(it);
+    s.chain_w = 0; s.chain_seen = 0;
+    const int m = att::drop_range(a, e);
+    if (s.chains.empty() && s.groups.empty() && s.fc_cache.empty() && s.moe_cache.empty())   // no model left: the shared work buffers too
+        { for (g6_buf ** b : { &s.t4in0, &s.t4in1, &s.t4out, &s.tin, &s.tout, &s.ch_in0, &s.ch_in1, &s.ch_out }) if (*b) { g6_buf_free(*b); *b = nullptr; } s.t4zb = 0; s.ch_H = s.ch_D = 0; }
+    if (n || m) G6LOG("a llama.cpp buffer of %.0f MB is freed: dropped %d packed weights, %d attention layers\n", (e - a) / 1048576.0, n, m);
 }
 
 // ---------------------------------------------------------------- backend interface
@@ -1377,9 +1456,10 @@ void layer_on_cpu(const ggml_tensor * op) {
 }
 bool dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
     if (!ready()) return false;
+    std::lock_guard<std::mutex> lk(S().mu);                   // it notes weights: another thread may be computing, or freeing a model
     switch (op->op) {
         case GGML_OP_NONE: case GGML_OP_RESHAPE: case GGML_OP_VIEW: case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE: return true;
-        case GGML_OP_MUL_MAT: { const bool ok = supports_mul_mat(op); if (ok) { note_group_member(op->src[0]); S().wnames[op->src[0]->name] = op->src[0]; } else layer_on_cpu(op); return ok; }
+        case GGML_OP_MUL_MAT: { const bool ok = supports_mul_mat(op); if (ok) { const ggml_tensor * w = op->src[0]; note_group_member(w); if (w->data) { S().wnames[w->name] = { w, w->data }; watch(w); } } else layer_on_cpu(op); return ok; }
         case GGML_OP_MUL_MAT_ID: { const bool ok = supports_moe_node(op); if (!ok) layer_on_cpu(op); return ok; }
         case GGML_OP_SOFT_MAX: att::plain(op); return false;
         case GGML_OP_GLU: return supports_moe_node(op) || glue_ok(op);

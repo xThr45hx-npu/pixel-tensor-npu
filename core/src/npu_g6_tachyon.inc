@@ -294,7 +294,8 @@ static int t_reg(g6_buf *b, size_t off) {                       // register b (d
   if (!t || tbad(thrRegisterBufferWithOffset(tctx, 3 /* dma-buf */, &fd, off, b->size, &t->h), "RegisterBuffer")) { free(t); return -1; }
   b->dev = t; return 0;
 }
-static void t_unreg(g6_buf *b) { if (b->dev) { thrUnregisterBuffer(tctx, ((struct tb *)b->dev)->h); free(b->dev); b->dev = NULL; } }
+static void t_detach(ThrH h);
+static void t_unreg(g6_buf *b) { if (b->dev) { t_detach(((struct tb *)b->dev)->h); thrUnregisterBuffer(tctx, ((struct tb *)b->dev)->h); free(b->dev); b->dev = NULL; } }
 static void t_prog_free(struct tprog *p) { if (!p) return; free(p->desc); for (int k = 0; k < 8; ++k) free(p->par[k]); free(p->dir); free(p); }
 static struct tprog *t_prog_load(const char *dir) {
   char path[600]; struct tprog *p = calloc(1, sizeof *p); p->dir = strdup(dir);
@@ -424,6 +425,15 @@ static struct tlane *t_record(struct tgraph *g, g6_buf **in, int nin, g6_buf **o
   if (cn == T_CH || cnp + nin + nout > T_CE) { cover = 1; return NULL; }
   for (int i = 0; i < nin + nout; ++i) { g6_buf *b = i < nin ? in[i] : out[i - nin]; if (!b || !b->dev) { fprintf(stderr, "[g6eng] tachyon: unregistered buffer\n"); return NULL; } cbuf[cnp + i] = b; }
   ccall[cn++] = (struct tcall){ g, nin, nout, cnp }; cnp += nin + nout; ctok.busy = 1; ctok.flying = 0; ctok.err = 0; return &ctok;
+}
+// A buffer goes while programs that have used it stay loaded: their contexts still have it attached, which keeps its memory, and a later buffer with the same
+// handle would look like the old one. Take it out of every context (the next call there attaches and prepares again).
+static void t_detach(ThrH h) {
+  for (struct tcont *c = tconts; c; c = c->next) for (int k = 0; k < c->ng; ++k) { struct tgraph *g = c->g[k];
+    for (int n = 0; n < g->nl; ++n) { struct tlane *l = g->l[n]; for (int i = 0; i < T_NI + T_NO; ++i) if (l->h[i] == h) {
+      if (l->flying) t_finish(l); thrInvocationContextDetachBuffer(l->ic, tctx, i < g->p->nin ? ten[i] : ten[T_NI + i - g->p->nin], h); l->h[i] = TNONE; } } }
+  for (struct tchain *c = chains; c; c = c->next) for (int k = 0; k < c->nx; ++k) for (int i = 0; i < c->ne; ++i) if (c->x[k].h[i] == h) {
+    thrInvocationContextDetachBuffer(c->x[k].ic, tctx, c->en[i], h); c->x[k].h[i] = TNONE; }
 }
 static int t_chain_ordered(int ne, const int *prod) {            // is every overlap with a write covered by a path of edges?
   static uint64_t reach[T_CH][(T_CH + 63) / 64]; (void)ne; memset(reach, 0, sizeof reach);
