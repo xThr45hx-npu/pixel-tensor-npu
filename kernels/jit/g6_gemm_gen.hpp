@@ -255,26 +255,31 @@ private:
         o.header.base_register_enable = freetile::kOutputBaseRegisterEnable;
         o.trips[0] = P.rows - 1u;
         o.trips[1] = M - 1u;
-        o.trips[2] = passes - 1u;
-        o.trips[3] = 0;
+        const uint32_t G = gp.groups, pg = passes / G;                  // loop 3: a partial sum for every group of inputs, written one after the other
+        o.trips[2] = pg - 1u;
+        o.trips[3] = G - 1u;
         o.activation.base = P.act;
         o.activation.loops[0] = {4, P.rows - 1u, true};
         o.activation.loops[1] = {M > 1u ? int32_t(act_row_bytes) : 0, M - 1u, M > 1u};
-        o.activation.loops[2] = {int32_t(P.rows * 4u), passes - 1u, true};
+        o.activation.loops[2] = {int32_t(P.rows * 4u), pg - 1u, true};
+        if (G > 1u) o.activation.loops[3] = {int32_t(P.rows * 4u * pg), G - 1u, true};
         o.activation.tail_bytes_m1 = o.activation.beat_bytes_m1 = 3;
         const uint32_t ob = P.cells * 2u;
         o.output.loops[0] = {int32_t(ob), 0, true};
         o.output.loops[1] = {M > 1u ? int32_t(out_tile_row) : 0, M - 1u, M > 1u};
+        if (G > 1u) o.output.loops[2] = {int32_t(out_tile_row * M), G - 1u, true};
         o.output.tail_bytes_m1 = o.output.beat_bytes_m1 = ob - 1u;
         o.weight.loops[0] = {4, P.rows - 1u, true};
         o.weight.loops[1] = {0, M - 1u, false};
-        o.weight.loops[2] = {0, passes - 1u, false};
+        o.weight.loops[2] = {0, pg - 1u, false};
+        if (G > 1u) o.weight.loops[3] = {0, G - 1u, false};
         o.weight.ring_loop = 2;
         o.weight.ring_size = P.rows * 4u;
         o.accumulator.base = 128;
         o.accumulator.loops[0] = {0, P.rows - 1u, false};
         o.accumulator.loops[1] = {M > 1u ? 4 : 0, M - 1u, M > 1u};
-        o.accumulator.loops[2] = {0, passes - 1u, false};
+        o.accumulator.loops[2] = {0, pg - 1u, false};
+        if (G > 1u) { o.accumulator.loops[3] = {0, G - 1u, false}; if (M == 1u) { o.accumulator.ring_loop = 3; o.accumulator.ring_size = 4; } }
         o.produce_output = {true, 2};
         o.produce_weight = {true, 2};
         o.produce_accumulator = {true, 2};
@@ -322,20 +327,20 @@ private:
       o.header.tile_mask = 0xffff;
       o.header.seq = seq++;
       o.header.base_register_enable = 7;
-      o.trips[0] = 0;
+      const uint32_t G = gp.groups;                                     // y = sum over the groups of partial sum x scale, in f32
+      o.trips[0] = G - 1u;
       o.trips[1] = M - 1u;
-      o.activation.loops[0] = {16, 0, true};
+      o.activation.loops[0] = {G > 1u ? int32_t(s.raw_row_bytes * M) : 16, G - 1u, true};
       o.activation.loops[1] = {M > 1u ? int32_t(s.raw_row_bytes) : 0, M - 1u, M > 1u};
       o.activation.tail_mask = 2;
       o.activation.tail_bytes_m1 = o.activation.beat_bytes_m1 = 15;
-      o.weight.loops[0] = {16, 0, true};
+      o.weight.loops[0] = {G > 1u ? int32_t(s.n_per_tile * 2u) : 16, G - 1u, true};
       o.weight.loops[1] = {0, M - 1u, false};
       o.output.loops[0] = {32, 0, true};
       o.output.loops[1] = {M > 1u ? int32_t(s.out_row_bytes) : 0, M - 1u, M > 1u};
       o.output.tail_bytes_m1 = o.output.beat_bytes_m1 = 31;
-      o.accumulator.loops[0].step = 1;
-      o.accumulator.loops[1].trip = M - 1u;
-      if (M > 1u) { o.accumulator.ring_loop = 1; o.accumulator.ring_size = 4; }
+      if (G > 1u) { o.reduction_loop_mask = 1; o.accumulator.loops[0] = {0, G - 1u, false}; o.accumulator.loops[2].trip = M - 1u; if (M > 1u) { o.accumulator.ring_loop = 2; o.accumulator.ring_size = 4; } o.produce_accumulator = {true, 2}; }   // as Rows::summing
+      else { o.accumulator.loops[0].step = 1; o.accumulator.loops[1].trip = M - 1u; if (M > 1u) { o.accumulator.ring_loop = 1; o.accumulator.ring_size = 4; } }
       o.produce_output = {true, 1};
       o.mode_2220 = 1;
       o.mode_2222 = true;

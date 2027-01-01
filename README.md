@@ -168,7 +168,7 @@ LiteRT-LM, so they don't need this runtime. All four files have run on their own
   transformer layers as one NPU call ([`backends/pytorch`](backends/pytorch/README.md)). `jax.jit`, torch_tpu's
   `torch.compile(backend="tpu")` (since 2026-12-30 also without FEX) and torch_xla reach the NPU through a plug-in in `libtpu`'s place, with a small set of steps so far
   ([`backends/pjrt`](backends/pjrt/README.md)). The NPU's instructions are written while the model loads (`kernels/jit`).
-- **GGUF files as they are, whole graph on the Tensor G6** (2027-01-01, experiment): an unmodified llama.cpp, its server included, with every step on the NPU. Llama 3.2 1B Q4_K_M: 35 ms per word
+- **GGUF files as they are, whole graph on the Tensor G6** (2027-01-01, experiment): an unmodified llama.cpp, its server included, with every step on the NPU. Llama 3.2 1B Q4_K_M: 35 ms per word, Bonsai 8B (1 bit): 60 ms
   ([`backends/ggml_graph`](backends/ggml_graph/README.md)).
 - **LiteRT compiler plugin** (`backends/litert_plugin`) that serves precompiled programs to unchanged LiteRT apps.
 - **LFM3-Omni speech generator** (`apps/lfm3_omni`): depthformer + codec as NPU programs (on-device parity pending).
@@ -224,6 +224,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | 2026-12-30 | torch_tpu runs as a native ARM package, no FEX: start script and helper; adding two arrays is exact, larger models not tried yet | `backends/pjrt/torch_tpu.sh`, `backends/pjrt/export/g6tpu.py` |
 | 2027-01-01 | a real chat model in plain JAX: all 32 layers of SmolLM2-360M, caches and the choice of the next word in one NPU call; programs share their packed weights | `backends/pjrt/tests/jax_chat.py` |
 | 2027-01-01 | GGUF files run as they are: an unmodified llama.cpp hands its whole graph to the NPU, nothing on the CPU; six models, `llama-server`; attention over the cache as one step (the JAX chat model 50 -> 27 ms per word) | `backends/ggml_graph/`, `kernels/graph/` |
+| 2027-01-01 | GGUF block scales on the matrix unit: Q1_0, Q2_0 and Q4_0 without rounding again, a scale per 128, 64 or 32 weights; Bonsai 1.7B 51 -> 24 ms per word in 0.8 instead of 2.0 GB, Bonsai 8B fits (60 ms per word) | `kernels/jit/`, `backends/ggml_graph/` |
 
 
 ## Layout

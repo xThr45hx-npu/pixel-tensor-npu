@@ -54,14 +54,16 @@ typedef struct {
     uint32_t na_y;             /* fp32 scaled output: M * max_out_row_bytes */
     uint32_t na_w_ring;        /* double-buffered weight ring: 2 * max(cores * chunk_bytes) */
     uint32_t na_top;           /* peak narrow SRAM/tile (including prefix tmp) */
+    uint32_t group;            /* inputs that share a scale: K_pad = one scale per row, else 32, 64, 128, .. (GGUF blocks) */
+    uint32_t groups;           /* K_pad / group: partial sums and scales per output */
 } g6_gemm_plan_t;
 
 static inline uint32_t g6_align_up(uint32_t v, uint32_t a) {
     return (v + a - 1u) / a * a;
 }
 
-/* Compute plan for arbitrary (M, K, N, bits). Returns 0 on success, -1 on invalid/OOM. */
-static inline int g6_gemm_make_plan(g6_gemm_plan_t *p, uint32_t M, uint32_t K, uint32_t N, uint32_t bits) {
+/* Compute plan for arbitrary (M, K, N, bits). group: inputs per scale (a multiple of 32 that divides K), 0 = one scale per row. Returns 0 on success, -1 on invalid/OOM. */
+static inline int g6_gemm_make_plan_blocks(g6_gemm_plan_t *p, uint32_t M, uint32_t K, uint32_t N, uint32_t bits, uint32_t group) {
     if (!p || M == 0 || K == 0 || N == 0 || (bits != 4u && bits != 2u)) return -1;
     uint32_t K_pad = g6_align_up(K < 64u ? 64u : K, 64u);
     uint32_t N_pad = g6_align_up(N, 256u);
@@ -75,6 +77,9 @@ static inline int g6_gemm_make_plan(g6_gemm_plan_t *p, uint32_t M, uint32_t K, u
     p->K_pad = K_pad;
     p->N_pad = N_pad;
     p->passes = K_pad / (2u * G6_GEMM_ROWS);
+    if (group && (group % 32u || K % group || K_pad != K)) return -1;
+    p->group = group ? group : K_pad;
+    p->groups = K_pad / p->group;
     p->act_floats = act_floats;
     p->act_in_bytes = act_floats * 4u;
     p->out_bytes = M * N_pad * 4u;
@@ -105,7 +110,7 @@ static inline int g6_gemm_make_plan(g6_gemm_plan_t *p, uint32_t M, uint32_t K, u
         s->N              = 16u * s->n_per_tile;
         s->chunk_bytes    = cells * 2u * G6_GEMM_ROWS * bits / 8u;
         s->w_bytes        = (uint32_t)((uint64_t)K_pad * s->N * bits / 8u);
-        s->sc_tile_bytes  = g6_align_up(s->n_per_tile * 2u, 64u);
+        s->sc_tile_bytes  = g6_align_up(s->n_per_tile * 2u * p->groups, 64u);
         s->sc_total_bytes = 16u * s->sc_tile_bytes;
         s->total_bytes    = s->w_bytes + s->sc_total_bytes;
         s->p1_off         = p1_off;
@@ -114,7 +119,7 @@ static inline int g6_gemm_make_plan(g6_gemm_plan_t *p, uint32_t M, uint32_t K, u
 
         if ((s->chunk_bytes % 64u) != 0u || (s->out_row_bytes % 64u) != 0u) return -1;
 
-        uint32_t raw_b = M * s->raw_row_bytes;
+        uint32_t raw_b = M * p->groups * s->raw_row_bytes;
         uint32_t y_b   = M * s->out_row_bytes;
         uint32_t wr_b  = 2u * cores * s->chunk_bytes;
         if (raw_b > max_raw) max_raw = raw_b;
@@ -146,6 +151,8 @@ static inline int g6_gemm_make_plan(g6_gemm_plan_t *p, uint32_t M, uint32_t K, u
 
     return (p->na_top <= G6_GEMM_NARROW_MAX) ? 0 : -1;
 }
+
+static inline int g6_gemm_make_plan(g6_gemm_plan_t *p, uint32_t M, uint32_t K, uint32_t N, uint32_t bits) { return g6_gemm_make_plan_blocks(p, M, K, N, bits, 0u); }
 
 #ifdef __cplusplus
 }

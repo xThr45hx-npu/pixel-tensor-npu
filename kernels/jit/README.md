@@ -1,6 +1,7 @@
 # Own JIT for the G6: programs written while the model loads
 No compiler: the host writes the NPU's instructions itself (packet encoders: FreeTPU, Apache-2.0) and starts them at once.
 - `g6_gemm_plan.h`, `g6_gemm_pack.h`, `g6_gemm_gen.hpp`: matrix block for any rows x K x N in 4 and 2 bits, with the weight packer in C.
+  With `group` (`g6_gemm_make_plan_blocks`) it has one scale per 32, 64, 128 .. inputs, as in GGUF files: loop 3 of the multiply instruction writes a partial sum per group, then one parallel dot product over the groups multiplies each with its own fp16 scale and adds up in f32. Same accuracy as with one scale per row (2.8e-4 against float64), 1-bit, ternary and 4-bit weights, up to 12,288 inputs (2027-01-01: `tests/jit_test.cpp`, 10 shapes).
 - `rows.hpp`: steps between the matrices for 16 rows, one row per tile: add (exact), multiply, SiLU(g) x u, sum of squares, x * w * r, position rotation, and attention with the heads side by side (scores, p x v).
 - The matrix block keeps its raw sums 64 times smaller (`HEADROOM`) until the row scales are applied in f32, because they go through fp16. Starting any block costs about 9,000 control-core cycles, so short rows are cheaper as simple steps.
 - `elem.hpp`: the first version of the simple steps, any 32,768 values.

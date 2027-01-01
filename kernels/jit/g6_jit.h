@@ -13,6 +13,7 @@ int g6_jit_rows(g6_jit *j, int kind, unsigned per, unsigned head);              
 enum { JIT_H_ROTATE, JIT_H_SCORES, JIT_H_MIX };                                            // attention with the heads side by side, order of a row: [head size][rep][8]
 int g6_jit_heads(g6_jit *j, int kind, unsigned words, unsigned rep, unsigned head);
 int g6_jit_matrix(g6_jit *j, unsigned rows, unsigned K, unsigned N, unsigned bits);        // y [rows][N_pad] = x [rows][K_pad] x weights. Block number, or -1
+int g6_jit_matrix_blocks(g6_jit *j, unsigned rows, unsigned K, unsigned N, unsigned bits, unsigned group);   // the same with one scale per `group` inputs (GGUF blocks), 0 = one per row
 const g6_gemm_plan_t *g6_jit_plan(const g6_jit *j, int block);
 void g6_jit_block(const g6_jit *j, int block, unsigned *first_chunk, unsigned *chunks, const g6_jit_place **places, unsigned *n);
 int g6_jit_write(g6_jit *j, const char *p0, const char *dir);                              // 0 = written: desc.bin, p0.bin, p2.bin

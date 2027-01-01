@@ -27,6 +27,9 @@
 extern "C" {
 #endif
 
+/* Row n of the outputs: K whole numbers and one fp16 scale per group of inputs. */
+typedef void (*g6_gemm_row_fn)(void *user, uint32_t n, int8_t *q, uint16_t *scales);
+
 static inline uint16_t g6_f32_to_f16(float x) {
     __fp16 h = (__fp16)x;
     uint16_t u;
@@ -461,6 +464,7 @@ typedef struct {
     int mode;
     uint32_t ntasks; /* nslices * 16 (one task = one (slice, tile) -> 100% cache-line disjoint in wb & scb!) */
     uint32_t tid, nthr;
+    g6_gemm_row_fn row; void *user; /* mode 3: the host gives one output row at a time */
 } g6_pack_worker_t;
 
 static void g6_pack_one_tile(const g6_pack_worker_t *w, uint32_t task_idx, uint8_t *pblk) {
@@ -473,9 +477,12 @@ static void g6_pack_one_tile(const g6_pack_worker_t *w, uint32_t task_idx, uint8
     uint16_t *tdst = (uint16_t *)(scb + (size_t)tile * s->sc_tile_bytes);
     const uint32_t half_K = p->K_pad >> 1;
     const uint8_t pad_pair = (uint8_t)(p->zp | (p->zp << p->bits));
+    int8_t *qr = w->mode == 3 ? (int8_t *)malloc((size_t)p->K_pad + 64u) : NULL;
+    uint16_t *sr = w->mode == 3 ? (uint16_t *)malloc((size_t)p->groups * 2u + 64u) : NULL;
+    if (w->mode == 3 && (!qr || !sr)) abort();
 
     /* Zero any trailing scale padding in this tile's 64B-aligned scale slot */
-    uint32_t sc_valid_bytes = s->n_per_tile * 2u;
+    uint32_t sc_valid_bytes = s->n_per_tile * 2u * p->groups;
     if (sc_valid_bytes < s->sc_tile_bytes) {
         memset((uint8_t *)tdst + sc_valid_bytes, 0, s->sc_tile_bytes - sc_valid_bytes);
     }
@@ -488,11 +495,15 @@ static void g6_pack_one_tile(const g6_pack_worker_t *w, uint32_t task_idx, uint8
             uint8_t *prow = pblk + (size_t)cell * half_K;
 
             if (ng >= p->N) {
-                tdst[j] = 0u;
+                for (uint32_t g = 0; g < p->groups; ++g) tdst[g * s->n_per_tile + j] = 0u;
                 memset(prow, pad_pair, half_K);
             } else if (w->mode == 2) {
-                tdst[j] = w->S[ng];
+                for (uint32_t g = 0; g < p->groups; ++g) tdst[g * s->n_per_tile + j] = w->S[(size_t)ng * p->groups + g];
                 g6_q_to_pairs(w->Q + (size_t)ng * p->K, p->K, p->K_pad, p->bits, prow);
+            } else if (w->mode == 3) {
+                w->row(w->user, ng, qr, sr);
+                for (uint32_t g = 0; g < p->groups; ++g) tdst[g * s->n_per_tile + j] = sr[g];
+                g6_q_to_pairs(qr, p->K, p->K_pad, p->bits, prow);
             } else {
                 const float *wrow = w->W + (size_t)ng * p->K;
                 uint16_t sh;
@@ -510,6 +521,8 @@ static void g6_pack_one_tile(const g6_pack_worker_t *w, uint32_t task_idx, uint8
         }
         g6_emit_tc_block(p, s, tile, core, pblk, wb);
     }
+    free(qr);
+    free(sr);
 }
 
 static void *g6_pack_thread(void *arg) {
@@ -524,16 +537,16 @@ static void *g6_pack_thread(void *arg) {
     return NULL;
 }
 
-static inline void g6_gemm_pack_dispatch(const g6_gemm_plan_t *p, const float *W,
+static inline void g6_gemm_pack_dispatch_rows(const g6_gemm_plan_t *p, const float *W,
                                          const int8_t *Q, const uint16_t *S,
-                                         uint8_t *dst, int mode) {
+                                         uint8_t *dst, int mode, g6_gemm_row_fn row, void *user) {
     const uint32_t ntasks = p->nslices * 16u;
     const uint64_t elems  = (uint64_t)p->N * (uint64_t)p->K;
     uint32_t nthr = (elems >= 262144ULL) ? 6u : 1u;
     if (nthr > ntasks) nthr = ntasks;
 
     if (nthr <= 1u) {
-        g6_pack_worker_t w = { p, W, Q, S, dst, mode, ntasks, 0u, 1u };
+        g6_pack_worker_t w = { p, W, Q, S, dst, mode, ntasks, 0u, 1u, row, user };
         g6_pack_thread(&w);
         return;
     }
@@ -541,14 +554,19 @@ static inline void g6_gemm_pack_dispatch(const g6_gemm_plan_t *p, const float *W
     pthread_t th[8];
     g6_pack_worker_t args[8];
     for (uint32_t t = 0; t < nthr; ++t) {
-        args[t] = (g6_pack_worker_t){ p, W, Q, S, dst, mode, ntasks, t, nthr };
+        args[t] = (g6_pack_worker_t){ p, W, Q, S, dst, mode, ntasks, t, nthr, row, user };
         if (t > 0) pthread_create(&th[t], NULL, g6_pack_thread, &args[t]);
     }
     g6_pack_thread(&args[0]);
     for (uint32_t t = 1; t < nthr; ++t) pthread_join(th[t], NULL);
 }
 
-/* Pack pre-quantized row-major int8 weights Q[N][K] and per-row fp16 scales S[N] into dst (size p->total_w_bytes). */
+static inline void g6_gemm_pack_dispatch(const g6_gemm_plan_t *p, const float *W, const int8_t *Q, const uint16_t *S, uint8_t *dst, int mode) { g6_gemm_pack_dispatch_rows(p, W, Q, S, dst, mode, NULL, NULL); }
+
+/* The same as g6_gemm_pack_q with rows that the host makes one by one (called from several threads), so the matrix is never in memory unpacked. */
+static inline void g6_gemm_pack_rows(const g6_gemm_plan_t *p, g6_gemm_row_fn row, void *user, uint8_t *dst) { g6_gemm_pack_dispatch_rows(p, NULL, NULL, NULL, dst, 3, row, user); }
+
+/* Pack pre-quantized row-major int8 weights Q[N][K] and fp16 scales S[N][groups] (one per row without blocks) into dst (size p->total_w_bytes). */
 static inline void g6_gemm_pack_q(const g6_gemm_plan_t *p, const int8_t *Q, const uint16_t *S, uint8_t *dst) {
     g6_gemm_pack_dispatch(p, NULL, Q, S, dst, 2);
 }
@@ -584,12 +602,11 @@ static inline void g6_gemm_unpack_f32(const g6_gemm_plan_t *p, const uint8_t *pa
             for (uint32_t j = 0; j < s->n_per_tile; ++j) {
                 uint32_t nl = t * s->n_per_tile + j;
                 uint32_t ng = s->col0 + nl;
-                float sf = g6_f16_to_f32(tsrc[j]);
                 float *dst_row = W_out + (size_t)ng * p->K_pad;
                 for (uint32_t k = 0; k < p->K_pad; ++k) {
                     size_t at = g6_slice_wpos(s, p->passes, nl, k);
                     uint8_t code = (wb[at / per_byte] >> ((at % per_byte) * p->bits)) & mask;
-                    dst_row[k] = (float)((int)code - zp) * sf;
+                    dst_row[k] = (float)((int)code - zp) * g6_f16_to_f32(tsrc[(k / p->group) * s->n_per_tile + j]);
                 }
             }
         }

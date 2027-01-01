@@ -12,15 +12,19 @@ The NPU reads an answer that llama.cpp's own CPU code gave (SmolLM2: that float3
 | Gemma 3 270M, Q8_0 | 45 of 45 | 46 of 48 | 17 ms |
 | Qwen3 0.6B, Q8_0 | 40 of 40 | 45 of 48 | 29 ms |
 | Llama 3.2 1B Instruct, Q4_K_M | 47 of 47 | 48 of 48 | 35 ms |
-| Bonsai 1.7B, 1 bit | 45 of 45 | 47 of 48 | 52 ms |
+| Bonsai 1.7B, 1 bit (Q1_0) | 45 of 45 | 47 of 48 | 24 ms |
+| Ternary Bonsai 1.7B (Q2_0, blocks of 64) | 44 of 44 | 48 of 48 | 22 ms |
+| SmolLM2 360M Instruct, Q4_0 | 42 of 42 | 46 of 48 | 14 ms |
+| **Bonsai 8B, 1 bit (Q1_0)** | 38 of 38 | 40 of 40 | 60 ms |
 | Llama 3.2 3B Instruct, Q4_K_M | 48 of 48 | 48 of 48 | 81 ms |
 | SmolLM2 360M again, 680 words to read and 420 to write | 415 of 415 | 420 of 420 | 52 ms |
 
 - `llama-completion` and `llama-server` with their default settings: several chats at once, chats with several turns.
 - **The first start packs the weights** (1 to 8 s for these models, 17 s for the 3B one) and keeps them in `OUT_DIR/cache` (`G6_GRAPH_CACHE=` another folder; at most `G6_GRAPH_CACHE_MB`, 4096, the longest unused files go first). Each new graph size takes 50 to 90 ms, once per start.
-- **A model that does not fit in memory is refused** before anything is reserved, with the numbers in the terminal (the server then answers "Compute error"). The NPU keeps every weight in 8 bits, so a 1-bit 8B file of 1.2 GB needs 8.2 GB. 1,500 MB have to stay free for Android; `G6_GRAPH_SPARE_MB=` another number.
+- **A model that does not fit in memory is refused** before anything is reserved, with the numbers in the terminal (the server then answers "Compute error"). 1,500 MB have to stay free for Android; `G6_GRAPH_SPARE_MB=` another number.
 - **A large context costs nothing until it is used.** Only the part of the cache that a chat has reached is NPU memory. It grows with the chat: 512 words, 1,024, 2,048 and so on.
-- Weights are stored in 8 bits with one step per row (two 4-bit digits), whatever the GGUF had. For Q4 and 1-bit files that is more than they need: right, but larger and slower than it has to be.
+- **Q1_0, Q2_0 and Q4_0 go to the NPU as they are**, whole numbers in 2 or 4 bits and the file's own scale for every block of 128, 64 or 32 weights. Nothing is rounded again. The matrix unit writes a partial sum per block, and each one is multiplied by its scale (`kernels/jit/g6_gemm_gen.hpp`). Bonsai 1.7B: 0.8 GB instead of 2.0 GB, 24 instead of 51 ms per word, first start 5 times faster. `G6_GRAPH_BLOCKS=0` turns it off.
+- All other types (Q8_0, Q4_K, ..) are stored in 8 bits with one step per row (two 4-bit digits). For Q4_K that is larger and slower than it has to be. Word tables are stored in 8 or 16 bits.
 
 ## Use
 Needs root, Termux with `clang`, `lld`, `cmake`, `ninja`, and a clone of [FreeTPU](https://github.com/freesilicon/freetpu) (packet encoders).
