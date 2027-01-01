@@ -39,6 +39,8 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML
 cd backends/ggml_graph && bash build.sh ~/llama.cpp ~/freetpu ~/g6gg
 bash run.sh ~/g6gg ~/llama.cpp/build/bin llama-server -m ~/Llama-3.2-1B-Instruct-Q4_K_M.gguf --port 8080
 ```
+`chat.c` is a small chat for the terminal that talks to `llama-server` (`clang -O2 -o chat chat.c && ./chat 8080`): several questions in a row, `/pic FILE` for pictures. `llama-completion -cnv` of this llama.cpp version stops at the second question with models that drop their thinking from earlier turns.
+
 The backend has to be built against the same llama.cpp version that runs it. `-dev G6GRAPH` (`run.sh` adds it) makes llama.cpp look for it. Without that option llama.cpp quietly uses the CPU.
 
 `G6NPU_TIMES=5` prints for the first five calls how long each part took, and the control core's cycles per kind of step (`kernels/graph/graph.h`). `G6NPU_CHECK=1` keeps every value of a graph and names the first one that is not a number. With `G6NPU_VALUES=FILE` it writes them down with llama.cpp's names, and `tests/values.py` compares them with a run without the NPU (`VALUES=FILE gguf_test ..`): it names the first step that differs.
