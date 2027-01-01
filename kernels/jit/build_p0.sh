@@ -1,8 +1,8 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# build_p0.sh OUT.bin: the control-core half of the JIT, once for all models: the shell (start-up code) of the compiled exprot_m16, our loop (jit_p0.c) in its gap, and behind it the simple steps (kernels/graph/ops_graph.c, up to 32 KB). No Python.
+# build_p0.sh OUT.bin: the control-core half of the JIT, once for all models (LM=1: the variant that is a whole language model for LiteRT-LM, see jit_p0.c): the shell (start-up code) of the compiled exprot_m16, our loop (jit_p0.c) in its gap, and behind it the simple steps (kernels/graph/ops_graph.c, up to 32 KB). No Python.
 set -euo pipefail; H="$(cd "$(dirname "$0")" && pwd)"; T="$H/../exprot_m16"; W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT; clang -O2 -w -o "$W/splice" "$H/../expert/splice_p0.c"; eval "$("$W/splice" inspect "$T/p0.bin")"
 C="clang --target=riscv64-unknown-elf -mabi=lp64f -mno-relax -mcmodel=medany -O2 -ffreestanding -fno-builtin -fno-math-errno -fno-stack-protector -fno-pic -fno-jump-tables"
-$C -march=rv64imafc_zicntr -c "$H/jit_p0.c" -o "$W/o.o"; $C -march=rv64imafc_zve32f_zvfhmin_zfhmin_zicntr -c "$H/../graph/ops_graph.c" -o "$W/g.o"
+$C -march=rv64imafc_zicntr ${LM:+-DG6_LM} -c "$H/jit_p0.c" -o "$W/o.o"; $C -march=rv64imafc_zve32f_zvfhmin_zfhmin_zicntr -c "$H/../graph/ops_graph.c" -o "$W/g.o"
 cat > "$W/ld" <<L
 ENTRY(_start)
 PROVIDE(dcache_flush_sym = $FLUSH); PROVIDE(flush = $FLUSH); PROVIDE(send_chunk_sym = $SEND_CHUNK); PROVIDE(finish_sym = $FINISH); PROVIDE(sync_sym = $SYNC); PROVIDE(ret_sym = $RET);

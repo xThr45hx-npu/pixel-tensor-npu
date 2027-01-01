@@ -53,3 +53,32 @@ RAN on the Pixel 11 Pro XL. The program: one matrix 2048 -> 2048 with one bit pe
 - **Without any plug-in:** `tests/mk_aot_tflite.py PROGRAM 57344 66560 fc_int1_aot.tflite` writes a model in LiteRT's ahead-of-time layout (948 KB). The stock runner with Google's dispatch library: `fully_accel=1`, best 0.55 ms as root and 0.65 ms as a plain app user, the same bytes again.
 
 Limits: one matrix, and its input is the engine's own input block (the list of steps is in it). A whole language model in the form LiteRT-LM expects is not built yet.
+
+## A whole language model as one program: a 1-bit `.litertlm`
+
+Tested on a Pixel 11 Pro XL (Tensor G6) on 2027-01-01 with Bonsai 1.7B (`Q1_0`, 1 bit per weight in the matrices). An unchanged LiteRT-LM loads the file and chats on the NPU, as root and as the shell user without root:
+
+| | |
+|---|---|
+| File | 360.5 MB, context 256 words |
+| Load | about 0.5 s |
+| Prompt | about 70 words per second |
+| Answer | 62 words per second at the start of a chat, 39 after 195 words |
+| Text | the same sentence as llama.cpp with this backend for the tested prompt |
+
+How it is put together:
+
+1. **The program.** `G6_GRAPH_EXPORT=FOLDER` makes the engine write the program it builds for one word (run llama.cpp with `backends/ggml_graph` and a fixed context, for example `-c 256`).
+2. **The loop.** `LM=1 kernels/jit/build_p0.sh p0_lm.bin` builds a control-core loop that is a language model by itself (`G6_LM` in `kernels/jit/jit_p0.c`). Its inputs are the word's number, the word's position and one tensor that stays between calls. That tensor holds the list of steps and all attention caches. Cache rows and mask follow from the position, so a position can run again.
+3. **The weights file.** `tests/lm_pack.py` puts a header, the list of steps and the packed weights into one file. `tests/lm_run.c` runs the result word by word with our own library.
+4. **The bundle.** `tests/mk_lm_bundle.py` writes the three models LiteRT-LM asks for and calls Google's `litert-lm-builder`:
+   - the main model: two signatures, `prefill_1` and `decode`, that both point at the same program bytes;
+   - an embedder and an aux model that only turn the word's number and the position into a float. The word lookup itself is in the NPU program.
+
+The tensor and signature names come from LiteRT-LM's public source (`runtime/executor/npu`). With only a `kv_cache_v_0` input and `use_hw_cache_update_for_npu: true`, LiteRT-LM keeps that tensor between calls and copies nothing.
+
+Limits today:
+- The tools in `tests/` are Python. A maker in C is not written yet.
+- `lm_pack.py` needs a step that gives the program description its three inputs. That step is not in this repository yet.
+- The context is fixed when the program is exported. Only 256 words are tested.
+- The prompt is read one word per call.

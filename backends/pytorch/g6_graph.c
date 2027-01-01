@@ -333,7 +333,7 @@ int g6_memory_lay(g6_memory *m, g6_window *w, int n) { long at = 0; for (int i =
 void g6_memory_remove(g6_memory *m, void *at, size_t bytes) { for (int i = 0; i < m->nwin; ++i) if ((char *)m->win[i].at >= (char *)at && (char *)m->win[i].at < (char *)at + bytes) m->win[i].at = NULL; }
 void g6_memory_written(g6_memory *m) { m->fresh = 1; }
 static long odd(g6_graph *g, long at) { if (at & 3) fail(g, "a value between two places"); return at; }   // places count 4 bytes
-static void clean_dir(g6_graph *g);
+static void clean_dir(g6_graph *g); static void export_program(g6_graph *g);
 // Android kills apps (Termux first) when memory runs out, so a model that does not fit is refused before anything is reserved. G6_GRAPH_SPARE_MB: what has to stay free
 static int fits(g6_graph *g) {
   char l[128]; long kb = -1; FILE *f = fopen("/proc/meminfo", "r"); while (f && fgets(l, sizeof l, f) && sscanf(l, "MemAvailable: %ld", &kb) != 1) {} if (f) fclose(f);
@@ -363,8 +363,18 @@ static int finish(g6_graph *g) {
   L[k].op = G_END; if (g->bad) return 0; parts(g, L, k);
   if (!packed_read(g)) { if (!pack_all(g)) return fail(g, "out of memory"); if (!g->given) packed_write(g); }
   if (g->from_file != 2) g6_flush(g->p1); g6_flush(g->in); g6_flush(g->mem->b); snprintf(g->dir, sizeof g->dir, "%s/g6jitXXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp"); if (!mkdtemp(g->dir)) return fail(g, "cannot make a folder in %s", g->dir); int ok = !g6_jit_write(g->jit, g->p0, g->dir) || fail(g, "%s", g6_jit_error()); if (ok) { g->pr = g6_load(g->d, g->dir); g->bind = g->pr ? g6_bind_buf(g->d, g->pr, g->p1) : NULL; if (!g->bind) ok = fail(g, "the program does not load: %s", last_error()); }
+  if (ok) export_program(g);
   clean_dir(g); return ok;                                        // the NPU has the program now: nothing stays on the disk, also when somebody kills us later
 }
+// G6_GRAPH_EXPORT=FOLDER: every program that loads is also written there as FOLDER/g0, g1, ..: desc.bin, p0.bin, p2.bin, in.bin (input 0 with the list of steps) and meta.txt (where the inputs and results lie);
+// the packed weights once as FOLDER/p1.bin. For tools that make a program file out of it (backends/litert_plugin)
+static void export_program(g6_graph *g) { const char *e = getenv("G6_GRAPH_EXPORT"); if (!e || !*e) return; static int k; char p[1400], q[1400]; snprintf(p, sizeof p, "%s/g%d", e, k++); mkdir(p, 0755);
+  static const char *F[] = { "desc.bin", "p0.bin", "p2.bin" }; for (int i = 0; i < 3; ++i) { snprintf(q, sizeof q, "%s/%s", g->dir, F[i]); FILE *a = fopen(q, "rb"); snprintf(q, sizeof q, "%s/%s", p, F[i]); FILE *b = fopen(q, "wb"); char buf[65536]; size_t n; while (a && b && (n = fread(buf, 1, sizeof buf, a)) > 0) fwrite(buf, 1, n, b); if (a) fclose(a); if (b) fclose(b); }
+  snprintf(q, sizeof q, "%s/in.bin", p); FILE *f = fopen(q, "wb"); if (f) { fwrite(g->in->host, 1, g->in->size, f); fclose(f); }
+  snprintf(q, sizeof q, "%s/p1.bin", e); if (access(q, F_OK) && (f = fopen(q, "wb"))) { fwrite(g->p1->host, 1, (size_t)g->wbytes, f); fclose(f); }
+  snprintf(q, sizeof q, "%s/meta.txt", p); if (!(f = fopen(q, "w"))) return; fprintf(f, "in_bytes %zu\nmemory_bytes %zu\nstate_bytes %ld\nweight_bytes %ld\ncalls %d\nsteps %d\n", g->in->size, g->mem->b->size, up_state(g), g->wbytes, g->ncut, g->ns);
+  for (int i = 0; i < g->ni; ++i) { const root *r = &g->r[g->inputs[i]]; fprintf(f, "input %d %ld %ld\n", i, r->addr, r->have); }
+  for (int i = 0; i < g->no; ++i) { const ten *t = &g->v[g->outputs[i]].t; fprintf(f, "result %d %ld %ld\n", i, g->r[t->root].addr + t->off * 4, count(t)); } fclose(f); }
 static void clean_dir(g6_graph *g) { if (!g->dir[0]) return; static const char *F[] = { "desc.bin", "p0.bin", "p2.bin" }; char p[700]; for (int i = 0; i < 3; ++i) { snprintf(p, sizeof p, "%s/%s", g->dir, F[i]); unlink(p); } rmdir(g->dir); g->dir[0] = 0; }
 static void *slurp(const char *dir, const char *n, long *len) { char p[1024]; snprintf(p, sizeof p, "%s/%s", dir, n); FILE *f = fopen(p, "rb"); if (!f) return NULL; fseek(f, 0, SEEK_END); *len = ftell(f); rewind(f); char *b = *len > 0 ? malloc((size_t)*len + 1) : NULL; if (b && fread(b, 1, (size_t)*len, f) != (size_t)*len) { free(b); b = NULL; } if (b) b[*len] = 0; fclose(f); return b; }
 void g6_memory_drop(g6_memory *m) { if (!m || --m->refs > 0) return; if (m->b) g6_buf_free(m->b); free(m->win); free(m); }

@@ -3,10 +3,12 @@
 #   litert/core/dispatch_op_schema.cc : a custom step "DISPATCH_OP" whose options are a flexbuffer map, 64 bits wide, with bytecode_size, bytecode_offset and name
 #   litert/core/build_stamp.h         : metadata "LiteRtStamp" = the chip maker and the chip, each up to 124 characters and a zero
 # The program's bytes follow the model and are not looked into here. Ours come from the engine: G6_TACHYON_DUMP=FILE writes what it hands to Google's service.
-# usage: mk_aot_tflite.py PROGRAM INPUT_VALUES OUTPUT_VALUES OUT.tflite [ENTRY]     (one f32 input x [1, INPUT_VALUES], one f32 output y [1, OUTPUT_VALUES])
+# usage: mk_aot_tflite.py PROGRAM INPUTS OUTPUT_VALUES OUT.tflite [ENTRY]
+#   INPUTS: a number (one f32 input x [1, number]) or name:values,name:values,... ; one f32 output y [1, OUTPUT_VALUES]
 import sys, flatbuffers, tflite as t
 from flatbuffers import flexbuffers
-cont, nin, nout, path = open(sys.argv[1], 'rb').read(), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+cont, nout, path = open(sys.argv[1], 'rb').read(), int(sys.argv[3]), sys.argv[4]
+ins = [('x', int(sys.argv[2]))] if sys.argv[2].isdigit() else [(a.split(':')[0], int(a.split(':')[1])) for a in sys.argv[2].split(',')]
 entry = sys.argv[5] if len(sys.argv) > 5 else 'subgraph_0_fn'
 def build(offset):
     b = flatbuffers.Builder(2048)
@@ -30,14 +32,14 @@ def build(offset):
     opts = b.CreateByteVector(bytes(fb.Finish()))
     stamp = b'Google'.ljust(125, b'\0') + b'Tensor_G6'.ljust(125, b'\0')
     bufs = [buf(None), buf(None), buf(stamp)]
-    ts = [tensor('x', [1, nin]), tensor('y', [1, nout])]
+    ts = [tensor(n, [1, k]) for n, k in ins] + [tensor('y', [1, nout])]; ni = len(ins)
     cc = b.CreateString('DISPATCH_OP'); t.OperatorCodeStart(b); t.OperatorCodeAddDeprecatedBuiltinCode(b, 32); t.OperatorCodeAddBuiltinCode(b, t.BuiltinOperator.CUSTOM); t.OperatorCodeAddCustomCode(b, cc); t.OperatorCodeAddVersion(b, 1); oc = t.OperatorCodeEnd(b)
-    oi = ivec(t.OperatorStartInputsVector, [0]); oo = ivec(t.OperatorStartOutputsVector, [1])
+    oi = ivec(t.OperatorStartInputsVector, list(range(ni))); oo = ivec(t.OperatorStartOutputsVector, [ni])
     t.OperatorStart(b); t.OperatorAddOpcodeIndex(b, 0); t.OperatorAddInputs(b, oi); t.OperatorAddOutputs(b, oo); t.OperatorAddCustomOptions(b, opts); op = t.OperatorEnd(b)
-    tv = ovec(t.SubGraphStartTensorsVector, ts); gi = ivec(t.SubGraphStartInputsVector, [0]); go = ivec(t.SubGraphStartOutputsVector, [1]); ov = ovec(t.SubGraphStartOperatorsVector, [op]); gn = b.CreateString('main')
+    tv = ovec(t.SubGraphStartTensorsVector, ts); gi = ivec(t.SubGraphStartInputsVector, list(range(ni))); go = ivec(t.SubGraphStartOutputsVector, [ni]); ov = ovec(t.SubGraphStartOperatorsVector, [op]); gn = b.CreateString('main')
     t.SubGraphStart(b); t.SubGraphAddTensors(b, tv); t.SubGraphAddInputs(b, gi); t.SubGraphAddOutputs(b, go); t.SubGraphAddOperators(b, ov); t.SubGraphAddName(b, gn); sg = t.SubGraphEnd(b)
     def tmap(name, idx): n = b.CreateString(name); t.TensorMapStart(b); t.TensorMapAddName(b, n); t.TensorMapAddTensorIndex(b, idx); return t.TensorMapEnd(b)
-    mi = ovec(t.SignatureDefStartInputsVector, [tmap('x', 0)]); mo = ovec(t.SignatureDefStartOutputsVector, [tmap('y', 1)]); key = b.CreateString('serving_default')
+    mi = ovec(t.SignatureDefStartInputsVector, [tmap(n, i) for i, (n, k) in enumerate(ins)]); mo = ovec(t.SignatureDefStartOutputsVector, [tmap('y', ni)]); key = b.CreateString('serving_default')
     t.SignatureDefStart(b); t.SignatureDefAddInputs(b, mi); t.SignatureDefAddOutputs(b, mo); t.SignatureDefAddSignatureKey(b, key); t.SignatureDefAddSubgraphIndex(b, 0); sd = t.SignatureDefEnd(b)
     mn = b.CreateString('LiteRtStamp'); t.MetadataStart(b); t.MetadataAddName(b, mn); t.MetadataAddBuffer(b, 2); md = t.MetadataEnd(b)
     ocv = ovec(t.ModelStartOperatorCodesVector, [oc]); sgv = ovec(t.ModelStartSubgraphsVector, [sg]); bv = ovec(t.ModelStartBuffersVector, bufs); sv = ovec(t.ModelStartSignatureDefsVector, [sd]); mv = ovec(t.ModelStartMetadataVector, [md])

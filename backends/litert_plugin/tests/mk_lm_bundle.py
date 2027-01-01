@@ -1,0 +1,90 @@
+# TEST TOOL: makes the three model files and the metadata of a LiteRT-LM bundle whose language model is ONE NPU program of ours (lm_pack.py + G6_TACHYON_DUMP), then calls litert-lm-builder.
+# usage: mk_lm_bundle.py PROGRAM(cont.bin) STATE_VALUES WORDS CONTEXT TOKENIZER.json OUT_DIR
+# The names are what LiteRT-LM's NPU executor looks for (public source, commit fe606889e277, runtime/executor/npu; read, see INT1_LOG.md step 13):
+#   main model: signatures prefill_1 and decode; inputs embeddings, kv_cache_v_0 (kept between calls, zeroed by the executor), pos_emb_cos; output kv_slice_v_0 (prefill, not used) or logits (decode)
+#   embedder: token_ids (int32) -> embeddings; here only the word's number as a float, the program looks the word up on the NPU
+#   aux: rope signatures input_pos (int32) -> pos_emb_cos, here only the position as a float; mask and cache-update signatures have to exist, they do nothing the program needs
+import sys, os, subprocess, flatbuffers, tflite as t, numpy as np
+from flatbuffers import flexbuffers
+prog, state, words, ctx, tok, out = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5], sys.argv[6]; os.makedirs(out, exist_ok=True)
+F32, I32, CAST, RESHAPE = t.TensorType.FLOAT32, t.TensorType.INT32, 53, 22
+def model(graphs, custom=None, stamp=False):
+    # graphs: [(signature, tensors [(name, type, shape, constant or None)], inputs [i], outputs [i], ops [(code, ins, outs, custom options or None)])]
+    b = flatbuffers.Builder(4096)
+    def ivec(start, vals):
+        start(b, len(vals))
+        for v in reversed(vals): b.PrependInt32(v)
+        return b.EndVector()
+    def ovec(start, offs):
+        start(b, len(offs))
+        for o in reversed(offs): b.PrependUOffsetTRelative(o)
+        return b.EndVector()
+    datas = [None, None] + ([b'Google'.ljust(125, b'\0') + b'Tensor_G6'.ljust(125, b'\0')] if stamp else []); codes = []; sgs = []; sigs = []
+    def code(c):
+        if c not in codes: codes.append(c)
+        return codes.index(c)
+    for gi, (key, tensors, gin, gout, ops) in enumerate(graphs):
+        ts = []
+        for name, ty, shape, const in tensors:
+            bi = 1 if const is None else len(datas)
+            if const is not None: datas.append(const)
+            n = b.CreateString(name); s = ivec(t.TensorStartShapeVector, shape); t.TensorStart(b); t.TensorAddShape(b, s); t.TensorAddType(b, ty); t.TensorAddBuffer(b, bi); t.TensorAddName(b, n); ts.append(t.TensorEnd(b))
+        os_ = []
+        for c, oi, oo, opts in ops:
+            o = b.CreateByteVector(opts) if opts is not None else None; vi = ivec(t.OperatorStartInputsVector, oi); vo = ivec(t.OperatorStartOutputsVector, oo)
+            t.OperatorStart(b); t.OperatorAddOpcodeIndex(b, code(c)); t.OperatorAddInputs(b, vi); t.OperatorAddOutputs(b, vo)
+            if o is not None: t.OperatorAddCustomOptions(b, o)
+            os_.append(t.OperatorEnd(b))
+        tv = ovec(t.SubGraphStartTensorsVector, ts); vi = ivec(t.SubGraphStartInputsVector, gin); vo = ivec(t.SubGraphStartOutputsVector, gout); ov = ovec(t.SubGraphStartOperatorsVector, os_); gn = b.CreateString(key)
+        t.SubGraphStart(b); t.SubGraphAddTensors(b, tv); t.SubGraphAddInputs(b, vi); t.SubGraphAddOutputs(b, vo); t.SubGraphAddOperators(b, ov); t.SubGraphAddName(b, gn); sgs.append(t.SubGraphEnd(b))
+        def tmap(i): n = b.CreateString(tensors[i][0]); t.TensorMapStart(b); t.TensorMapAddName(b, n); t.TensorMapAddTensorIndex(b, i); return t.TensorMapEnd(b)
+        mi = ovec(t.SignatureDefStartInputsVector, [tmap(i) for i in gin]); mo = ovec(t.SignatureDefStartOutputsVector, [tmap(i) for i in gout]); k = b.CreateString(key)
+        t.SignatureDefStart(b); t.SignatureDefAddInputs(b, mi); t.SignatureDefAddOutputs(b, mo); t.SignatureDefAddSignatureKey(b, k); t.SignatureDefAddSubgraphIndex(b, gi); sigs.append(t.SignatureDefEnd(b))
+    ocs = []
+    for c in codes:
+        cc = b.CreateString(custom) if c == 32 else None; t.OperatorCodeStart(b); t.OperatorCodeAddDeprecatedBuiltinCode(b, c); t.OperatorCodeAddBuiltinCode(b, c)
+        if cc is not None: t.OperatorCodeAddCustomCode(b, cc)
+        t.OperatorCodeAddVersion(b, 1); ocs.append(t.OperatorCodeEnd(b))
+    bufs = []
+    for d in datas:
+        dv = b.CreateByteVector(d) if d else None; t.BufferStart(b)
+        if dv is not None: t.BufferAddData(b, dv)
+        bufs.append(t.BufferEnd(b))
+    md = None
+    if stamp: mn = b.CreateString('LiteRtStamp'); t.MetadataStart(b); t.MetadataAddName(b, mn); t.MetadataAddBuffer(b, 2); md = t.MetadataEnd(b)
+    ocv = ovec(t.ModelStartOperatorCodesVector, ocs); sgv = ovec(t.ModelStartSubgraphsVector, sgs); bv = ovec(t.ModelStartBuffersVector, bufs); sv = ovec(t.ModelStartSignatureDefsVector, sigs); mv = ovec(t.ModelStartMetadataVector, [md]) if md is not None else None
+    t.ModelStart(b); t.ModelAddVersion(b, 3); t.ModelAddOperatorCodes(b, ocv); t.ModelAddSubgraphs(b, sgv); t.ModelAddBuffers(b, bv)
+    if mv is not None: t.ModelAddMetadata(b, mv)
+    t.ModelAddSignatureDefs(b, sv); b.Finish(t.ModelEnd(b), b'TFL3'); return bytes(b.Output())
+shape = lambda *d: np.array(d, np.int32).tobytes()
+def cast(key, inputs, used, out_name, out_shape):        # int32 inputs; tensor `used` as a float in the shape out_shape
+    ts = [(n, I32, s, None) for n, s in inputs] + [('as_float', F32, inputs[used][1], None), ('shape', I32, [len(out_shape)], shape(*out_shape)), (out_name, F32, out_shape, None)]; k = len(inputs)
+    return (key, ts, list(range(k)), [k + 2], [(CAST, [used], [k], None), (RESHAPE, [k, k + 1], [k + 2], None)])
+open(out + '/embedder.tflite', 'wb').write(model([cast(s, [('token_ids', [1, 1])], 0, 'embeddings', [1, 1, 1]) for s in ('prefill_embedder_1', 'decode_embedder')]))
+aux = [cast(s, [('input_pos', [1])], 0, 'pos_emb_cos', [1, 1]) for s in ('prefill_rope_1', 'decode_rope')]
+aux += [cast(s, [('time_step', [1]), ('input_tokens', [1, 1])], 1, 'mask_global', [1, 1, 1, 1]) for s in ('prefill_mask_1', 'decode_mask')]
+aux += [cast(s, [('input_pos', [1])], 0, 'not_used', [1, 1]) for s in ('prefill_cache_update_1', 'decode_cache_update')]
+open(out + '/aux.tflite', 'wb').write(model(aux))
+size = os.path.getsize(prog)
+def main(offset):
+    fb = flexbuffers.Builder(force_min_bit_width=flexbuffers.BitWidth.W64)
+    with fb.Map():
+        fb.Key('bytecode_offset'); fb.UInt(offset); fb.Key('bytecode_size'); fb.UInt(size); fb.Key('name'); fb.String('subgraph_0_fn')
+    o = bytes(fb.Finish()); g = lambda key, res: (key, [('embeddings', F32, [1, 1, 1], None), ('kv_cache_v_0', F32, [1, state], None), ('pos_emb_cos', F32, [1, 1], None), (res, F32, [1, 1, words], None)], [0, 1, 2], [3], [(32, [0, 1, 2], [3], o)])
+    return model([g('prefill_1', 'kv_slice_v_0'), g('decode', 'logits')], 'DISPATCH_OP', True)      # both signatures run the same program: its bytes are in the file once
+w = main(0); pad = -len(w) % 16; w2 = main(len(w) + pad); assert len(w2) == len(w)
+with open(out + '/main.tflite', 'wb') as f:
+    f.write(w2 + b'\0' * pad)
+    with open(prog, 'rb') as p:
+        while True:
+            c = p.read(1 << 24)
+            if not c: break
+            f.write(c)
+# LiteRT-LM hands the template a message's content as a list of parts ({type: text, text: ..}) or as a string
+TEMPLATE = r"""{%- for message in messages -%}{{- '<|im_start|>' + message.role + '\n' -}}{%- if message.content is string -%}{{- message.content -}}{%- else -%}{%- for part in message.content -%}{%- if part.type == 'text' -%}{{- part.text -}}{%- endif -%}{%- endfor -%}{%- endif -%}{{- '<|im_end|>\n' -}}{%- endfor -%}{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}"""
+open(out + '/llm_metadata.textproto', 'w').write('stop_tokens { token_ids { ids: 151645 } }\nstop_tokens { token_ids { ids: 151643 } }\nmax_num_tokens: %d\nllm_model_type { generic_model { } }\njinja_prompt_template: "%s"\n' % (ctx, TEMPLATE.replace('\\', '\\\\').replace('"', '\\"')))
+open(out + '/executor_metadata.binarypb', 'wb').write(bytes([0x12, 0x02, 0x18, 0x01]))      # llm_npu_executor_metadata { use_hw_cache_update_for_npu: true }: the executor's own code handles the caches, and with our names it finds nothing to copy
+cmd = ['litert-lm-builder', 'llm_metadata', '--path', out + '/llm_metadata.textproto', 'executor_metadata', '--path', out + '/executor_metadata.binarypb', 'hf_tokenizer', '--path', tok,
+       'tflite_model', '--path', out + '/main.tflite', '--model_type', 'prefill_decode', '--backend_constraint', 'npu', 'tflite_model', '--path', out + '/embedder.tflite', '--model_type', 'embedder',
+       'tflite_model', '--path', out + '/aux.tflite', '--model_type', 'aux', 'output', '--path', out + '/Bonsai-1.7B_int1_ctx%d_Tensor_G6.litertlm' % ctx]
+print(' '.join(cmd)); subprocess.check_call(cmd)
