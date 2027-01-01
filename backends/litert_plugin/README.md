@@ -44,3 +44,12 @@ aarch64-linux-android31-clang -O2 -std=c11 motion_run_jit.c -o motion_run_jit -L
 - Return several partitions.
 - Exercise the JIT cache dir, so a second load skips Partition/Compile.
 - Test inside an app: the plugin has to live in the plugin dir that app passes to LiteRT.
+
+## A program of our own in stock LiteRT (2027-01-01)
+
+RAN on the Pixel 11 Pro XL. The program: one matrix 2048 -> 2048 with one bit per weight, written by `kernels/jit` (the block test's random weights), taken from the engine with `G6_TACHYON_DUMP`.
+
+- **Through this plug-in:** `tests/mk_plain_tflite.py 57344 66560 plain.tflite`, `G6SERVE_BYTECODE=` the program. LiteRT: `1 compiler plugins were applied successfully`, `fully_accel=1`, best 0.67 ms. The result has the same bytes as our engine's, 2048 of 2048 values.
+- **Without any plug-in:** `tests/mk_aot_tflite.py PROGRAM 57344 66560 fc_int1_aot.tflite` writes a model in LiteRT's ahead-of-time layout (948 KB). The stock runner with Google's dispatch library: `fully_accel=1`, best 0.55 ms as root and 0.65 ms as a plain app user, the same bytes again.
+
+Limits: one matrix, and its input is the engine's own input block (the list of steps is in it). A whole language model in the form LiteRT-LM expects is not built yet.
