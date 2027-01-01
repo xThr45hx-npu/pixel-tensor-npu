@@ -5,6 +5,11 @@
  *   splice_p0 patch <src_p0.bin> <dst_p0.bin> <cave_addr_hex> <code.bin> [hook_addr_hex]
  *       Copies src_p0.bin -> dst_p0.bin, writes code.bin at cave_addr, and if hook_addr_hex
  *       is provided (and non-zero), writes `jal x0, (cave_addr - hook_addr)` at hook_addr.
+ *   splice_p0 extend <src_p0.bin> <dst_p0.bin> <code.bin>
+ *       Puts more control-core code behind the shell, at 0x36000, up to 32 KB. The start-up code splits the memory into parts and locks that: below 0x80000000 rwx, code r-x, constants r--, everything else rw-. So its
+ *       function is replaced (rules below): code and constants r-x, data rw-, the new code r-x, everything else rw-. The file grows to 0x3e000 bytes.
+ *       Why not run code from an input buffer: the core guesses where jumps go and keeps only the low 21 bits of the target. Code that lies in another 2 MB than the shell makes it fetch from addresses where nothing is mapped,
+ *       and its bus error alarm then stops the program, now and then, at any step (2026-12-31; "fault ... not mapped" in dmesg).
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -126,7 +131,35 @@ static int do_patch(int argc, char **argv) {
     return 0;
 }
 
+/* The start-up code's memory rules, ours (clang --target=riscv64 -march=rv64imac_zicsr):
+ *   li a0, 0x20000000      # 0x80000000 / 4: below it rwx (registers)
+ *   csrw pmpaddr0, a0
+ *   li a0, 0x2000d000      # 0x80034000 / 4: code and constants r-x
+ *   csrw pmpaddr1, a0
+ *   li a0, 0x2000d800      # 0x80036000 / 4: data rw-
+ *   csrw pmpaddr2, a0
+ *   li a0, 0x2000f800      # 0x8003e000 / 4: our code r-x
+ *   csrw pmpaddr3, a0
+ *   li a0, 0x420000000     # 0x1080000000 / 4: everything else rw-
+ *   csrw pmpaddr4, a0
+ *   li a0, 0x8b8d8b8d8f    # the five rules, each locked
+ *   csrw pmpcfg0, a0
+ *   ret
+ */
+static const uint8_t PMP[] = { 0x37, 0x05, 0x00, 0x20, 0x73, 0x10, 0x05, 0x3b, 0x37, 0xd5, 0x00, 0x20, 0x73, 0x10, 0x15, 0x3b, 0x37, 0xe5, 0x00, 0x20, 0x13, 0x05, 0x05, 0x80, 0x73, 0x10, 0x25, 0x3b, 0x37, 0x05, 0x01, 0x20, 0x13, 0x05, 0x05, 0x80, 0x73, 0x10, 0x35, 0x3b, 0x13, 0x05, 0x10, 0x02, 0x76, 0x05, 0x73, 0x10, 0x45, 0x3b, 0x37, 0xe5, 0xb8, 0x08, 0x13, 0x05, 0x95, 0x8b, 0x32, 0x05, 0x13, 0x05, 0xf5, 0xd8, 0x73, 0x10, 0x05, 0x3a, 0x82, 0x80 };
+static int do_extend(const char *src, const char *dst, const char *code) {
+    enum { AT = 0x36000, END = 0x3e000 };
+    size_t n = 0, k = 0; uint8_t *p0 = slurp(src, &n), *c = slurp(code, &k); int hits = 0; size_t f = 0;
+    static const uint8_t SET0[4] = { 0x73, 0x10, 0x05, 0x3b };                                        /* csrw pmpaddr0, a0 */
+    for (size_t i = 64; i + 192 <= n && i < 0x18000; i += 2) if (!memcmp(p0 + i, SET0, 4)) { ++hits; for (size_t b = 2; b <= 64; b += 2) if (p0[i - b] == 0x41 && p0[i - b + 1] == 0x11) { f = i - b; break; } }   /* back to addi sp, sp, -16 */
+    if (hits != 1 || !f) { fprintf(stderr, "splice_p0: memory rules found %d times\n", hits); return 1; }
+    if (n > AT || k > END - AT) { fprintf(stderr, "splice_p0: shell %zu or code %zu bytes too long\n", n, k); return 1; }
+    memcpy(p0 + f, PMP, sizeof PMP);
+    uint8_t *o = (uint8_t *)calloc(1, END); if (!o) return 1; memcpy(o, p0, n); memcpy(o + AT, c, k); spit(dst, o, END); free(o); free(p0); free(c); return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc >= 5 && strcmp(argv[1], "extend") == 0) return do_extend(argv[2], argv[3], argv[4]);
     if (argc >= 3 && strcmp(argv[1], "inspect") == 0) return do_inspect(argv[2]);
     if (argc >= 6 && strcmp(argv[1], "patch") == 0) return do_patch(argc, argv);
     fprintf(stderr, "usage:\n  %s inspect <p0.bin>\n  %s patch <src_p0> <dst_p0> <cave_hex> <code.bin> [hook_hex]\n", argv[0], argv[0]);

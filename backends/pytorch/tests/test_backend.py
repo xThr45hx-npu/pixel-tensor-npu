@@ -12,6 +12,6 @@ with torch.no_grad():
 c = torch.compile(m, backend=tensor_g6, fullgraph=True); bad = 0
 with torch.no_grad():
     for i in range(3): x = torch.randn(2, 11, 300) * (i + 1); y, w = c(x), m(x); e = float((y - w).norm() / w.norm()); ok = e < 1e-3 and y.shape == w.shape; bad += not ok; print('input %d: shape %s, relative difference to PyTorch %.1e %s' % (i, tuple(y.shape), e, 'ok' if ok else 'OFF'), flush=True)
-    try: torch.compile(lambda x: torch.erf(x) + 1, backend=tensor_g6)(torch.randn(4, 4)); print('unknown step: NO ERROR'); bad += 1
-    except Exception as e: t = str(e).split('\n'); t = next((l for l in t if 'erf' in l), t[0]); ok = 'erf' in t; bad += not ok; print('unknown step gives an error with its name:', t[:140], 'ok' if ok else 'OFF')
+    try: torch.compile(lambda x: torch.atan(x) + 1, backend=tensor_g6)(torch.randn(4, 4)); print('unknown step: NO ERROR'); bad += 1
+    except Exception as e: t = str(e).split('\n'); t = next((l for l in t if 'atan' in l), t[0]); ok = 'atan' in t; bad += not ok; print('unknown step gives an error with its name:', t[:140], 'ok' if ok else 'OFF')
 print('FAILED' if bad else 'PASS'); sys.exit(bad)

@@ -13,10 +13,11 @@ static inline void addr(uint64_t at, uint64_t va) { volatile uint64_t *p = (vola
 static __attribute__((noinline)) void flush(uint64_t a, uint64_t n) { register uint64_t a0 __asm__("a0") = a; register uint64_t a1 __asm__("a1") = n; __asm__ volatile("call dcache_flush_sym" : "+r"(a0), "+r"(a1) : : "a2", CLOB); }
 static inline uint64_t cyc(void) { uint64_t c; __asm__ volatile("csrr %0, cycle" : "=r"(c)); return c; }
 struct place { uint32_t chunk, off, addr, pad; };
-extern void ops_run(const struct g_step *r, char *in0, char *out);
+extern void ops_run(const struct g_step *r, char *in0, char *out, char *p1, long *shift);   // kernels/graph/ops_graph.c, in a place of its own behind the shell (build_p0.sh)
 void body(uint64_t vt, uint64_t in, uint64_t y, uint64_t p1) {
+  long shift[3] = {0, 0, 0};
   for (const struct g_step *r = (const struct g_step *)(in + 64); r->op != G_END; ++r) {
-    if (r->op != G_RUN) { ops_run(r, (char *)in, (char *)y); continue; }
+    if (r->op != G_RUN) { ops_run(r, (char *)in, (char *)y, (char *)p1, shift); continue; }
     const struct place *p = (const struct place *)(in + (uint32_t)r->n[2]), *e = p + r->n[3];
     for (uint32_t c = 0; c < (uint32_t)r->n[1]; ++c) { const uint32_t i = (uint32_t)r->n[0] + c; Chunk q = get(vt, i); for (; p < e && p->chunk == c; ++p) { const uint32_t s = p->addr >> 30; addr(q.ptr + p->off, (s == 0 ? in : s == 1 ? y : p1) + (p->addr & 0x3fffffffu)); } put(q, i); }
     __asm__ volatile("call finish_sym" : : : "a0","a1","a2", CLOB); __asm__ volatile("call sync_sym" : : : "a0","a1","a2", CLOB);

@@ -19,6 +19,7 @@ def order(t):    # broadcast_in_dim with dims out of order also swaps dimensions
         return '%s%s = stablehlo.transpose %s, dims = [%s] : (tensor<%s%s>) -> tensor<%s>\n%s%s = stablehlo.broadcast_in_dim %s, dims = [%s] : (tensor<%s>) -> %s'%(sp,w,v,', '.join(map(str,q)),sh,el,ty,sp,r,w,', '.join(map(str,sorted(d))),ty,rest)
     return re.sub(r'^( *)(%\w+) = stablehlo\.broadcast_in_dim (%\w+), dims = \[([\d, ]+)\] : \(tensor<((?:\d+x)+)(\w+)>\) -> (.*)$',f,t,flags=re.M)
 def one(d):
+    d_=d
     b=open(d+'/prog.mlirbc','rb').read(); c=M.make_ir_context()
     with c:
         try: m=stablehlo.deserialize_portable_artifact(c,b)
@@ -34,6 +35,9 @@ def one(d):
         for o in drop:                                    # one chip: a sharding step passes its value on, a mesh is only a name
             for i,r in enumerate(o.results): r.replace_all_uses_with(o.operands[i])
             o.erase()
+        don=[]; f=[f for f in m.body.operations if f.operation.name=='func.func' and str(f.attributes['sym_name']).strip('"')=='main']
+        if f and 'arg_attrs' in f[0].attributes: don=[i for i,d in enumerate(f[0].attributes['arg_attrs']) if re.search(r'tf\.aliasing_output|jax\.buffer_donor',str(d))]
+        open(d_+'/donate','w').write(' '.join(map(str,don)))   # inputs that JAX gives away
         for f in m.body.operations:
             for a in ('arg_attrs','res_attrs'):
                 if a in f.attributes: del f.attributes[a]

@@ -25,10 +25,12 @@ struct PJRT_DeviceDescription { int id; };
 struct PJRT_Device { struct PJRT_DeviceDescription d; };
 struct PJRT_TopologyDescription { int unused; };
 struct PJRT_Client { int fd[1]; pthread_mutex_t mu; };                                            // connection to the worker
-struct PJRT_Buffer { PJRT_Buffer_Type type; int64_t dims[G6_MAXRANK]; int64_t m2m[G6_MAXRANK]; size_t rank, bytes; void *data; int deleted, dev; uint64_t serial; };   // serial: no two buffers have the same, and a buffer never changes
+struct PJRT_Buffer { PJRT_Buffer_Type type; int64_t dims[G6_MAXRANK]; int64_t m2m[G6_MAXRANK]; size_t rank, bytes; void *data; int deleted, dev; uint64_t serial; void *home; int home_in; };   // serial: no two buffers have the same, and a buffer never changes. home: the program (g6_exe) on whose NPU memory the values lie (an attention cache), home_in: its input; data is NULL then until somebody looks
 typedef struct { const void *key; void *val; void (*dtor)(void *); } g6_note;                     // things the caller attaches to an object
 typedef struct { struct PJRT_Executable base; g6_note note[16]; int notes; int refs, id, dev; g6_meta m; char name[64], print[40]; PJRT_Buffer_Type otype[G6_MAXIO]; int64_t odims[G6_MAXIO * G6_MAXRANK]; size_t orank[G6_MAXIO]; const char *kinds[G6_MAXIO]; size_t kindn[G6_MAXIO]; const char *pkinds[G6_MAXIO]; size_t pkindn[G6_MAXIO]; char *map; size_t mapn; char *code, *opts; size_t coden, optn; uint64_t last[G6_MAXIO]; } g6_exe;   // last: the weights the worker has
 struct PJRT_LoadedExecutable { g6_exe *x; int deleted; };
+static PJRT_Buffer *holder[65][G6_MAXIO];                                                         // whose values lie in state s of group g right now. Under client0.mu
+static void exe_drop(g6_exe *x);
 
 static struct PJRT_Device dev[1] = { { { 0 } } }; static PJRT_Device *devs[1] = { &dev[0] }; static PJRT_DeviceDescription *descs[1] = { &dev[0].d }; static const size_t ndev = 1;
 static int seen(int id) { for (size_t i = 0; i < ndev; ++i) if (devs[i]->d.id == id) return 1; return 0; }
@@ -129,8 +131,14 @@ F(Client_BufferFromHostBuffer) { PJRT_Buffer *b = buf_new(a->type, a->dims, a->n
   const size_t e = (size_t)type_bits(a->type) / 8; int64_t s[G6_MAXRANK]; dense(s, b->dims, b->rank, e); if (b->bytes) { if (a->byte_strides && a->num_byte_strides && memcmp(s, a->byte_strides, 8 * b->rank)) strided(b->data, s, a->data, a->byte_strides, b->dims, b->rank, e); else memcpy(b->data, a->data, b->bytes); }
   b->dev = a->device ? a->device->d.id : a->memory ? mem_no(a->memory) : devs[0]->d.id; a->buffer = b; a->done_with_host_buffer = done(); OK; }
 F(Client_CreateUninitializedBuffer) { PJRT_Buffer *b = buf_new(a->shape_element_type, a->shape_dims, a->shape_num_dims); if (!b) return err(PJRT_Error_Code_UNIMPLEMENTED, "buffer of type %d with %zu dimensions", a->shape_element_type, a->shape_num_dims); memset(b->data, 0, b->bytes); b->dev = a->device ? a->device->d.id : a->memory ? mem_no(a->memory) : devs[0]->d.id; a->buffer = b; OK; }
-F(Buffer_CopyToDevice) { const PJRT_Buffer *s = a->buffer; if (s->deleted) return err(PJRT_Error_Code_FAILED_PRECONDITION, "buffer was deleted"); PJRT_Buffer *b = buf_new(s->type, s->dims, s->rank); if (!b) return err(PJRT_Error_Code_RESOURCE_EXHAUSTED, "no memory"); memcpy(b->data, s->data, s->bytes); b->dev = a->dst_device->d.id; a->dst_buffer = b; OK; }
-F(Buffer_Destroy) { if (a->buffer) { if (!a->buffer->deleted) count(-(int64_t)a->buffer->bytes); free(a->buffer->data); free(a->buffer); } return NULL; }
+static void leave(PJRT_Buffer *b) { if (!b->home) return; g6_exe *x = b->home; PJRT_Buffer **h = &holder[x->m.group][x->m.in[b->home_in].state - 1]; if (*h == b) *h = NULL; b->home = NULL; exe_drop(x); }   // b no longer lies on the NPU
+static PJRT_Error *local(PJRT_Buffer *b) {                          // makes sure that b's values are here. Under client0.mu
+  if (b->data || !b->home) return NULL; g6_exe *x = b->home; g6_req q = { G6_MAGIC, G6_FETCH, x->id, (uint64_t)b->home_in }; g6_rep r; if (full(client0.fd[x->dev], &q, sizeof q, 1) || full(client0.fd[x->dev], &r, sizeof r, 0)) return err(PJRT_Error_Code_UNAVAILABLE, "the NPU worker went away"); if (r.code) return err(PJRT_Error_Code_INTERNAL, "%s", r.msg);
+  if (posix_memalign(&b->data, 64, b->bytes ? b->bytes : 64)) { b->data = NULL; return err(PJRT_Error_Code_RESOURCE_EXHAUSTED, "no memory"); } memcpy(b->data, x->map + x->m.in[b->home_in].off, b->bytes); return NULL; }
+static PJRT_Error *here(PJRT_Buffer *b) { pthread_mutex_lock(&client0.mu); PJRT_Error *e = local(b); pthread_mutex_unlock(&client0.mu); return e; }
+static void gone(PJRT_Buffer *b) { pthread_mutex_lock(&client0.mu); leave(b); pthread_mutex_unlock(&client0.mu); }
+F(Buffer_Destroy) { if (a->buffer) { gone(a->buffer); if (!a->buffer->deleted) count(-(int64_t)a->buffer->bytes); free(a->buffer->data); free(a->buffer); } return NULL; }
+F(Buffer_CopyToDevice) { PJRT_Buffer *s = a->buffer; if (s->deleted) return err(PJRT_Error_Code_FAILED_PRECONDITION, "buffer was deleted"); PJRT_Error *e = here(s); if (e) return e; PJRT_Buffer *b = buf_new(s->type, s->dims, s->rank); if (!b) return err(PJRT_Error_Code_RESOURCE_EXHAUSTED, "no memory"); memcpy(b->data, s->data, s->bytes); b->dev = a->dst_device->d.id; a->dst_buffer = b; OK; }
 F(Buffer_ElementType) { a->type = a->buffer->type; return NULL; }
 F(Buffer_Dimensions) { a->dims = a->buffer->dims; a->num_dims = a->buffer->rank; return NULL; }
 F(Buffer_UnpaddedDimensions) { a->unpadded_dims = a->buffer->dims; a->num_dims = a->buffer->rank; return NULL; }
@@ -139,11 +147,11 @@ F(Buffer_GetMemoryLayout) { a->layout = (PJRT_Buffer_MemoryLayout){ .struct_size
 F(Buffer_OnDeviceSizeInBytes) { a->on_device_size_in_bytes = a->buffer->bytes; return NULL; }
 F(Buffer_Device) { a->device = &dev[a->buffer->dev]; return NULL; }
 F(Buffer_Memory) { a->memory = &mem[a->buffer->dev]; return NULL; }
-F(Buffer_Delete) { if (a->buffer->deleted) return NULL; count(-(int64_t)a->buffer->bytes); a->buffer->deleted = 1; free(a->buffer->data); a->buffer->data = NULL; return NULL; }
+F(Buffer_Delete) { if (a->buffer->deleted) return NULL; gone(a->buffer); count(-(int64_t)a->buffer->bytes); a->buffer->deleted = 1; free(a->buffer->data); a->buffer->data = NULL; return NULL; }
 F(Buffer_IsDeleted) { a->is_deleted = a->buffer->deleted; return NULL; }
 F(Buffer_IsOnCpu) { a->is_on_cpu = false; return NULL; }
 F(Buffer_ReadyEvent) { a->event = done(); return NULL; }
-F(Buffer_ToHostBuffer) { PJRT_Buffer *b = a->src; if (b->deleted) return err(PJRT_Error_Code_FAILED_PRECONDITION, "buffer was deleted"); if (!a->dst) { a->dst_size = b->bytes; return NULL; } if (a->dst_size < b->bytes) return err(PJRT_Error_Code_INVALID_ARGUMENT, "target has %zu bytes, the buffer %zu", a->dst_size, b->bytes);
+F(Buffer_ToHostBuffer) { PJRT_Buffer *b = a->src; if (b->deleted) return err(PJRT_Error_Code_FAILED_PRECONDITION, "buffer was deleted"); if (!a->dst) { a->dst_size = b->bytes; return NULL; } if (a->dst_size < b->bytes) return err(PJRT_Error_Code_INVALID_ARGUMENT, "target has %zu bytes, the buffer %zu", a->dst_size, b->bytes); { PJRT_Error *x = here(b); if (x) return x; }
   const size_t e = (size_t)type_bits(b->type) / 8; int64_t s[G6_MAXRANK], t[G6_MAXRANK]; dense(s, b->dims, b->rank, e); memcpy(t, s, sizeof t); const PJRT_Buffer_MemoryLayout *l = a->host_layout;
   if (l && l->type == PJRT_Buffer_MemoryLayout_Type_Strides && l->strides.num_byte_strides == b->rank) memcpy(t, l->strides.byte_strides, 8 * b->rank);
   else if (l && l->type == PJRT_Buffer_MemoryLayout_Type_Tiled) { if (l->tiled.num_tiles) return err(PJRT_Error_Code_UNIMPLEMENTED, "tiled host layout"); int64_t v = (int64_t)e; for (size_t i = 0; i < l->tiled.minor_to_major_size && i < b->rank; ++i) { const int64_t d = l->tiled.minor_to_major[i]; t[d] = v; v *= b->dims[d]; } }
@@ -153,7 +161,9 @@ F(Buffer_ToHostBuffer) { PJRT_Buffer *b = a->src; if (b->deleted) return err(PJR
 F(Device_MemoryStats) { a->bytes_in_use = in_use; a->peak_bytes_in_use = in_use_peak; a->peak_bytes_in_use_is_set = true; a->num_allocs_is_set = a->largest_alloc_size_is_set = a->bytes_limit_is_set = a->bytes_reserved_is_set = a->peak_bytes_reserved_is_set = a->bytes_reservable_limit_is_set = a->largest_free_block_bytes_is_set = a->pool_bytes_is_set = a->peak_pool_bytes_is_set = false; return NULL; }
 
 // ---- programs
-static void exe_drop(g6_exe *x) { if (__sync_sub_and_fetch(&x->refs, 1)) return; for (int i = 0; i < x->notes; ++i) if (x->note[i].dtor) x->note[i].dtor(x->note[i].val); if (x->map) munmap(x->map, x->mapn); free(x->code); free(x->opts); free(x); }
+static int dead[4096], ndead;                                         // programs to drop, told to the worker with the next request
+static void bury(void) { int id[4096], n; pthread_mutex_lock(&notes_mu); n = ndead; memcpy(id, dead, sizeof(int) * (size_t)n); ndead = 0; pthread_mutex_unlock(&notes_mu); for (int i = 0; i < n; ++i) { g6_req q = { G6_MAGIC, G6_DROP, id[i], 0 }; full(client0.fd[0], &q, sizeof q, 1); } }   // under client0.mu
+static void exe_drop(g6_exe *x) { if (__sync_sub_and_fetch(&x->refs, 1)) return; if (x->map) { pthread_mutex_lock(&notes_mu); if (ndead < 4096) dead[ndead++] = x->id; pthread_mutex_unlock(&notes_mu); } for (int i = 0; i < x->notes; ++i) if (x->note[i].dtor) x->note[i].dtor(x->note[i].val); if (x->map) munmap(x->map, x->mapn); free(x->code); free(x->opts); free(x); }
 static void x_inc(PJRT_Executable *x) { __sync_add_and_fetch(&((g6_exe *)x)->refs, 1); }
 static void x_dec(PJRT_Executable *x) { exe_drop((g6_exe *)x); }
 static void *x_user(PJRT_Executable *p, const void *k, void *(*mk)(PJRT_Executable *), void (*d)(void *)) { g6_exe *x = (g6_exe *)p; pthread_mutex_lock(&notes_mu); void *v = note_get(x->note, x->notes, k); pthread_mutex_unlock(&notes_mu); if (v || !mk || !(v = mk(p))) return v;
@@ -164,7 +174,7 @@ static int device_of(const char *o, size_t n) { static const unsigned char K[5] 
 static PJRT_Error *compile(PJRT_Client *c, const PJRT_Program *p, const char *opt, size_t on, PJRT_LoadedExecutable **out) {
   LOG("compile: format %.*s, %zu bytes", (int)p->format_size, p->format, p->code_size); if (p->format_size != 4 || memcmp(p->format, "mlir", 4)) return err(PJRT_Error_Code_UNIMPLEMENTED, "program format %.*s", (int)p->format_size, p->format);
   const int dn = device_of(opt, on); if (!seen(dn)) return err(PJRT_Error_Code_INVALID_ARGUMENT, "no device %d", dn); const int fc = c->fd[dn]; if (fc < 0) return err(PJRT_Error_Code_UNAVAILABLE, "no worker for %s: it was not started", DEVNAME[dn]);
-  g6_exe *x = calloc(1, sizeof *x); x->dev = dn; x->base.vtable = &EXET; g6_req q = { G6_MAGIC, G6_COMPILE, 0, p->code_size }; g6_rep r; pthread_mutex_lock(&c->mu);
+  g6_exe *x = calloc(1, sizeof *x); x->dev = dn; x->base.vtable = &EXET; g6_req q = { G6_MAGIC, G6_COMPILE, 0, p->code_size }; g6_rep r; pthread_mutex_lock(&c->mu); bury();
   int bad = full(fc, &q, sizeof q, 1) || full(fc, p->code, p->code_size, 1) || full(fc, &r, sizeof r, 0) || (!r.code && full(fc, &x->m, sizeof x->m, 0)); pthread_mutex_unlock(&c->mu);
   if (bad) { free(x); return err(PJRT_Error_Code_UNAVAILABLE, "the NPU worker went away while compiling"); } if (r.code) { free(x); return err(PJRT_Error_Code_INTERNAL, "%s", r.msg); }
   x->id = r.id; x->refs = 1; snprintf(x->name, sizeof x->name, "g6_%d", x->id); snprintf(x->print, sizeof x->print, "%016llx", (unsigned long long)x->m.hash); x->code = malloc(p->code_size); memcpy(x->code, p->code, p->code_size); x->coden = p->code_size; x->opts = malloc(on + 1); if (on) memcpy(x->opts, opt, on); x->optn = on; for (int i = 0; i < G6_MAXIO; ++i) { x->pkinds[i] = KIND; x->pkindn[i] = sizeof KIND - 1; } size_t k = 0;
@@ -175,10 +185,16 @@ static PJRT_Error *compile(PJRT_Client *c, const PJRT_Program *p, const char *op
 F(Client_Compile) { return compile(a->client, a->program, a->compile_options, a->compile_options_size, &a->executable); }
 F(LoadedExecutable_Execute) { g6_exe *x = a->executable->x; const g6_meta *m = &x->m; if (a->num_devices != 1 || a->num_args != (size_t)m->nin) return err(PJRT_Error_Code_INVALID_ARGUMENT, "%zu devices, %zu inputs; the program has %d inputs", a->num_devices, a->num_args, m->nin);
   for (int i = 0; i < m->nin; ++i) { const PJRT_Buffer *b = a->argument_lists[0][i]; if (b->deleted) return err(PJRT_Error_Code_FAILED_PRECONDITION, "input %d was deleted", i); if (b->dev != x->dev) return err(PJRT_Error_Code_INVALID_ARGUMENT, "input %d lies on device %d, the program runs on device %d", i, b->dev, x->dev); if (b->bytes != m->in[i].bytes || (int)b->type != m->in[i].type) return err(PJRT_Error_Code_INVALID_ARGUMENT, "input %d: %zu bytes of type %d, the program wants %zu of type %d", i, b->bytes, b->type, (size_t)m->in[i].bytes, m->in[i].type); }
-  pthread_mutex_lock(&client0.mu); int fresh = 0; for (int i = 0; i < m->nin; ++i) { const PJRT_Buffer *b = a->argument_lists[0][i]; if (m->in[i].weight) { if (x->last[i] == b->serial) continue; fresh = 1; x->last[i] = b->serial; } memcpy(x->map + m->in[i].off, b->data, m->in[i].bytes); } __sync_synchronize();
-  g6_req q = { G6_MAGIC, G6_RUN, x->id, (uint64_t)fresh }; g6_rep r; PJRT_Error *e = NULL; if (full(client0.fd[x->dev], &q, sizeof q, 1) || full(client0.fd[x->dev], &r, sizeof r, 0)) e = err(PJRT_Error_Code_UNAVAILABLE, "the NPU worker went away while running"); else if (r.code) e = err(PJRT_Error_Code_INTERNAL, "%s", r.msg);
+  // States (attention caches) stay on the NPU: nothing is copied as long as the same buffer comes back. Whoever still holds on to values that are about to be overwritten gets them first, unless JAX gave them away (donate_argnums).
+  pthread_mutex_lock(&client0.mu); PJRT_Error *e = NULL; uint8_t new[G6_MAXIO], given[G6_MAXIO] = {0}; PJRT_Buffer *const *in = a->argument_lists[0]; const PJRT_ExecuteOptions *o = a->options;
+  for (int i = 0; i < m->nin; ++i) { given[i] = (uint8_t)m->in[i].donate; if (o) for (size_t k = 0; k < o->num_non_donatable_input_indices; ++k) if (o->non_donatable_input_indices[k] == i) given[i] = 0; }
+  for (int i = 0; i < m->nin && !e; ++i) { PJRT_Buffer *b = in[i]; new[i] = m->in[i].state ? holder[m->group][m->in[i].state - 1] != b : !m->in[i].weight || x->last[i] != b->serial; if (new[i]) e = local(b); }
+  for (int i = 0; i < m->nin && !e; ++i) if (m->in[i].state) { PJRT_Buffer *h = holder[m->group][m->in[i].state - 1]; if (!h) continue; int away = 0; for (int k = 0; k < m->nin; ++k) away |= in[k] == h && given[k]; if (!away && !h->data) { static int told; if (!told++) LOG("a cache is copied out before it is overwritten, because the old one is still in use: jax.jit(..., donate_argnums=...) avoids that"); e = local(h); } if (!e) leave(h); }
+  if (e) { pthread_mutex_unlock(&client0.mu); return e; } for (int i = 0; i < m->nin; ++i) if (new[i]) { memcpy(x->map + m->in[i].off, in[i]->data, m->in[i].bytes); if (m->in[i].weight) x->last[i] = in[i]->serial; } __sync_synchronize();
+  g6_req q = { G6_MAGIC, G6_RUN, x->id, (uint64_t)m->nin }; g6_rep r; if (full(client0.fd[x->dev], &q, sizeof q, 1) || full(client0.fd[x->dev], new, (size_t)m->nin, 1) || full(client0.fd[x->dev], &r, sizeof r, 0)) e = err(PJRT_Error_Code_UNAVAILABLE, "the NPU worker went away while running"); else if (r.code) e = err(PJRT_Error_Code_INTERNAL, "%s", r.msg);
   if (e) memset(x->last, 0, sizeof x->last);
-  if (!e) for (int i = 0; i < m->nout; ++i) { PJRT_Buffer *b = buf_new((PJRT_Buffer_Type)m->out[i].type, m->out[i].dims, (size_t)m->out[i].rank); memcpy(b->data, x->map + m->out[i].off, b->bytes); b->dev = x->dev; a->output_lists[0][i] = b; }
+  for (int i = 0; i < m->nin; ++i) if (given[i] && !in[i]->deleted) { leave(in[i]); count(-(int64_t)in[i]->bytes); in[i]->deleted = 1; free(in[i]->data); in[i]->data = NULL; }
+  if (!e) for (int i = 0; i < m->nout; ++i) { PJRT_Buffer *b = buf_new((PJRT_Buffer_Type)m->out[i].type, m->out[i].dims, (size_t)m->out[i].rank); b->dev = x->dev; a->output_lists[0][i] = b; if (!m->out[i].state) { memcpy(b->data, x->map + m->out[i].off, b->bytes); continue; } free(b->data); b->data = NULL; b->home = x; __sync_add_and_fetch(&x->refs, 1); for (int k = 0; k < m->nin; ++k) if (m->in[k].state == m->out[i].state) b->home_in = k; holder[m->group][m->out[i].state - 1] = b; }
   pthread_mutex_unlock(&client0.mu); if (e) return e; if (a->device_complete_events) a->device_complete_events[0] = done(); LOG("run: program %d, %.3f ms on the NPU", x->id, r.ms); return NULL; }
 static PJRT_LogicalDeviceIds LOGICAL[1] = { { 0, 0 } }; static const char ASSIGN[1][9] = { { 0x08, 1, 0x10, 1, 0x1a, 3, 0x0a, 1, 0 } };   // DeviceAssignmentProto: one replica, one part, device 0
 static void no_free_da(PJRT_DeviceAssignmentSerialized *d) { (void)d; }
