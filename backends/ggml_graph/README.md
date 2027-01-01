@@ -12,10 +12,11 @@ The NPU reads an answer that llama.cpp's own CPU code gave (SmolLM2: that float3
 | Gemma 3 270M, Q8_0 | 45 of 45 | 46 of 48 | 17 ms |
 | Qwen3 0.6B, Q8_0 | 40 of 40 | 45 of 48 | 29 ms |
 | Llama 3.2 1B Instruct, Q4_K_M | 47 of 47 | 48 of 48 | 35 ms |
-| Bonsai 1.7B, 1 bit (Q1_0) | 45 of 45 | 47 of 48 | 24 ms |
+| Bonsai 1.7B, 1 bit (Q1_0) | 45 of 45 | 47 of 48 | 21 ms |
 | Ternary Bonsai 1.7B (Q2_0, blocks of 64) | 44 of 44 | 48 of 48 | 22 ms |
 | SmolLM2 360M Instruct, Q4_0 | 42 of 42 | 46 of 48 | 14 ms |
 | **Bonsai 8B, 1 bit (Q1_0)** | 38 of 38 | 40 of 40 | 60 ms |
+| **Ternary Bonsai 2 9B (Q2_0)**, 24 linear attention layers and 8 full ones | 36 of 36 | 40 of 40 | 111 ms |
 | Llama 3.2 3B Instruct, Q4_K_M | 48 of 48 | 48 of 48 | 81 ms |
 | SmolLM2 360M again, 680 words to read and 420 to write | 415 of 415 | 420 of 420 | 52 ms |
 
@@ -24,7 +25,7 @@ The NPU reads an answer that llama.cpp's own CPU code gave (SmolLM2: that float3
 - **A model that does not fit in memory is refused** before anything is reserved, with the numbers in the terminal (the server then answers "Compute error"). 1,500 MB have to stay free for Android; `G6_GRAPH_SPARE_MB=` another number.
 - **A large context costs nothing until it is used.** Only the part of the cache that a chat has reached is NPU memory. It grows with the chat: 512 words, 1,024, 2,048 and so on.
 - **Q1_0, Q2_0 and Q4_0 go to the NPU as they are**, whole numbers in 2 or 4 bits and the file's own scale for every block of 128, 64 or 32 weights. Nothing is rounded again. The matrix unit writes a partial sum per block, and each one is multiplied by its scale (`kernels/jit/g6_gemm_gen.hpp`). Bonsai 1.7B: 0.8 GB instead of 2.0 GB, 24 instead of 51 ms per word, first start 5 times faster. `G6_GRAPH_BLOCKS=0` turns it off.
-- All other types (Q8_0, Q4_K, ..) are stored in 8 bits with one step per row (two 4-bit digits). For Q4_K that is larger and slower than it has to be. Word tables are stored in 8 or 16 bits.
+- All other types (Q8_0, Q4_K, ..) are stored in 8 bits with one step per row (two 4-bit digits). For Q4_K that is larger and slower than it has to be. Word tables in Q1_0 and Q2_0 stay as they are too (2 bits and the scales), others are stored in 8 or 16 bits.
 
 ## Use
 Needs root, Termux with `clang`, `lld`, `cmake`, `ninja`, and a clone of [FreeTPU](https://github.com/freesilicon/freetpu) (packet encoders).
@@ -37,12 +38,12 @@ bash run.sh ~/g6gg ~/llama.cpp/build/bin llama-server -m ~/Llama-3.2-1B-Instruct
 ```
 The backend has to be built against the same llama.cpp version that runs it. `-dev G6GRAPH` (`run.sh` adds it) makes llama.cpp look for it. Without that option llama.cpp quietly uses the CPU.
 
-`G6NPU_TIMES=5` prints for the first five calls how long each part took, and the control core's cycles per kind of step (`kernels/graph/graph.h`). `G6NPU_CHECK=1` keeps every value of a graph and names the first one that is not a number.
+`G6NPU_TIMES=5` prints for the first five calls how long each part took, and the control core's cycles per kind of step (`kernels/graph/graph.h`). `G6NPU_CHECK=1` keeps every value of a graph and names the first one that is not a number. With `G6NPU_VALUES=FILE` it writes them down with llama.cpp's names, and `tests/values.py` compares them with a run without the NPU (`VALUES=FILE gguf_test ..`): it names the first step that differs.
 
 ## Limits
-- Operations: word lookup, RMS and layer norm, rotary positions (normal and NeoX, YaRN), attention with a mask, SwiGLU / GEGLU / ReGLU, SiLU, GELU, ReLU, tanh, sigmoid, exp, log, sin, cos, sqrt, add, subtract, multiply, divide, scale, clamp, softmax, views, copies, writing rows. Not yet: mixture of experts, state space and linear attention models, convolutions, positions for pictures, ALiBi.
+- Operations: word lookup, RMS and layer norm, rotary positions (normal and NeoX, YaRN), attention with a mask, SwiGLU / GEGLU / ReGLU, SiLU, GELU, ReLU, tanh, sigmoid, exp, log, sin, cos, sqrt, add, subtract, multiply, divide, scale, clamp, softmax, views, copies, writing rows, gated delta net (linear attention, in place in llama.cpp's own state), its short convolution, the Hadamard transform of Bonsai 2 (fast, without the matrix), positions with several numbers per word (MRoPE), softplus, fill. Not yet: mixture of experts, state space models, picture encoders, ALiBi.
 - Caches in fp16 (llama.cpp's default), bf16 and f32. One unified cache.
 - Attention over the cache runs on the NPU's control core: its time grows with the length of the chat. Long texts are read slowly: the 680 words above took 12 s, loading included.
 - Two models at once were not tried. Without root it was not tried.
 
-`tests/gguf_test.cpp` is the test of the table. `tests/cache_steps_test.c` (main folder) checks the single steps against plain C.
+`tests/gguf_test.cpp` is the test of the table. `tests/cache_steps_test.c` and `tests/delta_steps_test.c` (main folder) check the single steps against plain C.
