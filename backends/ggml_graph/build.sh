@@ -1,0 +1,4 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# build.sh LLAMA_CPP_DIR FREETPU_DIR OUT_DIR [LIB_DIR]: OUT_DIR/libggml-g6graph.so for the llama.cpp in LLAMA_CPP_DIR, which has to be built with -DBUILD_SHARED_LIBS=ON already (LIB_DIR: where its libggml-base.so is, default LLAMA_CPP_DIR/build/bin), with p0.bin, exprot_m16 and a folder for packed weights beside it.
+set -euo pipefail; L="$(cd "$1" && pwd)"; F="$(cd "$2" && pwd)"; mkdir -p "$3/cache"; O="$(cd "$3" && pwd)"; B="$(cd "${4:-$L/build/bin}" && pwd)"; cd "$(dirname "$0")"; bash ../pytorch/build.sh "$F" "$O"; mkdir -p "$O/exprot_m16"; cp ../../kernels/exprot_m16/*.bin "$O/exprot_m16/"
+clang++ -O2 -fPIC -std=c++17 -Wall -Wno-missing-field-initializers -DGGML_BACKEND_DL -DGGML_BACKEND_BUILD -DGGML_BACKEND_SHARED -DGGML_SHARED -I"$L/ggml/include" -I"$L/ggml/src" -I../../core/include -shared ggml-g6graph.cpp -o "$O/libggml-g6graph.so" -L"$O" -lg6graph -L"$B" -lggml-base -Wl,-rpath,'$ORIGIN'

@@ -2,6 +2,7 @@
 No compiler: the host writes the NPU's instructions itself (packet encoders: FreeTPU, Apache-2.0) and starts them at once.
 - `g6_gemm_plan.h`, `g6_gemm_pack.h`, `g6_gemm_gen.hpp`: matrix block for any rows x K x N in 4 and 2 bits, with the weight packer in C.
 - `rows.hpp`: steps between the matrices for 16 rows, one row per tile: add (exact), multiply, SiLU(g) x u, sum of squares, x * w * r, position rotation, and attention with the heads side by side (scores, p x v).
+- The matrix block keeps its raw sums 64 times smaller (`HEADROOM`) until the row scales are applied in f32, because they go through fp16. Starting any block costs about 9,000 control-core cycles, so short rows are cheaper as simple steps.
 - `elem.hpp`: the first version of the simple steps, any 32,768 values.
 - `prog.hpp`, `g6_jit.h`: collect blocks and write them as one program. `jit_p0.c`: the control-core loop that works through a list of blocks and simple steps in one NPU call, made once by `build_p0.sh`.
 - Still from a compiled program: the start-up code and the description file (`kernels/exprot_m16`).

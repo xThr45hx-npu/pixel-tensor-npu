@@ -1,7 +1,6 @@
 // g6_worker.c: the NPU's side of the PJRT plug-in. Takes StableHLO programs over a socket, writes the NPU's instructions for them with our own JIT
 // (shlo2g.c -> backends/pytorch/g6_graph.c -> kernels/jit), keeps them loaded and runs them on the G6 through libnpu_g6. No compiler of Google's, and no
 // calculation on the CPU: a step that is not built is an error with its name.
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -32,9 +31,7 @@ static void take(float *to, const g6_io *x, const void *from) { const size_t n =
 #define T(k, t) case k: for (size_t i = 0; i < n; ++i) to[i] = (float)((const t *)from)[i]; break;
   switch (x->type) { T(1, uint8_t) T(2, int8_t) T(3, int16_t) T(4, int32_t) T(5, int64_t) T(6, uint8_t) T(7, uint16_t) T(8, uint32_t) T(9, uint64_t) } }
 // Packed weights on disk (G6_PJRT_CACHE, run.sh sets it): CONTENT.packed. The next start, and every other program with the same weights, reads them instead of packing again. At most G6_PJRT_CACHE_MB (4096), the longest unused go first.
-static void make_room(size_t want) { const char *c = getenv("G6_PJRT_CACHE"), *e = getenv("G6_PJRT_CACHE_MB"); const unsigned long long cap = (e && atoll(e) > 0 ? strtoull(e, NULL, 10) : 4096) << 20; for (;;) { DIR *d = opendir(c); if (!d) return; unsigned long long sum = want; time_t oldest = 0; char gone[900] = "";
-    for (struct dirent *x; (x = readdir(d));) { const size_t n = strlen(x->d_name); char f[900]; struct stat t; if (n < 23 || strcmp(x->d_name + n - 7, ".packed")) continue; snprintf(f, sizeof f, "%s/%s", c, x->d_name); if (stat(f, &t)) continue; sum += (unsigned long long)t.st_size; if (!gone[0] || t.st_mtime < oldest) { oldest = t.st_mtime; snprintf(gone, sizeof gone, "%s", f); } } closedir(d); if (sum <= cap || !gone[0] || unlink(gone)) return; } }
-static void keep(prog *g) { g->saved = 1; const char *f = g6_graph_file(g->jit); if (!*f || !access(f, F_OK)) return; make_room(g6_graph_packed_bytes(g->jit)); const double t = g6_now_ms(); if (!g6_graph_save(g->jit)) fprintf(stderr, "[worker] packed weights kept on disk, %.0f ms\n", g6_now_ms() - t); }
+static void keep(prog *g) { g->saved = 1; const char *e = getenv("G6_PJRT_CACHE_MB"); const double t = g6_now_ms(); if (*g6_graph_file(g->jit) && !g6_graph_save(g->jit, (e && atoll(e) > 0 ? strtoull(e, NULL, 10) : 4096) << 20)) fprintf(stderr, "[worker] packed weights kept on disk, %.0f ms\n", g6_now_ms() - t); }
 // The weights as one piece of memory, for the time of packing: w.bin with the handed-over buffers in their places. Nothing is copied, and what is in a buffer is hashed only once.
 typedef struct { const float *w; prog *g; } view; static struct { uint64_t serial, hash; } seen[4096];
 static uint64_t hash_in(const view *v, int i) { const g6_io *x = &v->g->m.in[i]; const uint64_t s = v->g->serial[i]; if (x->weight != 2) return g6_graph_hash(v->w + v->g->at[i], x->bytes); if (seen[s % 4096].serial != s) seen[s % 4096].hash = g6_graph_hash(v->w + v->g->at[i], x->bytes), seen[s % 4096].serial = s; return seen[s % 4096].hash; }

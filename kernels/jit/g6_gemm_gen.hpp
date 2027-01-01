@@ -25,6 +25,8 @@ struct DmaPatch {
   uint32_t bytes;       // transfer size per beat / total
 };
 
+// The raw sums of activations x whole-number weights go through fp16 (largest value 65,504). Models have single activations in the thousands (Qwen3's first word), so the sums are kept 64 times smaller there and made large again with the row scales, in f32.
+constexpr float HEADROOM = 64.0f;
 class GemmMrowGen : public gen::Gen {
 public:
   g6_gemm_plan_t gp{};
@@ -85,7 +87,7 @@ public:
       pl.wbase = gp.na_w_ring;
       pl.obase = gp.na_raw;
       pl.act = gp.na_x;
-      pl.scale = 1.0f;
+      pl.scale = 1.0f / HEADROOM;
 
       gemm_mrow(pl, gp.M, gp.K_pad * 2u);
       recv_tile_bytes(gp.na_sc, s.sc_tile_bytes);
@@ -343,7 +345,7 @@ private:
       o.gemm_loop_depth = 1;
       o.active_cells_a_m1 = o.active_cells_b_m1 = 7;
       o.output_type = freetile::OutputType::FP32;
-      o.scale_bits = 0x3f800000;
+      const float back = HEADROOM; std::memcpy(&o.scale_bits, &back, 4);
       o.clamp_max_bits = 0x7f800000;
       o.clamp_min_bits = 0xff800000;
       put(o);

@@ -12,7 +12,7 @@ fast = torch.compile(f, backend="tpu")        # torch_tpu, native ARM since 2026
 
 Whole transformer layers work in the usual way of writing them, `jax.jit(layer)(weights, x)` and `torch.compile(model, backend="tpu")`, as one NPU call. `backends/pytorch` is the way for PyTorch in Termux itself, without a glibc Python.
 
-**A real chat model in plain JAX** (2027-01-01): [`tests/jax_chat.py`](tests/jax_chat.py) runs SmolLM2-360M-Instruct, 32 layers, from Hugging Face's own files. One NPU call per word holds everything: word lookup, all layers, the attention caches and the choice of the next word. About 50 ms per word with room for 512 words. It reads the answer that float32 gave and has to choose the same next word each time: 69 of 69.
+**A real chat model in plain JAX** (2027-01-01): [`tests/jax_chat.py`](tests/jax_chat.py) runs SmolLM2-360M-Instruct, 32 layers, from Hugging Face's own files. One NPU call per word holds everything: word lookup, all layers, the attention caches and the choice of the next word. About 27 ms per word with room for 512 words. It reads the answer that float32 gave and has to choose the same next word each time: 69 of 69.
 ```sh
 hf download HuggingFaceTB/SmolLM2-360M-Instruct config.json tokenizer.json model.safetensors --local-dir ~/smol   # and the Python package tokenizers
 JAX_PLATFORMS=g6 G6_PJRT_PLATFORM=g6 bash run.sh ~/pjrt 90 env -u LD_PRELOAD PYTHONPATH=$G6_PJRT_PYTHONPATH $G6_PJRT_PYTHON tests/jax_chat.py ~/smol "What is 12 plus 30?" "And which planet is the largest?"
@@ -47,7 +47,8 @@ With `G6_GRAPH_BITS=4` the two JAX layers of the table above are 12 to 13 % off 
 **Attention caches stay on the NPU** (2026-12-31). An input that is only read until a piece of it is replaced (`lax.dynamic_update_slice(cache, new, (0, 0, pos, 0))` or `cache.at[:, :, pos].set(new)`) is written in place, in memory that keeps its values between calls. Nothing of it is copied as long as the same cache comes back. Programs whose caches have the same number, order and sizes share that memory, so one can read the prompt and another one can write. The CPU gets the values when somebody looks at them.
 - Use `donate_argnums` for the caches, and `import g6jax` (`export/g6jax.py`) first: JAX lets only platforms it knows by name give buffers away. Without it the answers are the same, but the cache is copied out before every call.
 - `tests/jax_cache.py`: a small decoder, 16 words at once and then 24 one by one, against the same calculation over the whole text in float64: 0.9 % off (the weights in 8 bits), the next word picked on the NPU, two texts taking turns. `tests/jax_stress.py`: about 7,900 calls of programs that are made and thrown away, every answer checked.
-- Attention over the cache runs on the control core for now: right, but not fast for long caches. In the chat model it is two thirds of the control core's work, and the prompt (64 words per call) takes longer than it should.
+- Attention over a cache, written as `softmax(where(seen, q @ k.T * scale, -1e9)) @ v`, becomes one step on the control core (since 2027-01-01, `G_ATTENTION`). Rows that nobody may see are not touched, so its time follows the words that are there, not the size of the cache. It made the chat model go from 50 to 27 ms per word, and reading 64 words about ten times faster.
+- Norms and small sums run on the control core in f32, and the matrix block keeps its raw sums 64 times smaller than before: values beyond fp16's 65,504 no longer turn into infinity. Real models have them (Qwen3, Gemma 3).
 
 **JIT, and what stays on disk.** Everything is compiled on the phone at the first call. Most of that time is packing the weights, so the packed weights are kept in `OUT_DIR/cache` (`G6_PJRT_CACHE=` another folder, empty = off; at most `G6_PJRT_CACHE_MB`, 4096, the longest unused go first). The file name is a hash of the weights and their order. First call of the Llama-style layer: 1.2 s, in a later process 0.3 s, same bytes. A damaged file is noticed by its length and packed again. Weights that change with every call (training) are not written.
 
@@ -62,7 +63,7 @@ With `G6_GRAPH_BITS=4` the two JAX layers of the table above are 12 to 13 % off 
 - Not built yet, each one an error with its name: loops (`while`, `scan`), division of whole numbers, bf16, convolutions, sorting, `gather` and `scatter` beyond looking up rows and writing one piece. Of constants all simple steps are worked out while compiling.
 - Weights may be constants or inputs. Inputs that are used as a matrix are packed when they arrive (1 to 2 s for a layer of width 2,048) and again only when another buffer is passed. A training loop would pack with every step.
 - Matrices that lie on the NPU's 4-bit grid are stored in 4 bits. All others are stored as two 4-bit digits, together 8 bits with one step size per row (`G6_GRAPH_BITS=4`: rounded to 4 bits instead).
-- Attention without rotary positions, and attention over a cache, still have their products on the control core: right, but slower.
+- Attention without rotary positions still has its products on the control core: right, but slower.
 - The CPU copies inputs and outputs twice per call.
 - The start-up code and the description file of the NPU program still come from a compiled program (`exprot_m16`, below).
 - `export/read.py` reads JAX's bytecode with JAX's own reader, so the worker needs a Python with JAX, also for PyTorch. A reader in C is not written yet.

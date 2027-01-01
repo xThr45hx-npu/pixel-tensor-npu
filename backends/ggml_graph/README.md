@@ -1,0 +1,43 @@
+# GGUF models through llama.cpp, whole graphs on the Tensor G6 (experiment)
+An **unmodified** llama.cpp loads this backend from outside and gives it the whole graph: word lookup, every layer, attention over llama.cpp's own cache, and the scores. All of it is one NPU call per word. The NPU's instructions are written while the model runs for the first time, by the same engine as for JAX and PyTorch (`backends/pytorch/g6_graph.h`, `kernels/jit`). No compiler, no converted model files, no Python.
+
+**Nothing is calculated on the CPU.** An operation that is not built stops llama.cpp with its name. (`G6NPU_ALLOW_CPU=1` lets llama.cpp's CPU code do it, with a message.) What the CPU still does: tokens, picking the next word from the scores, and handing over.
+
+## What works (2027-01-01, Pixel 11 Pro XL, root, llama.cpp b12608)
+The NPU reads an answer that llama.cpp's own CPU code gave (SmolLM2: that float32 gave) and has to choose the same next word each time. "Clear" means that the best word was at least 0.5 ahead.
+
+| Model, as it comes from Hugging Face | Clear words | All words | Per word |
+|---|---|---|---|
+| SmolLM2 360M Instruct, Q8_0 | 59 of 59 | 69 of 69 | 20 ms |
+| Gemma 3 270M, Q8_0 | 45 of 45 | 46 of 48 | 17 ms |
+| Qwen3 0.6B, Q8_0 | 40 of 40 | 45 of 48 | 29 ms |
+| Llama 3.2 1B Instruct, Q4_K_M | 47 of 47 | 48 of 48 | 35 ms |
+| Bonsai 1.7B, 1 bit | 45 of 45 | 47 of 48 | 52 ms |
+| Llama 3.2 3B Instruct, Q4_K_M | 48 of 48 | 48 of 48 | 81 ms |
+| SmolLM2 360M again, 680 words to read and 420 to write | 415 of 415 | 420 of 420 | 52 ms |
+
+- `llama-completion` and `llama-server` with their default settings: several chats at once, chats with several turns.
+- **The first start packs the weights** (1 to 8 s for these models, 17 s for the 3B one) and keeps them in `OUT_DIR/cache` (`G6_GRAPH_CACHE=` another folder; at most `G6_GRAPH_CACHE_MB`, 4096, the longest unused files go first). Each new graph size takes 50 to 90 ms, once per start.
+- **A large context costs nothing until it is used.** Only the part of the cache that a chat has reached is NPU memory. It grows with the chat: 512 words, 1,024, 2,048 and so on.
+- Weights are stored in 8 bits with one step per row (two 4-bit digits), whatever the GGUF had. For Q4 and 1-bit files that is more than they need: right, but larger and slower than it has to be.
+
+## Use
+Needs root, Termux with `clang`, `lld`, `cmake`, `ninja`, and a clone of [FreeTPU](https://github.com/freesilicon/freetpu) (packet encoders).
+```sh
+git clone --depth 1 --branch b12608 https://github.com/ggml-org/llama.cpp ~/llama.cpp && cd ~/llama.cpp
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF && ninja -C build llama-completion llama-server
+# the start-up code of the NPU program, once: see "Use" in backends/pjrt/README.md (kernels/exprot_m16)
+cd backends/ggml_graph && bash build.sh ~/llama.cpp ~/freetpu ~/g6gg
+bash run.sh ~/g6gg ~/llama.cpp/build/bin llama-server -m ~/Llama-3.2-1B-Instruct-Q4_K_M.gguf --port 8080
+```
+The backend has to be built against the same llama.cpp version that runs it. `-dev G6GRAPH` (`run.sh` adds it) makes llama.cpp look for it. Without that option llama.cpp quietly uses the CPU.
+
+`G6NPU_TIMES=5` prints for the first five calls how long each part took, and the control core's cycles per kind of step (`kernels/graph/graph.h`). `G6NPU_CHECK=1` keeps every value of a graph and names the first one that is not a number.
+
+## Limits
+- Operations: word lookup, RMS and layer norm, rotary positions (normal and NeoX, YaRN), attention with a mask, SwiGLU / GEGLU / ReGLU, SiLU, GELU, ReLU, tanh, sigmoid, exp, log, sin, cos, sqrt, add, subtract, multiply, divide, scale, clamp, softmax, views, copies, writing rows. Not yet: mixture of experts, state space and linear attention models, convolutions, positions for pictures, ALiBi.
+- Caches in fp16 (llama.cpp's default), bf16 and f32. One unified cache.
+- Attention over the cache runs on the NPU's control core: its time grows with the length of the chat. Long texts are read slowly: the 680 words above took 12 s, loading included.
+- Two models at once were not tried. Without root it was not tried.
+
+`tests/gguf_test.cpp` is the test of the table. `tests/cache_steps_test.c` (main folder) checks the single steps against plain C.

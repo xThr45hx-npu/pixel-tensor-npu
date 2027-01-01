@@ -1,7 +1,8 @@
 // One step of the list, 128 bytes. The list starts at input 0 + 64 and ends with op G_END. Blocks for the matrix part (kernels/jit) and simple steps on the control core (ops_graph.c) in any order.
-// Addresses: bytes, bit 31 set = output buffer, bit 30 = weights, else input 0. Strides in f32 values. n is right-aligned: n[4] is the innermost dimension.
+// Addresses: in units of 4 bytes, bit 31 set = output buffer, else input 0; bit 30 = weights, then in units of 64 bytes. Strides in f32 values. n is right-aligned: n[4] is the innermost dimension.
 #pragma once
-enum { G_RUN, G_FLUSH, G_COPY, G_ADD, G_SUB, G_MUL, G_DIV, G_RSQRT, G_SIGMOID, G_MEAN, G_SOFTMAX, G_BMM, G_SOFTHEADS, G_SPLAT8, G_EXP, G_SQRT, G_TANH, G_MAX, G_MIN, G_RMAX, G_LOG, G_SIN, G_COS, G_ERF, G_ABS, G_FLOOR, G_LT, G_LE, G_EQ, G_WHERE, G_ARGMAX, G_AT, G_TAKE, G_END = -1 };
+enum { G_RUN, G_FLUSH, G_COPY, G_ADD, G_SUB, G_MUL, G_DIV, G_RSQRT, G_SIGMOID, G_MEAN, G_SOFTMAX, G_BMM, G_SOFTHEADS, G_SPLAT8, G_EXP, G_SQRT, G_TANH, G_MAX, G_MIN, G_RMAX, G_LOG, G_SIN, G_COS, G_ERF, G_ABS, G_FLOOR, G_LT, G_LE, G_EQ, G_WHERE, G_ARGMAX, G_AT, G_TAKE, G_PUT, G_TURN, G_ATTENTION, G_NORM, G_SWIGLU, G_END = -1 };
+enum { G_HALF_A = 1, G_HALF_B = 2, G_HALF_Y = 4, G_BF16 = 8 };   // this operand has 16 bits per value in memory (fp16, with G_BF16 bf16): its strides count such values. Only G_COPY (a, y), G_PUT (y) and G_ATTENTION (k and v = b)
 struct g_step {
   int op; unsigned y, a, b;         // G_RUN: n = first chunk, chunks, offset of the places in input 0, places; a place = {chunk in the block, byte in the chunk, address, 0}, sorted by chunk
   int n[5], sa[5], sb[5], sy[5];    // G_FLUSH: n[4] values at a that the host has written. G_MEAN, G_SOFTMAX, G_RMAX (largest value): over n[4].
@@ -10,7 +11,12 @@ struct g_step {
                                     // G_LT, G_LE, G_EQ: 1 or 0. G_WHERE: y = a where b is not 0, the rest of y stays. G_ARGMAX: place of the (first) largest value over n[4].
                                     // G_AT: moves y (n[0] = 0), a (1) or b (2) of the NEXT step by the whole number at a, kept within 0..n[1], times n[2] values. Several in a row add up.
                                     // G_TAKE: y [n3][n4], stride sy3 = rows number a[sa3 x i] (kept within 0..n[1]) of the table b. n[2] = 0: f32, rows sb3 values apart; 1 or 2: rows sb3 BYTES apart, a step size (f32) and then whole numbers of 1 or 2 bytes
-  int free;
+                                    // G_PUT: rows of y [..][n4], sy3 apart, number b[i] (left out if it is not in 0..n[1]) = a [n3, stride sa3][n4]
+                                    // G_TURN: rotary position. a, y [n1 heads][n2 words][n4 values, side by side] (strides [1], [2]); b = cos and then sin, each [n2 words][n4 / 2]. n[3] = 0: first and second half belong together, 1: neighbours
+                                    // G_ATTENTION: y = softmax(q k' x scale + mask) v over a cache. n = query heads, words, cached words, value size, query heads per cached head; a = q (sa0 head, sa1 word), b = k (sb0 head, sb1 word), y (sy0 head, sy1 word);
+                                    // more[0] = v (sa2 head, sa3 word), more[1] = mask (sb2 word, sb3 cached word; -1e9 and less: never looked at), 0xffffffff = none, more[2] = room for 4 x (cached words + 64) + 1,024 + 2 x words values, more[3] = scale (f32)
+                                    // G_NORM: y = a / sqrt(mean(a^2) + more[3] (f32)) over n[4], x b (stride sb4) if more[0] is 1. G_SWIGLU: y = a x sigmoid(a) x b
+  int half;
   unsigned log;                     // 0, or where in the output the cycle counter goes after the step (8 bytes)
-  int pad[6];
+  unsigned more[6];
 };

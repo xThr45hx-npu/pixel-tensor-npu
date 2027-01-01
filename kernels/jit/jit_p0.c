@@ -1,6 +1,6 @@
 // The control-core loop of the JIT: works through the list of kernels/graph/graph.h. G_RUN sends a block to the matrix part (consecutive chunks of p2 with their own start and end, written while the model loads; the same block can run many times
 // with other addresses), everything else is a simple step here (kernels/graph/ops_graph.c). s1 = input 0 with the list, s2 = output, [sp+0x40] = weights.
-// Addresses of the places: bits 31..30 = 0 input 0, 1 output, 2 weights; the rest = bytes. n[4] of a G_RUN = bytes of its output (at y) that must not be read from an old cache line.
+// Addresses of the places: bits 31..30 = 0 input 0, 1 output, 2 weights; the rest = units of 4 bytes, of the weights 64 bytes. n[4] of a G_RUN = bytes of its output (at y) that must not be read from an old cache line.
 #include "../graph/graph.h"
 #include <stdint.h>
 extern void send_chunk_sym(void); extern void finish_sym(void); extern void sync_sym(void); extern void ret_sym(void);
@@ -19,9 +19,9 @@ void body(uint64_t vt, uint64_t in, uint64_t y, uint64_t p1) {
   for (const struct g_step *r = (const struct g_step *)(in + 64); r->op != G_END; ++r) {
     if (r->op != G_RUN) { ops_run(r, (char *)in, (char *)y, (char *)p1, shift); continue; }
     const struct place *p = (const struct place *)(in + (uint32_t)r->n[2]), *e = p + r->n[3];
-    for (uint32_t c = 0; c < (uint32_t)r->n[1]; ++c) { const uint32_t i = (uint32_t)r->n[0] + c; Chunk q = get(vt, i); for (; p < e && p->chunk == c; ++p) { const uint32_t s = p->addr >> 30; addr(q.ptr + p->off, (s == 0 ? in : s == 1 ? y : p1) + (p->addr & 0x3fffffffu)); } put(q, i); }
+    for (uint32_t c = 0; c < (uint32_t)r->n[1]; ++c) { const uint32_t i = (uint32_t)r->n[0] + c; Chunk q = get(vt, i); for (; p < e && p->chunk == c; ++p) { const uint32_t s = p->addr >> 30; addr(q.ptr + p->off, s == 2 ? p1 + ((uint64_t)(p->addr & 0x3fffffffu) << 6) : (s == 0 ? in : y) + ((uint64_t)(p->addr & 0x3fffffffu) << 2)); } put(q, i); }
     __asm__ volatile("call finish_sym" : : : "a0","a1","a2", CLOB); __asm__ volatile("call sync_sym" : : : "a0","a1","a2", CLOB);
-    if (r->n[4]) flush((r->y >> 31 ? y : in) + (r->y & 0x7fffffffu), (uint64_t)(uint32_t)r->n[4]);
+    if (r->n[4]) flush((r->y >> 31 ? y : in) + ((uint64_t)(r->y & 0x3fffffffu) << 2), (uint64_t)(uint32_t)r->n[4]);
     if (r->log) { uint64_t *l = (uint64_t *)(y + r->log); *l = cyc(); flush((uint64_t)l, 8); } }
 }
 __attribute__((section(".text.entry"), naked)) void _start(void) { __asm__ volatile("mv a0, s0\nmv a1, s1\nmv a2, s2\nld a3, 0x40(sp)\ncall body\ntail ret_sym\n"); }

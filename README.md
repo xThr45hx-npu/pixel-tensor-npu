@@ -168,6 +168,8 @@ LiteRT-LM, so they don't need this runtime. All four files have run on their own
   transformer layers as one NPU call ([`backends/pytorch`](backends/pytorch/README.md)). `jax.jit`, torch_tpu's
   `torch.compile(backend="tpu")` (since 2026-12-30 also without FEX) and torch_xla reach the NPU through a plug-in in `libtpu`'s place, with a small set of steps so far
   ([`backends/pjrt`](backends/pjrt/README.md)). The NPU's instructions are written while the model loads (`kernels/jit`).
+- **GGUF files as they are, whole graph on the Tensor G6** (2027-01-01, experiment): an unmodified llama.cpp, its server included, with every step on the NPU. Llama 3.2 1B Q4_K_M: 35 ms per word
+  ([`backends/ggml_graph`](backends/ggml_graph/README.md)).
 - **LiteRT compiler plugin** (`backends/litert_plugin`) that serves precompiled programs to unchanged LiteRT apps.
 - **LFM3-Omni speech generator** (`apps/lfm3_omni`): depthformer + codec as NPU programs (on-device parity pending).
 - **Fleet RAG** (`apps/g6rag`): index/query/MCP server on the NPU embedding service.
@@ -221,6 +223,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | 2026-12-29 | PyTorch and JAX without a compiler: `torch.compile` for whole layers, and `jax.jit`, torch_tpu and torch_xla through a PJRT plug-in | `backends/pytorch/`, `backends/pjrt/`, `kernels/jit/` |
 | 2026-12-30 | torch_tpu runs as a native ARM package, no FEX: start script and helper; adding two arrays is exact, larger models not tried yet | `backends/pjrt/torch_tpu.sh`, `backends/pjrt/export/g6tpu.py` |
 | 2027-01-01 | a real chat model in plain JAX: all 32 layers of SmolLM2-360M, caches and the choice of the next word in one NPU call; programs share their packed weights | `backends/pjrt/tests/jax_chat.py` |
+| 2027-01-01 | GGUF files run as they are: an unmodified llama.cpp hands its whole graph to the NPU, nothing on the CPU; six models, `llama-server`; attention over the cache as one step (the JAX chat model 50 -> 27 ms per word) | `backends/ggml_graph/`, `kernels/graph/` |
 
 
 ## Layout
@@ -229,6 +232,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | `core/` | `libnpu_g6.so`: device open, memory power state + wake lock, cross-process NPU lock, dma-buf buffers, program load/bind, weight swap, submit/wait ring, weight packers. Stable C header `include/npu_g6.h`, functions `g6_*`. | C |
 | `kernels/` | manifest + layout maps for the NPU program templates (per op × shape × batch bucket; weights are packed at load). The compiled templates are in [`xThr45hx/LFM2.5-8B-A1B-Tensor_G6`](https://huggingface.co/xThr45hx/LFM2.5-8B-A1B-Tensor_G6) (`Tensor_G6_kernels/`) and, for any other model, [`xThr45hx/Tensor_G6-NPU-kernels`](https://huggingface.co/xThr45hx/Tensor_G6-NPU-kernels) | data |
 | `backends/ggml/` | llama.cpp backend (`GGML_G6NPU`): claims the weight matmuls, fuses known patterns into single programs | C++ |
+| `backends/ggml_graph/` | GGUF models through an unmodified llama.cpp, the whole graph as one NPU call per word, loaded from outside (`GGML_BACKEND_PATH`) | C++ |
 | `backends/litert_plugin/` | LiteRT compiler plugin serving precompiled programs to unchanged LiteRT apps | C |
 | `backends/pytorch/`, `backends/pjrt/` | `torch.compile` for the Tensor G6, and a PJRT plug-in for JAX, torch_tpu and torch_xla; both on `kernels/jit`, which writes the NPU's instructions at load time | C / C++, Python for the export |
 | `llama/` | llama.cpp build/wiring scripts (CPU + Vulkan PowerVR + OpenCL + G6NPU), turbo3 KV CPU fast path patch | scripts |
