@@ -36,7 +36,7 @@ typedef struct {
     uint32_t M;                /* rows (1..64, subject to narrow SRAM) */
     uint32_t K;                /* user input dim (>= 1) */
     uint32_t N;                /* user output dim (>= 1) */
-    uint32_t bits;             /* 4 or 2 */
+    uint32_t bits;             /* 4, 2 or 1 */
     uint32_t zp;               /* 8 for 4-bit, 2 for 2-bit */
     uint32_t K_pad;            /* align64(max(K, 64)) -> passes = K_pad / 32 >= 2 */
     uint32_t N_pad;            /* align256(N) */
@@ -64,7 +64,8 @@ static inline uint32_t g6_align_up(uint32_t v, uint32_t a) {
 
 /* Compute plan for arbitrary (M, K, N, bits). group: inputs per scale (a multiple of 32 that divides K), 0 = one scale per row. Returns 0 on success, -1 on invalid/OOM. */
 static inline int g6_gemm_make_plan_blocks(g6_gemm_plan_t *p, uint32_t M, uint32_t K, uint32_t N, uint32_t bits, uint32_t group) {
-    if (!p || M == 0 || K == 0 || N == 0 || (bits != 4u && bits != 2u)) return -1;
+    if (!p || M == 0 || K == 0 || N == 0 || (bits != 4u && bits != 2u && bits != 1u)) return -1;   /* 1: one bit per weight, read as -1 or 0 (zero point 1); only with group scales */
+    if (bits == 1u && !group) return -1;
     uint32_t K_pad = g6_align_up(K < 64u ? 64u : K, 64u);
     uint32_t N_pad = g6_align_up(N, 256u);
     uint32_t act_floats = g6_align_up(M * K_pad, 512u);
@@ -73,7 +74,7 @@ static inline int g6_gemm_make_plan_blocks(g6_gemm_plan_t *p, uint32_t M, uint32
     p->K = K;
     p->N = N;
     p->bits = bits;
-    p->zp = (bits == 4u) ? 8u : 2u;
+    p->zp = (bits == 4u) ? 8u : (bits == 2u) ? 2u : 1u;   /* 1 bit: the NPU takes 1 off, so a weight is -1 or 0 */
     p->K_pad = K_pad;
     p->N_pad = N_pad;
     p->passes = K_pad / (2u * G6_GEMM_ROWS);

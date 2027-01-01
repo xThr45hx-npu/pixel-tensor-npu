@@ -242,7 +242,7 @@ private:
       n.cell_stride = {1, P.cells * 4u - 1u, P.cells * 4u - 1u, P.cells - 1u, 1, 0, 0};
       n.conversion = 1;
       n.zero_point = P.zero();
-      n.source_bits_log2 = (P.bits == 4u) ? 2u : 1u;
+      n.source_bits_log2 = (P.bits == 4u) ? 2u : (P.bits == 2u) ? 1u : 0u;   // the width code: 2 = 4 bits, 1 = 2 bits, 0 = 1 bit
       n.core_mask = (1u << P.cores) - 1u;
       put(n);
 

@@ -238,6 +238,12 @@ static inline void g6_quant_store_pairs(const float *row, uint32_t K, uint32_t K
 
 /* Convert pre-quantized int8 qrow[K] directly into packed input pairs p_out[K_pad / 2]. */
 static inline void g6_q_to_pairs(const int8_t *qrow, uint32_t K, uint32_t K_pad, uint32_t bits, uint8_t *p_out) {
+    if (bits == 1u) {   /* one bit per weight: the pair of inputs 2w, 2w + 1 in the low two bits */
+        uint32_t w = 0; for (; 2u * w + 1u < K; ++w) p_out[w] = (uint8_t)(((qrow[2u * w] + 1) & 1) | (((qrow[2u * w + 1u] + 1) & 1) << 1));   /* q is -1 or 0, the code q + 1 */
+        if (K & 1u) { p_out[w] = (uint8_t)(((qrow[K - 1u] + 1) & 1) | 2u); ++w; }
+        if (2u * w < K_pad) memset(p_out + w, 3, (K_pad >> 1) - w);   /* code 1 = the value 0 */
+        return;
+    }
     const uint32_t zp = (bits == 4u) ? 8u : 2u;
     const uint8_t mask = (uint8_t)((1u << bits) - 1u);
     const uint8_t pad_pair = (uint8_t)(zp | (zp << bits));
@@ -417,6 +423,19 @@ static inline void g6_emit_tc_block(const g6_gemm_plan_t *p, const g6_gemm_slice
                 for (uint32_t c = 0; c < cells; ++c) tmp[wr * cells + c] = pblk[(size_t)c * half_K + w0 + wr];
             }
 #endif
+            memcpy(out_base + (size_t)pa * pass_stride, tmp, ch);
+        }
+    } else if (p->bits == 1u) {
+        /* 1-bit: four adjacent cells share a byte, cell 4j + i in bits 2i and 2i + 1 -> cells/4 bytes per wide row */
+        const uint32_t quarter = cells >> 2; /* 4 or 8 */
+        for (uint32_t pa = 0; pa < passes; ++pa) {
+            const uint32_t w0 = pa * 16u;
+            for (uint32_t wr = 0; wr < 16u; ++wr) {
+                for (uint32_t j = 0; j < quarter; ++j) {
+                    const uint8_t *c = pblk + (size_t)(4u * j) * half_K + w0 + wr;
+                    tmp[wr * quarter + j] = (uint8_t)((c[0] & 3u) | ((c[half_K] & 3u) << 2) | ((c[2u * half_K] & 3u) << 4) | ((c[3u * half_K] & 3u) << 6));
+                }
+            }
             memcpy(out_base + (size_t)pa * pass_stride, tmp, ch);
         }
     } else {
