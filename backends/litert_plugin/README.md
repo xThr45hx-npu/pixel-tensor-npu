@@ -70,7 +70,7 @@ How it is put together:
 
 1. **The program.** `G6_GRAPH_EXPORT=FOLDER` makes the engine write the program it builds for one word (run llama.cpp with `backends/ggml_graph` and a fixed context, for example `-c 256`).
 2. **The loop.** `LM=1 kernels/jit/build_p0.sh p0_lm.bin` builds a control-core loop that is a language model by itself (`G6_LM` in `kernels/jit/jit_p0.c`). Its inputs are the word's number, the word's position and one tensor that stays between calls. That tensor holds the list of steps and all attention caches. Cache rows and mask follow from the position, so a position can run again.
-3. **The weights file.** `tests/lm_pack.py` puts a header, the list of steps and the packed weights into one file. `tests/lm_run.c` runs the result word by word with our own library.
+3. **The weights file.** `tests/lm_pack.py` puts a header, the list of steps and the packed weights into one file. `tests/desc_io.py` gives the program description its three inputs and their sizes. `tests/lm_run.c` runs the result word by word with our own library.
 4. **The bundle.** `tests/mk_lm_bundle.py` writes the three models LiteRT-LM asks for and calls Google's `litert-lm-builder`:
    - the main model: two signatures, `prefill_1` and `decode`, that both point at the same program bytes;
    - an embedder and an aux model that only turn the word's number and the position into a float. The word lookup itself is in the NPU program.
@@ -79,6 +79,6 @@ The tensor and signature names come from LiteRT-LM's public source (`runtime/exe
 
 Limits today:
 - The tools in `tests/` are Python. A maker in C is not written yet.
-- `lm_pack.py` needs a step that gives the program description its three inputs. That step is not in this repository yet.
+- A chat longer than the file's context ends the answer (the program gives the end word); it does not continue.
 - The context is fixed when the program is exported. Only 256 words are tested.
 - The prompt is read one word per call.
