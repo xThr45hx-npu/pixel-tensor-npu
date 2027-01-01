@@ -1,3 +1,6 @@
+#include <string>
+#include <stdexcept>
+#include <cstring>
 // g6_jit.cpp — see g6_jit.h
 #include <map>
 #include <memory>
@@ -27,5 +30,9 @@ int g6_jit_attention(g6_jit *j, int kind, unsigned C, unsigned Z, unsigned rep, 
   auto b = std::make_unique<Block>(); b->n = unsigned(r.chunks.size()); b->first = j->prog.add(r.chunks, r.top()); for (auto &p : r.places) b->p.push_back({p.chunk, p.off, p.input == 255 ? unsigned(JIT_OUTPUT) : p.input, p.bytes}); j->b.push_back(std::move(b)); return j->known[key] = int(j->b.size()) - 1; }); }
 const g6_gemm_plan_t *g6_jit_plan(const g6_jit *j, int b) { return &j->b[size_t(b)]->plan; }
 void g6_jit_block(const g6_jit *j, int b, unsigned *f, unsigned *n, const g6_jit_place **p, unsigned *np) { const Block &q = *j->b[size_t(b)]; *f = q.first; *n = q.n; *p = q.p.data(); *np = unsigned(q.p.size()); }
-int g6_jit_write(g6_jit *j, const char *p0, const char *dir) { return guard([&] { j->prog.write(j->shell, dir); jit::spit(std::string(dir) + "/p0.bin", jit::slurp(p0)); return 0; }); }
+int g6_jit_write(g6_jit *j, const char *p0, const char *dir) { return guard([&] { j->prog.write(j->shell, dir); const auto code = jit::slurp(p0); jit::spit(std::string(dir) + "/p0.bin", code);
+  /* The description says how long p0 is, and Google's service maps exactly that much (direct access maps the whole file). With more code behind the shell the number has to follow, or the first simple step reads unmapped memory */
+  const uint32_t was = (uint32_t)jit::slurp(j->shell + "/p0.bin").size(), now = (uint32_t)code.size();
+  if (was != now) { auto d = jit::slurp(std::string(dir) + "/desc.bin"); int hits = 0; size_t at = 0; for (size_t i = 0; i + 4 <= d.size(); i += 4) { uint32_t v; memcpy(&v, d.data() + i, 4); if (v == was) { ++hits; at = i; } } if (hits != 1) throw std::runtime_error("the length of p0 stands " + std::to_string(hits) + " times in the description"); memcpy(d.data() + at, &now, 4); jit::spit(std::string(dir) + "/desc.bin", d); }
+  return 0; }); }
 }
