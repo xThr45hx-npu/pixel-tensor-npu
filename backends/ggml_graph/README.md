@@ -22,6 +22,7 @@ The NPU reads an answer that llama.cpp's own CPU code gave (SmolLM2: that float3
 
 - **Pictures** (`--mmproj`, tried with Ternary Bonsai 2 9B): a picture of 512 x 512 is described rightly. Slow so far: about 10 s for looking at it and 15 s for reading the result into the model.
 - **Drafter (MTP)**: `--spec-type draft-mtp --spec-draft-n-max 2`, 58 to 80 % of the guesses kept. Not faster yet with this model, because its linear attention is calculated word by word on the control core. Its file comes in a packing that this llama.cpp does not know: `gguf_add` puts the MTP layer into the Q2_0 file (first lines of `gguf_add.c`).
+- **Long work is done in several NPU calls** of about 2.5 s: the NPU's watchdog ends a call that takes about 20 s (a chat of 400 words with the 9B did).
 - **All graphs of a model share one copy of its weights**, for reading, writing, the drafter and pictures.
 - `llama-completion` and `llama-server` with their default settings: several chats at once, chats with several turns.
 - **The first start packs the weights** (1 to 8 s for these models, 17 s for the 3B one) and keeps them in `OUT_DIR/cache` (`G6_GRAPH_CACHE=` another folder; at most `G6_GRAPH_CACHE_MB`, 4096, the longest unused files go first). Each new graph size takes 50 to 90 ms, once per start.
@@ -39,7 +40,7 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML
 cd backends/ggml_graph && bash build.sh ~/llama.cpp ~/freetpu ~/g6gg
 bash run.sh ~/g6gg ~/llama.cpp/build/bin llama-server -m ~/Llama-3.2-1B-Instruct-Q4_K_M.gguf --port 8080
 ```
-`chat.c` is a small chat for the terminal that talks to `llama-server` (`clang -O2 -o chat chat.c && ./chat 8080`): several questions in a row, `/pic FILE` for pictures. `llama-completion -cnv` of this llama.cpp version stops at the second question with models that drop their thinking from earlier turns.
+`chat.c` is a small chat for the terminal that talks to `llama-server` (`clang -O2 -o chat chat.c && ./chat 8080`): several questions in a row, `/pic FILE` for pictures, arrow keys and earlier questions. Models that think (Qwen3, Qwen3.5) drop the empty thinking part of earlier answers from the chat, so a model with linear attention reads the whole chat again for every question; with thinking off, a chat template that leaves it in (`--chat-template-file`) avoids that. `llama-completion -cnv` of this llama.cpp version stops at the second question with models that drop their thinking from earlier turns.
 
 The backend has to be built against the same llama.cpp version that runs it. `-dev G6GRAPH` (`run.sh` adds it) makes llama.cpp look for it. Without that option llama.cpp quietly uses the CPU.
 

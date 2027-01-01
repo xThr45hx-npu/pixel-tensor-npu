@@ -16,7 +16,9 @@ struct place { uint32_t chunk, off, addr, pad; };
 extern void ops_run(const struct g_step *r, char *in0, char *out, char *p1, long *shift);   // kernels/graph/ops_graph.c, in a place of its own behind the shell (build_p0.sh)
 void body(uint64_t vt, uint64_t in, uint64_t y, uint64_t p1) {
   long shift[3] = {0, 0, 0};
-  for (const struct g_step *r = (const struct g_step *)(in + 64); r->op != G_END; ++r) {
+  const volatile uint32_t *part = (const volatile uint32_t *)in;   // the first 8 bytes: first step, steps (0 = all). Long lists are worked through in several calls, the NPU's watchdog ends one that takes about 20 seconds
+  const struct g_step *r = (const struct g_step *)(in + 64) + part[0], *end = part[1] ? r + part[1] : (const struct g_step *)0;
+  for (; r != end && r->op != G_END; ++r) {
     if (r->op != G_RUN) { ops_run(r, (char *)in, (char *)y, (char *)p1, shift); continue; }
     const struct place *p = (const struct place *)(in + (uint32_t)r->n[2]), *e = p + r->n[3];
     for (uint32_t c = 0; c < (uint32_t)r->n[1]; ++c) { const uint32_t i = (uint32_t)r->n[0] + c; Chunk q = get(vt, i); for (; p < e && p->chunk == c; ++p) { const uint32_t s = p->addr >> 30; addr(q.ptr + p->off, s == 2 ? p1 + ((uint64_t)(p->addr & 0x3fffffffu) << 6) : (s == 0 ? in : y) + ((uint64_t)(p->addr & 0x3fffffffu) << 2)); } put(q, i); }
