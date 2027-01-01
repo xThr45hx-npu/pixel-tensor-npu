@@ -28,6 +28,7 @@ Since 2026-12-31 (same phone, root; ordinary random weights, not made for the NP
 | `jax.jit`, Llama-style layer: RMS norm, rotary positions, 32 / 8 heads, SwiGLU, width 2,048, 16 words (`tests/jax_layer.py`) | 1.2 % | 2.0 to 2.4 ms |
 | `jax.jit`, GPT-style layer: LayerNorm, einsum, mask with `where`, GELU, same size | 1.0 % | 6.2 to 6.6 ms |
 | `torch.compile(backend="tpu")`, ARM: two linear layers with norm and SiLU; a whole Llama-style layer (`tests/torch_tpu_layer.py`) | 0.6 %; 0.1 % | not measured |
+| torch_xla 2.9.0, ARM, without `torch.compile`: the same two models (`tests/torch_xla_layer.py`) | 0.7 %; 0.1 % | 0.6 to 1.0 ms; about 4 ms |
 
 Nearly all of this is the storage of the weights in 8 bits. The Llama-style layer with two kinds of random weights, the same ones through both doors, against float64 with the weights as given and with the weights as they are stored:
 | Weights | Door | Against the given weights | Against the stored weights (the engine alone) |
@@ -80,8 +81,18 @@ bash torch_tpu.sh ~/pjrt $PK 60 tests/torch_tpu_arm.py                     # wit
 ```
 Start your own scripts with `import g6tpu` (`export/g6tpu.py`): torch_tpu looks for a TPU on the PCI bus, a phone has none there, and this registers it.
 
-**PyTorch (x86 packages under FEX; torch_xla still needs this):** build with `X86_LIBC=<x86 rootfs>/lib/x86_64-linux-gnu/libc.so.6`, then
+**torch_xla without FEX** (2026-12-31): an unofficial ARM build of 2.9.0 is in [torch_xla-aarch64](https://github.com/Thr45hx/torch_xla-aarch64/releases). Its makers have given it up in favour of torch_tpu, but it works. It needs PyTorch 2.9, so give it a folder of its own:
+```sh
+PK=~/torch_xla_arm; PY=$PREFIX/glibc/bin/python3.12; ON="--target $PK --python $PY --python-platform aarch64-manylinux_2_28"
+curl -LO https://github.com/Thr45hx/torch_xla-aarch64/releases/download/v2.9.0-aarch64/torch_xla-2.9.0-cp312-cp312-linux_aarch64.whl   # SHA256SUMS lies beside it
+uv pip install $ON --no-deps --index-url https://download.pytorch.org/whl/cpu "torch==2.9.0+cpu"
+uv pip install $ON --no-deps ./torch_xla-2.9.0-cp312-cp312-linux_aarch64.whl
+uv pip install $ON --only-binary :all: numpy absl-py typing_extensions sympy networkx jinja2 fsspec filelock setuptools pyyaml requests urllib3 idna certifi charset_normalizer
+bash torch_xla.sh ~/pjrt $PK 80 tests/torch_xla_layer.py
+```
+
+**PyTorch (x86 packages under FEX):** build with `X86_LIBC=<x86 rootfs>/lib/x86_64-linux-gnu/libc.so.6`, then
 - torch_tpu: put `export/` first in `PYTHONPATH` (its `libtpu` folder stands in for Google's package) and set `G6_PJRT_LIB=~/pjrt/libtpu_g6_x86.so PJRT_DEVICE=TPU TPU_SKIP_MDS_QUERY=1 TPU_WORKER_HOSTNAMES=localhost TPU_WORKER_ID=0 TPU_CHIPS_PER_HOST_BOUNDS=1,1,1 TPU_HOST_BOUNDS=1,1,1`.
-- torch_xla (given up by its makers in favour of torch_tpu, only an addition was tried here): `PJRT_DEVICE=LIBRARY PJRT_LIBRARY_PATH=~/pjrt/libtpu_g6_x86.so XLA_STABLEHLO_COMPILE=1 TPU_SKIP_MDS_QUERY=1 TPU_ACCELERATOR_TYPE=v6e-1 ACCELERATOR_TYPE=v6e-1`.
+- torch_xla (under FEX only an addition was tried): `PJRT_DEVICE=LIBRARY PJRT_LIBRARY_PATH=~/pjrt/libtpu_g6_x86.so XLA_STABLEHLO_COMPILE=1 TPU_SKIP_MDS_QUERY=1 TPU_ACCELERATOR_TYPE=v6e-1 ACCELERATOR_TYPE=v6e-1`.
 
 `G6_PJRT_LOG=1` prints every call. After a change of the PJRT header or a new function, `export/gen_table.py` writes `src/table.inc` again (developers only).
