@@ -10,6 +10,7 @@ Encoding (both compilers): stored nibble = code + 2**(bits-1).
 Pairing: k and k+4 share a byte; low nibble is the one with bit2(k) == 0.
 """
 import numpy as np
+import os
 
 R = os.environ.get("ROSETTA_DIR", "rosetta")
 N = np.load(f"{R}/beta_layout_N.npy").astype(np.int64)
