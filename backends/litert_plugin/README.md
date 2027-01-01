@@ -60,15 +60,15 @@ Tested on a Pixel 11 Pro XL (Tensor G6) on 2027-01-01 with Bonsai 1.7B (`Q1_0`, 
 
 | | |
 |---|---|
-| File | 360.5 MB, context 256 words |
+| File | 360.5 MB, context 2,048 words |
 | Load | about 0.5 s |
-| Prompt | about 70 words per second |
-| Answer | 62 words per second at the start of a chat, 39 after 195 words |
+| Prompt | about 48 words per second |
+| Answer | about 43 words per second, whether the chat holds 20 or 700 words |
 | Text | the same sentence as llama.cpp with this backend for the tested prompt |
 
 How it is put together:
 
-1. **The program.** `G6_GRAPH_EXPORT=FOLDER` makes the engine write the program it builds for one word (run llama.cpp with `backends/ggml_graph` and a fixed context, for example `-c 256`).
+1. **The program.** `G6_GRAPH_EXPORT=FOLDER` makes the engine write the program it builds for one word (run llama.cpp with `backends/ggml_graph`, a fixed context such as `-c 2048`, and a prompt longer than the context minus 256 words, so that the program covers the whole cache). With `G6_GRAPH_ATTENTION=3` attention runs on the matrix unit and the time per word no longer grows with the chat: the caches are kept in the tiles' order, and a block made for one word gives every tile its own 16th of the cache.
 2. **The loop.** `LM=1 kernels/jit/build_p0.sh p0_lm.bin` builds a control-core loop that is a language model by itself (`G6_LM` in `kernels/jit/jit_p0.c`). Its inputs are the word's number, the word's position and one tensor that stays between calls. That tensor holds the list of steps and all attention caches. Cache rows and mask follow from the position, so a position can run again.
 3. **The weights file.** `tests/lm_pack.py` puts a header, the list of steps and the packed weights into one file. `tests/desc_io.py` gives the program description its three inputs and their sizes. `tests/lm_run.c` runs the result word by word with our own library.
 4. **The bundle.** `tests/mk_lm_bundle.py` writes the three models LiteRT-LM asks for and calls Google's `litert-lm-builder`:
@@ -80,5 +80,5 @@ The tensor and signature names come from LiteRT-LM's public source (`runtime/exe
 Limits today:
 - The tools in `tests/` are Python. A maker in C is not written yet.
 - A chat longer than the file's context ends the answer (the program gives the end word); it does not continue.
-- The context is fixed when the program is exported. Only 256 words are tested.
+- The context is fixed when the program is exported (2,048 words tested). The kept tile order doubles the memory of the caches.
 - The prompt is read one word per call.
