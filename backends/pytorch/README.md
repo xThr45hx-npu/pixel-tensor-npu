@@ -35,5 +35,6 @@ Layers like those of LFM's drafter (norm, attention with rotary positions, SwiGL
 For comparison: the same layer at width 2,048 through the phone's own compiler (weights in 16 bit) needs 2.03 ms with root.
 Ready to run: 5 layers (120 MB of packed weights) 1.1 s the first time, 40 to 46 ms after that.
 `tests/test_backend.py`: `torch.compile` itself, three inputs, and an unknown step.
+`tests/two_modules.py` (2026-12-31): modules of the same shape in one process each use their own weights, also after a change in place. Before that day's fix the second one was calculated with the weights of the first, without an error. Changes through `.data` are not noticed: call `torch.compiler.reset()` after them.
 The table was measured with a newer state of `core/` that is not public yet. With the state in this repository, `tests/test_backend.py`, `tests/test_layer.py` (the layer of width 2,048 through `torch.compile`: off by 0.012 %), `tests/jit_test.cpp` and `tests/jit_rows_test.cpp` were run on 2026-12-29 with root, all right; the version without root was not run again.
 Limits: attention on the matrix part needs 8 key / value heads and at most 64 words x heads / 32; no attention cache yet.
