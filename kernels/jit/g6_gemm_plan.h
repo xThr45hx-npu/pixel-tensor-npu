@@ -14,6 +14,7 @@ extern "C" {
 
 #define G6_GEMM_MAX_SLICES 32
 #define G6_GEMM_NARROW_MAX 655360u /* 640 KB per tile */
+#define G6_GEMM_1BIT_R 192u          /* 1 bit: places per row of partial sums = the most outputs a tile has in one part (6 cores x 32 cells) */
 #define G6_GEMM_ROWS       16u     /* wide rows per pass (2 * 16 = 32 K-elements/pass) */
 
 typedef struct {
@@ -68,7 +69,10 @@ static inline int g6_gemm_make_plan_blocks(g6_gemm_plan_t *p, uint32_t M, uint32
     if (bits == 1u && !group) return -1;
     uint32_t K_pad = g6_align_up(K < 64u ? 64u : K, 64u);
     uint32_t N_pad = g6_align_up(N, 256u);
-    uint32_t act_floats = g6_align_up(M * K_pad, 512u);
+    /* 1 bit: the NPU reads a weight as -1 or 0, the model means -1 or +1: y = sum over the groups of 2 s T + s X, X = the sum of the group's inputs.
+     * The host puts X behind the inputs: [x: M * K_pad][room for the partial sums T: groups * M * R][X / 64, R times each, as [group][row][R]: groups * M * R], all f32, R = G6_GEMM_1BIT_R. */
+    if (bits == 1u && (group != 128u || K_pad % 128u)) return -1;
+    uint32_t act_floats = g6_align_up(M * K_pad + (bits == 1u ? 2u * (K_pad / 128u) * M * G6_GEMM_1BIT_R : 0u), 512u);
 
     p->M = M;
     p->K = K;
@@ -111,11 +115,12 @@ static inline int g6_gemm_make_plan_blocks(g6_gemm_plan_t *p, uint32_t M, uint32
         s->N              = 16u * s->n_per_tile;
         s->chunk_bytes    = cells * 2u * G6_GEMM_ROWS * bits / 8u;
         s->w_bytes        = (uint32_t)((uint64_t)K_pad * s->N * bits / 8u);
-        s->sc_tile_bytes  = g6_align_up(s->n_per_tile * 2u * p->groups, 64u);
+        s->sc_tile_bytes  = g6_align_up(s->n_per_tile * 2u * p->groups * (bits == 1u ? 2u : 1u), 64u);   /* 1 bit: 2 s for every group, then s for every group */
         s->sc_total_bytes = 16u * s->sc_tile_bytes;
         s->total_bytes    = s->w_bytes + s->sc_total_bytes;
         s->p1_off         = p1_off;
-        s->raw_row_bytes  = s->n_per_tile * 2u;
+        s->raw_row_bytes  = bits == 1u ? 2u * G6_GEMM_1BIT_R : s->n_per_tile * 2u;   /* 1 bit: the same for every part, as the sums of the inputs behind them */
+        if (s->n_per_tile > G6_GEMM_1BIT_R) return -1;
         s->out_row_bytes  = s->n_per_tile * 4u;
 
         if ((s->chunk_bytes % 64u) != 0u || (s->out_row_bytes % 64u) != 0u) return -1;
@@ -143,8 +148,8 @@ static inline int g6_gemm_make_plan_blocks(g6_gemm_plan_t *p, uint32_t M, uint32
     const uint32_t x_end = g6_align_up(2u * act_floats, 64u);
     const uint32_t prefix_peak = g6_align_up(2u * act_floats + (act_floats / 16u) * 2u, 64u);
     p->na_x      = 0u;
-    p->na_raw    = x_end;
-    p->na_sc     = g6_align_up(p->na_raw + max_raw, 64u);
+    p->na_raw    = bits == 1u ? 2u * M * K_pad : x_end;   /* 1 bit: inside the input area, right before the sums of the inputs */
+    p->na_sc     = bits == 1u ? x_end : g6_align_up(p->na_raw + max_raw, 64u);
     p->na_y      = g6_align_up(p->na_sc  + max_sc,  64u);
     p->na_w_ring = g6_align_up(p->na_y   + max_y,   64u);
     uint32_t body_peak = g6_align_up(p->na_w_ring + max_wring, 64u);

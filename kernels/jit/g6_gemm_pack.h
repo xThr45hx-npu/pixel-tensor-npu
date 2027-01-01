@@ -501,7 +501,8 @@ static void g6_pack_one_tile(const g6_pack_worker_t *w, uint32_t task_idx, uint8
     if (w->mode == 3 && (!qr || !sr)) abort();
 
     /* Zero any trailing scale padding in this tile's 64B-aligned scale slot */
-    uint32_t sc_valid_bytes = s->n_per_tile * 2u * p->groups;
+    const uint32_t two = p->bits == 1u ? p->groups * s->n_per_tile : 0u;   /* 1 bit: where the second set of scales starts, 0 = there is none */
+    uint32_t sc_valid_bytes = s->n_per_tile * 2u * p->groups * (two ? 2u : 1u);
     if (sc_valid_bytes < s->sc_tile_bytes) {
         memset((uint8_t *)tdst + sc_valid_bytes, 0, s->sc_tile_bytes - sc_valid_bytes);
     }
@@ -514,14 +515,14 @@ static void g6_pack_one_tile(const g6_pack_worker_t *w, uint32_t task_idx, uint8
             uint8_t *prow = pblk + (size_t)cell * half_K;
 
             if (ng >= p->N) {
-                for (uint32_t g = 0; g < p->groups; ++g) tdst[g * s->n_per_tile + j] = 0u;
+                for (uint32_t g = 0; g < p->groups; ++g) { tdst[g * s->n_per_tile + j] = 0u; if (two) tdst[two + g * s->n_per_tile + j] = 0u; }
                 memset(prow, pad_pair, half_K);
             } else if (w->mode == 2) {
-                for (uint32_t g = 0; g < p->groups; ++g) tdst[g * s->n_per_tile + j] = w->S[(size_t)ng * p->groups + g];
+                for (uint32_t g = 0; g < p->groups; ++g) { const uint16_t sv = w->S[(size_t)ng * p->groups + g]; if (two) { tdst[g * s->n_per_tile + j] = g6_f32_to_f16(2.0f * g6_f16_to_f32(sv)); tdst[two + g * s->n_per_tile + j] = sv; } else tdst[g * s->n_per_tile + j] = sv; }
                 g6_q_to_pairs(w->Q + (size_t)ng * p->K, p->K, p->K_pad, p->bits, prow);
             } else if (w->mode == 3) {
                 w->row(w->user, ng, qr, sr);
-                for (uint32_t g = 0; g < p->groups; ++g) tdst[g * s->n_per_tile + j] = sr[g];
+                for (uint32_t g = 0; g < p->groups; ++g) { if (two) { tdst[g * s->n_per_tile + j] = g6_f32_to_f16(2.0f * g6_f16_to_f32(sr[g])); tdst[two + g * s->n_per_tile + j] = sr[g]; } else tdst[g * s->n_per_tile + j] = sr[g]; }
                 g6_q_to_pairs(qr, p->K, p->K_pad, p->bits, prow);
             } else {
                 const float *wrow = w->W + (size_t)ng * p->K;
@@ -625,7 +626,8 @@ static inline void g6_gemm_unpack_f32(const g6_gemm_plan_t *p, const uint8_t *pa
                 for (uint32_t k = 0; k < p->K_pad; ++k) {
                     size_t at = g6_slice_wpos(s, p->passes, nl, k);
                     uint8_t code = (wb[at / per_byte] >> ((at % per_byte) * p->bits)) & mask;
-                    dst_row[k] = (float)((int)code - zp) * g6_f16_to_f32(tsrc[(k / p->group) * s->n_per_tile + j]);
+                    if (p->bits == 1u) dst_row[k] = k < p->K ? (float)(2 * ((int)code - zp) + 1) * g6_f16_to_f32(tsrc[(p->groups + k / p->group) * s->n_per_tile + j]) : 0.0f;   /* what the model means: -1 or +1 times the scale; nothing for inputs that are padding */
+                    else dst_row[k] = (float)((int)code - zp) * g6_f16_to_f32(tsrc[(k / p->group) * s->n_per_tile + j]);
                 }
             }
         }

@@ -8,6 +8,7 @@
 // Also records every 0xa40 DMA byte offset inside its chunk so any RV64 loop / runtime can patch host VAs in place.
 #pragma once
 
+#include <cstdlib>
 #include "g6_gemm_plan.h"
 #include "gen.hpp"
 #include <cstring>
@@ -185,7 +186,7 @@ private:
     const uint32_t ch = P.chunk();
     const uint32_t beat = P.cells * 4u;
     const uint32_t passes = P.passes();
-    const uint32_t out_tile_row = P.cores * P.cells * 2u;
+    const uint32_t out_tile_row = gp.bits == 1u ? 2u * G6_GEMM_1BIT_R : P.cores * P.cells * 2u;   // 1 bit: as the plan's raw_row_bytes
     const uint32_t turns = passes * P.cores;
 
     const Ring r{ch / 64u, 16u, turns * 16u};
@@ -327,7 +328,7 @@ private:
       o.header.tile_mask = 0xffff;
       o.header.seq = seq++;
       o.header.base_register_enable = 7;
-      const uint32_t G = gp.groups;                                     // y = sum over the groups of partial sum x scale, in f32
+      const uint32_t G = gp.groups * (gp.bits == 1u ? 2u : 1u);          // y = sum over the groups of partial sum x scale, in f32. 1 bit: then the same again with the sums of the inputs, which lie right behind
       o.trips[0] = G - 1u;
       o.trips[1] = M - 1u;
       o.activation.loops[0] = {G > 1u ? int32_t(s.raw_row_bytes * M) : 16, G - 1u, true};
