@@ -1,7 +1,7 @@
 // One step of the list, 128 bytes. The list starts at input 0 + 64 and ends with op G_END. Blocks for the matrix part (kernels/jit) and simple steps on the control core (ops_graph.c) in any order.
 // Addresses: in units of 4 bytes, bit 31 set = output buffer, else input 0; bit 30 = weights, then in units of 64 bytes. Strides in f32 values. n is right-aligned: n[4] is the innermost dimension.
 #pragma once
-enum { G_RUN, G_FLUSH, G_COPY, G_ADD, G_SUB, G_MUL, G_DIV, G_RSQRT, G_SIGMOID, G_MEAN, G_SOFTMAX, G_BMM, G_SOFTHEADS, G_SPLAT8, G_EXP, G_SQRT, G_TANH, G_MAX, G_MIN, G_RMAX, G_LOG, G_SIN, G_COS, G_ERF, G_ABS, G_FLOOR, G_LT, G_LE, G_EQ, G_WHERE, G_ARGMAX, G_AT, G_TAKE, G_PUT, G_TURN, G_ATTENTION, G_NORM, G_SWIGLU, G_DELTA, G_HADAMARD, G_END = -1 };
+enum { G_RUN, G_FLUSH, G_COPY, G_ADD, G_SUB, G_MUL, G_DIV, G_RSQRT, G_SIGMOID, G_MEAN, G_SOFTMAX, G_BMM, G_SOFTHEADS, G_SPLAT8, G_EXP, G_SQRT, G_TANH, G_MAX, G_MIN, G_RMAX, G_LOG, G_SIN, G_COS, G_ERF, G_ABS, G_FLOOR, G_LT, G_LE, G_EQ, G_WHERE, G_ARGMAX, G_AT, G_TAKE, G_PUT, G_TURN, G_ATTENTION, G_NORM, G_SWIGLU, G_DELTA, G_HADAMARD, G_TOPK, G_LANES, G_SOFTLANES, G_GATHER, G_END = -1 };
 enum { G_HALF_A = 1, G_HALF_B = 2, G_HALF_Y = 4, G_BF16 = 8 };   // this operand has 16 bits per value in memory (fp16, with G_BF16 bf16): its strides count such values. Only G_COPY (a, y), G_PUT (y) and G_ATTENTION (k and v = b)
 struct g_step {
   int op; unsigned y, a, b;         // G_RUN: n = first chunk, chunks, offset of the places in input 0, places; a place = {chunk in the block, byte in the chunk, address, 0}, sorted by chunk
@@ -20,6 +20,11 @@ struct g_step {
                                     // G_DELTA (gated delta net, linear attention): n = states to keep, words, heads, head size S (a multiple of 16), heads of q and k (used in turns). a = q (sa0 word, sa1 head), b = k (sb0, sb1), more[0] = v (sa2, sa3), more[1] = log gate, more[2] = beta, both [word][head],
                                     // more[3] = state [head][S][S], row number more[5][0] (0..sy2, sy0 apart) of several unless more[5] is 0xffffffff, more[4] = the new states, sy1 apart (the newest first; may be the old place). y = results [word][head][S], from sy3 on room for 576 + words x heads values. Per word: state = gate x state, d = beta (v - state k), state += d k', result = state q / sqrt(S)
                                     // G_HADAMARD: y [n3 rows, sy3 apart][n4] = a [sa3 apart] x the Hadamard matrix of size n4 (a power of 2, 64 or more) / sqrt(n4)
+                                    // G_TOPK: y [n3 rows, sy3 apart][n2] = places of the n2 (at most 128) largest values of a [sa3 apart][n4], the largest first
+                                    // Attention with the blocks of kernels/jit/attention.hpp. Lanes: query head h = cached head g x R + r lies in lane (r / cp) x 8 + g x cp + r % cp of a row; how = R | cp << 8 (cp: a cached head fills that many lanes)
+                                    // G_LANES: y [n1 rows][n4 values][n2 lanes] = a [n0 heads][rows][values] (strides sa0, sa1). more[0] = how, then n3 empty rows; more[3] = 1: every cached head into all its cp lanes. y is fp16 with G_HALF_Y, a fp16 / bf16 with G_HALF_A
+                                    // G_SOFTLANES: y = scores [n4 pieces][more[1] rows][n3 cached words][n2 lanes], in place: e^(score + mask - largest) x 16,384 for the first n0 rows and n1 cached words, b = mask (sb2 per row, sb3 per word; more[0] = 1: none), sums at a [n0][n2]
+                                    // G_GATHER: y [n1 heads][n0 words][n4 values] (strides sy0, sy1) = sum of n3 parts of a [word, stride sa1][part, sa0; every 16 parts sa2][values][n2 lanes] / the sums at b; more[0] = how
   int half;
   unsigned log;                     // 0, or where in the output the cycle counter goes after the step (8 bytes)
   unsigned more[6];

@@ -6,6 +6,7 @@
 #include "g6_gemm_gen.hpp"
 #include "prog.hpp"
 #include "rows.hpp"
+#include "attention.hpp"
 struct Block { unsigned first, n; std::vector<g6_jit_place> p; g6_gemm_plan_t plan; };
 struct g6_jit { std::string shell; jit::Program prog; std::vector<std::unique_ptr<Block>> b; std::map<std::tuple<int, unsigned, unsigned, unsigned, unsigned>, int> known; };
 static std::string err;
@@ -22,6 +23,8 @@ int g6_jit_heads(g6_jit *j, int kind, unsigned T, unsigned rep, unsigned hd) { r
 int g6_jit_matrix(g6_jit *j, unsigned M, unsigned K, unsigned N, unsigned bits) { return g6_jit_matrix_blocks(j, M, K, N, bits, 0); }
 int g6_jit_matrix_blocks(g6_jit *j, unsigned M, unsigned K, unsigned N, unsigned bits, unsigned group) { return guard([&] { const auto key = std::make_tuple(100, M, K, N, bits | group << 8); if (auto i = j->known.find(key); i != j->known.end()) return i->second; auto b = std::make_unique<Block>(); gen::need(!g6_gemm_make_plan_blocks(&b->plan, M, K, N, bits, group), "matrix does not fit into one block"); g6::GemmMrowGen g(b->plan); g.build_all();
   b->n = unsigned(g.chunks.size()); b->first = j->prog.add(g.chunks, b->plan.na_top); for (auto &p : g.patches) b->p.push_back({p.chunk_idx, p.byte_off, p.kind == 1 ? 0u : p.kind == 2 ? unsigned(JIT_WEIGHTS) : unsigned(JIT_OUTPUT), p.host_off}); j->b.push_back(std::move(b)); return j->known[key] = int(j->b.size()) - 1; }); }
+int g6_jit_attention(g6_jit *j, int kind, unsigned C, unsigned Z, unsigned rep, unsigned W, float scale) { return guard([&] { unsigned sb; memcpy(&sb, &scale, 4); const auto key = std::make_tuple(200 + kind, C, Z, rep << 16 | W, sb); if (auto i = j->known.find(key); i != j->known.end()) return i->second; jit::Att r(C, Z, rep); if (kind == JIT_A_SCORES) r.scores_rows(scale); else if (kind == JIT_A_MIX) r.mix_rows(scale); else if (kind == JIT_A_SCORES_SPREAD) r.scores_spread(W, scale); else r.mix_spread(W, scale);
+  auto b = std::make_unique<Block>(); b->n = unsigned(r.chunks.size()); b->first = j->prog.add(r.chunks, r.top()); for (auto &p : r.places) b->p.push_back({p.chunk, p.off, p.input == 255 ? unsigned(JIT_OUTPUT) : p.input, p.bytes}); j->b.push_back(std::move(b)); return j->known[key] = int(j->b.size()) - 1; }); }
 const g6_gemm_plan_t *g6_jit_plan(const g6_jit *j, int b) { return &j->b[size_t(b)]->plan; }
 void g6_jit_block(const g6_jit *j, int b, unsigned *f, unsigned *n, const g6_jit_place **p, unsigned *np) { const Block &q = *j->b[size_t(b)]; *f = q.first; *n = q.n; *p = q.p.data(); *np = unsigned(q.p.size()); }
 int g6_jit_write(g6_jit *j, const char *p0, const char *dir) { return guard([&] { j->prog.write(j->shell, dir); jit::spit(std::string(dir) + "/p0.bin", jit::slurp(p0)); return 0; }); }

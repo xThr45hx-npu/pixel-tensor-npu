@@ -1,0 +1,33 @@
+// gguf_add BASE.gguf EXTRA.gguf OUT.gguf [KEY..]: BASE with the tensors that only EXTRA has, and the named keys as they are in EXTRA. Nothing is converted, and types that this llama.cpp does not know do not matter as long as BASE has those tensors itself.
+// Made for a drafter that comes inside another packing of the same model: Ternary-Bonsai-2-9B-Q2_0.gguf + the MTP layer of ..-PQ2_0-MTP-Q8_0.gguf, keys qwen35.block_count qwen35.nextn_predict_layers
+// clang -O2 -o gguf_add gguf_add.c
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+typedef struct { const uint8_t *name; uint64_t len; size_t from, to, off, bytes; uint32_t nd, type; uint64_t d[4]; } item;   // a key or a tensor: its bytes in the head of the file; tensors also where the values are
+typedef struct { const uint8_t *p; size_t size, at, data, align; uint32_t version; uint64_t nt, nk; item *k, *t; } file;
+static void die(const char *a, const char *b) { fprintf(stderr, "gguf_add: %s %s\n", a, b); exit(1); }
+static const uint8_t *take(file *f, size_t n) { if (n > f->size - f->at) die("the file ends too early", ""); const uint8_t *q = f->p + f->at; f->at += n; return q; }
+static uint32_t u4(file *f) { uint32_t v; memcpy(&v, take(f, 4), 4); return v; } static uint64_t u8_(file *f) { uint64_t v; memcpy(&v, take(f, 8), 8); return v; }
+static void value(file *f, uint32_t type, int deep) { static const int n[] = { 1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8 }; if (type > 12 || deep > 4) die("a key has an unknown type", ""); if (type == 8) { const uint64_t l = u8_(f); take(f, l); } else if (type == 9) { const uint32_t e = u4(f); const uint64_t c = u8_(f); for (uint64_t i = 0; i < c; ++i) value(f, e, deep + 1); } else take(f, (size_t)n[type]); }
+static int same(const item *a, const uint8_t *n, uint64_t l) { return a->len == l && !memcmp(a->name, n, l); }
+static item *find(item *a, uint64_t n, const uint8_t *s, uint64_t l) { for (uint64_t i = 0; i < n; ++i) if (same(a + i, s, l)) return a + i; return NULL; }
+static int by_place(const void *a, const void *b) { const size_t x = (*(item *const *)a)->off, y = (*(item *const *)b)->off; return x < y ? -1 : x > y; }
+static file open_(const char *n) { file f = { .align = 32 }; struct stat s; const int d = open(n, O_RDONLY); if (d < 0 || fstat(d, &s)) die("cannot read", n); f.size = (size_t)s.st_size; f.p = mmap(NULL, f.size, PROT_READ, MAP_PRIVATE, d, 0); close(d); if (f.p == MAP_FAILED || memcmp(take(&f, 4), "GGUF", 4)) die("not a GGUF file:", n); f.version = u4(&f); if (f.version < 2 || f.version > 3) die("another version of GGUF:", n); f.nt = u8_(&f); f.nk = u8_(&f); if (f.nt > 1000000 || f.nk > 1000000) die("damaged:", n); f.k = calloc(f.nk + 1, sizeof(item)); f.t = calloc(f.nt + 1, sizeof(item));
+  for (uint64_t i = 0; i < f.nk; ++i) { item *k = &f.k[i]; k->from = f.at; k->len = u8_(&f); k->name = take(&f, k->len); k->type = u4(&f); const size_t v = f.at; value(&f, k->type, 0); k->to = f.at; if (same(k, (const uint8_t *)"general.alignment", 17)) { uint32_t a; memcpy(&a, f.p + v, 4); f.align = a; } } if (!f.align || f.align > 65536) die("damaged:", n);
+  for (uint64_t i = 0; i < f.nt; ++i) { item *t = &f.t[i]; t->from = f.at; t->len = u8_(&f); t->name = take(&f, t->len); t->nd = u4(&f); if (t->nd > 4) die("damaged:", n); for (uint32_t j = 0; j < t->nd; ++j) t->d[j] = u8_(&f); t->type = u4(&f); t->off = u8_(&f); t->to = f.at; } f.data = (f.at + f.align - 1) / f.align * f.align;
+  item **o = malloc((f.nt + 1) * sizeof *o); for (uint64_t i = 0; i < f.nt; ++i) o[i] = &f.t[i]; qsort(o, f.nt, sizeof *o, by_place); for (uint64_t i = 0; i < f.nt; ++i) { const size_t e = i + 1 < f.nt ? o[i + 1]->off : f.size - f.data; if (o[i]->off % f.align || e < o[i]->off || e > f.size - f.data) die("damaged (values outside of the file):", n); o[i]->bytes = e - o[i]->off; } free(o); return f; }
+static FILE *w; static size_t put(const void *p, size_t n) { if (fwrite(p, 1, n, w) != n) die("cannot write, is the storage full?", ""); return n; }
+static size_t pad(size_t at, size_t a) { static const uint8_t z[256]; while (at % a) { size_t n = a - at % a; if (n > sizeof z) n = sizeof z; at += put(z, n); } return at; }
+int main(int c, char **v) { if (c < 4) die("usage:", "gguf_add BASE.gguf EXTRA.gguf OUT.gguf [KEY..]"); if (!access(v[3], F_OK)) die("is there already:", v[3]); file a = open_(v[1]), b = open_(v[2]); if (a.align != b.align) die("the files are aligned in different ways", "");
+  item **nk = calloc((size_t)c, sizeof *nk), **nt = calloc(b.nt + 1, sizeof *nt); int keys = c - 4, fresh = 0; uint64_t added = 0; for (int i = 0; i < keys; ++i) { nk[i] = find(b.k, b.nk, (const uint8_t *)v[4 + i], strlen(v[4 + i])); if (!nk[i]) die("EXTRA has no key", v[4 + i]); fresh += !find(a.k, a.nk, nk[i]->name, nk[i]->len); }
+  for (uint64_t i = 0; i < b.nt; ++i) { item *t = &b.t[i], *u = find(a.t, a.nt, t->name, t->len); if (!u) { nt[added++] = t; printf("+ %.*s\n", (int)t->len, t->name); } else if (u->nd != t->nd || memcmp(u->d, t->d, sizeof t->d)) die("not the same model, a tensor has another shape:", v[2]); } if (!added) die("EXTRA has nothing new", "");
+  w = fopen(v[3], "wb"); if (!w) die("cannot write", v[3]); const uint64_t n1 = a.nt + added, n2 = a.nk + (uint64_t)fresh; size_t at = put("GGUF", 4) + put(&a.version, 4) + put(&n1, 8) + put(&n2, 8);
+  for (uint64_t i = 0; i < a.nk; ++i) { const item *k = &a.k[i]; const file *f = &a; for (int j = 0; j < keys; ++j) if (same(nk[j], k->name, k->len)) k = nk[j], f = &b; at += put(f->p + k->from, k->to - k->from); } for (int j = 0; j < keys; ++j) if (!find(a.k, a.nk, nk[j]->name, nk[j]->len)) at += put(b.p + nk[j]->from, nk[j]->to - nk[j]->from);
+  const size_t old = (a.size - a.data + a.align - 1) / a.align * a.align; for (uint64_t i = 0; i < a.nt; ++i) at += put(a.p + a.t[i].from, a.t[i].to - a.t[i].from); size_t place = old; for (uint64_t i = 0; i < added; ++i) { at += put(b.p + nt[i]->from, nt[i]->to - nt[i]->from - 8); const uint64_t o = place; at += put(&o, 8); place += (nt[i]->bytes + a.align - 1) / a.align * a.align; }
+  at = pad(at, a.align); const size_t start = at; at += put(a.p + a.data, a.size - a.data); at = pad(at, a.align); for (uint64_t i = 0; i < added; ++i) { at += put(b.p + b.data + nt[i]->off, nt[i]->bytes); at = pad(at, a.align); } if (at - start != place) die("internal error: places", ""); if (fclose(w)) die("cannot write", v[3]); printf("%s: %llu tensors, %llu of them new\n", v[3], (unsigned long long)n1, (unsigned long long)added); return 0; }

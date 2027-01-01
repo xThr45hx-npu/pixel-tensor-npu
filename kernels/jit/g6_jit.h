@@ -12,6 +12,8 @@ g6_jit *g6_jit_new(const char *shell_dir);                                      
 int g6_jit_rows(g6_jit *j, int kind, unsigned per, unsigned head);                         // 16 rows of `per` values; head: values per head (JIT_ROTATE). Block number, or -1
 enum { JIT_H_ROTATE, JIT_H_SCORES, JIT_H_MIX };                                            // attention with the heads side by side, order of a row: [head size][rep][8]
 int g6_jit_heads(g6_jit *j, int kind, unsigned words, unsigned rep, unsigned head);
+enum { JIT_A_SCORES, JIT_A_MIX, JIT_A_SCORES_SPREAD, JIT_A_MIX_SPREAD };                  // attention over many words, attention.hpp
+int g6_jit_attention(g6_jit *j, int kind, unsigned cached, unsigned head, unsigned rep, unsigned words, float scale);
 int g6_jit_matrix(g6_jit *j, unsigned rows, unsigned K, unsigned N, unsigned bits);        // y [rows][N_pad] = x [rows][K_pad] x weights. Block number, or -1
 int g6_jit_matrix_blocks(g6_jit *j, unsigned rows, unsigned K, unsigned N, unsigned bits, unsigned group);   // the same with one scale per `group` inputs (GGUF blocks), 0 = one per row
 const g6_gemm_plan_t *g6_jit_plan(const g6_jit *j, int block);

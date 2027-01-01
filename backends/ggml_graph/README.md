@@ -18,8 +18,11 @@ The NPU reads an answer that llama.cpp's own CPU code gave (SmolLM2: that float3
 | **Bonsai 8B, 1 bit (Q1_0)** | 38 of 38 | 40 of 40 | 60 ms |
 | **Ternary Bonsai 2 9B (Q2_0)**, 24 linear attention layers and 8 full ones | 36 of 36 | 40 of 40 | 111 ms |
 | Llama 3.2 3B Instruct, Q4_K_M | 48 of 48 | 48 of 48 | 81 ms |
-| SmolLM2 360M again, 680 words to read and 420 to write | 415 of 415 | 420 of 420 | 52 ms |
+| SmolLM2 360M again, 680 words to read and 420 to write | 415 of 415 | 420 of 420 | 53 ms, the 680 words read in 3.5 s |
 
+- **Pictures** (`--mmproj`, tried with Ternary Bonsai 2 9B): a picture of 512 x 512 is described rightly. Slow so far: about 10 s for looking at it and 15 s for reading the result into the model.
+- **Drafter (MTP)**: `--spec-type draft-mtp --spec-draft-n-max 2`, 58 to 80 % of the guesses kept. Not faster yet with this model, because its linear attention is calculated word by word on the control core. Its file comes in a packing that this llama.cpp does not know: `gguf_add` puts the MTP layer into the Q2_0 file (first lines of `gguf_add.c`).
+- **All graphs of a model share one copy of its weights**, for reading, writing, the drafter and pictures.
 - `llama-completion` and `llama-server` with their default settings: several chats at once, chats with several turns.
 - **The first start packs the weights** (1 to 8 s for these models, 17 s for the 3B one) and keeps them in `OUT_DIR/cache` (`G6_GRAPH_CACHE=` another folder; at most `G6_GRAPH_CACHE_MB`, 4096, the longest unused files go first). Each new graph size takes 50 to 90 ms, once per start.
 - **A model that does not fit in memory is refused** before anything is reserved, with the numbers in the terminal (the server then answers "Compute error"). 1,500 MB have to stay free for Android; `G6_GRAPH_SPARE_MB=` another number.
@@ -41,9 +44,9 @@ The backend has to be built against the same llama.cpp version that runs it. `-d
 `G6NPU_TIMES=5` prints for the first five calls how long each part took, and the control core's cycles per kind of step (`kernels/graph/graph.h`). `G6NPU_CHECK=1` keeps every value of a graph and names the first one that is not a number. With `G6NPU_VALUES=FILE` it writes them down with llama.cpp's names, and `tests/values.py` compares them with a run without the NPU (`VALUES=FILE gguf_test ..`): it names the first step that differs.
 
 ## Limits
-- Operations: word lookup, RMS and layer norm, rotary positions (normal and NeoX, YaRN), attention with a mask, SwiGLU / GEGLU / ReGLU, SiLU, GELU, ReLU, tanh, sigmoid, exp, log, sin, cos, sqrt, add, subtract, multiply, divide, scale, clamp, softmax, views, copies, writing rows, gated delta net (linear attention, in place in llama.cpp's own state), its short convolution, the Hadamard transform of Bonsai 2 (fast, without the matrix), positions with several numbers per word (MRoPE), softplus, fill. Not yet: mixture of experts, state space models, picture encoders, ALiBi.
+- Operations: word lookup, RMS and layer norm, rotary positions (normal and NeoX, YaRN), attention with a mask, SwiGLU / GEGLU / ReGLU, SiLU, GELU, ReLU, tanh, sigmoid, exp, log, sin, cos, sqrt, add, subtract, multiply, divide, scale, clamp, softmax, views, copies, writing rows, gated delta net (linear attention, in place in llama.cpp's own state), its short convolution, the Hadamard transform of Bonsai 2 (fast, without the matrix), positions with several numbers per word (MRoPE), softplus, fill. cutting a picture into patches, resizing, top k. Not yet: mixture of experts, state space models, ALiBi.
 - Caches in fp16 (llama.cpp's default), bf16 and f32. One unified cache.
-- Attention over the cache runs on the NPU's control core: its time grows with the length of the chat. Long texts are read slowly: the 680 words above took 12 s, loading included.
+- Attention over the cache runs on the matrix part for 12 and more words at once (`kernels/jit/attention.hpp`), for single words on the control core: there its time grows with the length of the chat.
 - Two models at once were not tried. Without root it was not tried.
 
 `tests/gguf_test.cpp` is the test of the table. `tests/cache_steps_test.c` and `tests/delta_steps_test.c` (main folder) check the single steps against plain C.

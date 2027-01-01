@@ -226,6 +226,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | 2027-01-01 | GGUF files run as they are: an unmodified llama.cpp hands its whole graph to the NPU, nothing on the CPU; six models, `llama-server`; attention over the cache as one step (the JAX chat model 50 -> 27 ms per word) | `backends/ggml_graph/`, `kernels/graph/` |
 | 2027-01-01 | GGUF block scales on the matrix unit: Q1_0, Q2_0 and Q4_0 without rounding again, a scale per 128, 64 or 32 weights; Bonsai 1.7B 51 -> 24 ms per word in 0.8 instead of 2.0 GB, Bonsai 8B fits (60 ms per word) | `kernels/jit/`, `backends/ggml_graph/` |
 | 2027-01-01 | Ternary Bonsai 2 9B (Qwen3.5 layout, linear attention) as it is, every step on the NPU: 111 ms per word; word tables in 2 bits; results can be written with gaps (joining along the last dimension was wrong for one value) | `backends/ggml_graph/`, `kernels/graph/` |
+| 2027-01-01 | attention for many words on the matrix part: 680 words read in 3.5 instead of 9.2 s; pictures (`--mmproj`) and a drafter inside the model (MTP) through llama.cpp, all on the NPU; one copy of the weights for all graphs of a model (before, each kind of graph had its own: the 9B took 7 GB with a picture) | `kernels/jit/attention.hpp`, `backends/ggml_graph/` |
 
 
 ## Layout
