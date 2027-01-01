@@ -262,6 +262,7 @@ programs and weights for the two models above are on Hugging Face:
   A program that waits for work should call `g6_wake(dev, 0)` when idle and `g6_wake(dev, 1)` before the next request.
   **No silent CPU runs:** when the NPU cannot be opened, or a weight matrix, the MoE experts or attention would land on the CPU, the llama.cpp backend stops at start and
   says which and why. `G6NPU_ALLOW_CPU=1` allows the CPU for those (off by default), `G6NPU_DISABLE=1` leaves the NPU out. `G6NPU_ATTN` has to be set, 1 or 0.
+  What llama.cpp still calculates on the CPU besides (norms and activations outside a chain, RoPE, ...) is named once per kind in the log. `G6NPU_STRICT=1` stops at the first one instead; with today's programs that stops every model.
   With root, `g6_open` takes `/data/local/tmp/.npu_lock` (flock), so that test runs and benchmarks wait for each other. `G6_NOLOCK=1` leaves it out; the llama.cpp
   backend and the embedding server do that on purpose, so they can run next to another model.
 - LLM: `G6NPU_EXPERTS=rot G6NPU_ATTN=1 G6NPU_KERNELS=<dir>/Tensor_G6_kernels llama-server -m LFM2.5-8B-A1B-Tensor_G6.gguf

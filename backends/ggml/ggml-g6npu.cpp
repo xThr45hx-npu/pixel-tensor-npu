@@ -26,6 +26,7 @@
 // are re-run with more headroom), G6NPU_T8_MATCH=<regex> (those weights use int8 tiles even with int4 tiles available),
 // G6NPU_ONESHOT=1 (free each packed weight after its single use: a one-pass encoder holds ~one layer on the NPU),
 // G6NPU_PACK_CACHE_MIN_FREE_MB (free-disk margin for pack-cache writes, 4096; int4 = <key>.g6t4, int8 tiles = <key>.g6t8).
+// G6NPU_STRICT=1 (default off): stop at the first calculation that llama.cpp would do on the CPU, whatever it is; without it every kind is named once (see on_cpu).
 // G6NPU_ALLOW_CPU=1 (default off): where the NPU cannot do a layer, go on on the CPU with a warning instead of stopping (see no_npu).
 // Env: G6NPU_KERNELS (template dir), G6NPU_EXPERTS=rot, G6NPU_DISABLE=1, G6NPU_VERBOSE=1, G6NPU_UCLAMP_MIN (850; 0 = off), G6NPU_MAX_SLICES (4), G6NPU_IDLE_MS (wake-lock
 // release after idle, default 500). Needs root (NPU device) and LD_LIBRARY_PATH=/system/lib64:/vendor/lib64 first.
@@ -77,6 +78,22 @@ __attribute__((format(printf, 1, 2))) void no_npu(const char * fmt, ...) {   // 
     fprintf(stderr, "\ng6npu: STOPPED, this would run on the CPU: %s\n"
                     "g6npu: G6NPU_ALLOW_CPU=1 allows the CPU where the NPU cannot do it, G6NPU_DISABLE=1 leaves the NPU out.\n", why);
     fflush(stderr); _exit(1);                                  // no abort(): its backtrace would bury the message
+}
+// Every other calculation that no NPU program takes: norms and activations outside a chain, RoPE, ... llama.cpp puts those on the CPU by itself, without a word. So say which ones, each kind once, or stop (G6NPU_STRICT=1).
+// Steps that only move data are glue and not meant. What is not in that list counts as a calculation, so a step that is new in llama.cpp shows up too. Steps without a name are llama.cpp's questions while loading, not part of a graph.
+bool strict() { static const bool a = getenv("G6NPU_STRICT") && atoi(getenv("G6NPU_STRICT")) != 0; return a; }
+bool moves_data(const ggml_tensor * op) {
+    switch (op->op) {
+        case GGML_OP_NONE: case GGML_OP_DUP: case GGML_OP_CPY: case GGML_OP_CONT: case GGML_OP_RESHAPE: case GGML_OP_VIEW: case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE:
+        case GGML_OP_GET_ROWS: case GGML_OP_SET_ROWS: case GGML_OP_CONCAT: case GGML_OP_REPEAT: case GGML_OP_SET: case GGML_OP_PAD: case GGML_OP_ROLL: return true;
+        default: return false;
+    }
+}
+void on_cpu(const ggml_tensor * op) {
+    if (!op->name[0] || moves_data(op)) return;
+    if (strict()) { no_npu("%s (%s, %lld x %lld): no NPU program for this step", ggml_op_desc(op), op->name, (long long) op->ne[0], (long long) ggml_nrows(op)); return; }
+    static std::mutex mu; static std::set<std::string> said; std::lock_guard<std::mutex> lk(mu); const std::string kind = std::string(ggml_op_desc(op)) + (ggml_nrows(op) == 1 ? ", one row" : "");
+    if (said.insert(kind).second) GGML_LOG_WARN("g6npu: calculated on the CPU: %s (first: %s). G6NPU_STRICT=1 stops instead\n", kind.c_str(), op->name);
 }
 #define G6LOG(...) do { if (verbose()) { fprintf(stderr, "[g6npu] " __VA_ARGS__); } } while (0)
 
@@ -1212,6 +1229,7 @@ bool glue_ok(const ggml_tensor * op) {
 }
 float op_eps(const ggml_tensor * rms) { float e; memcpy(&e, rms->op_params, sizeof e); return e; }
 void glue_cpu(ggml_tensor * op) {
+    on_cpu(op);
     const int64_t n = ggml_nelements(op); float * y = (float *) op->data; const float * a = (const float *) op->src[0]->data;
     switch (op->op) {
         case GGML_OP_ADD: { const float * b = (const float *) op->src[1]->data; for (int64_t i = 0; i < n; ++i) y[i] = a[i] + b[i]; } break;
@@ -1454,8 +1472,7 @@ void layer_on_cpu(const ggml_tensor * op) {
     else why = "no NPU program for this size";
     no_npu("%s, %lld x %lld %s: %s", w->name, N, K, ggml_type_name(w->type), why);
 }
-bool dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
-    if (!ready()) return false;
+bool takes(const ggml_tensor * op) {
     std::lock_guard<std::mutex> lk(S().mu);                   // it notes weights: another thread may be computing, or freeing a model
     switch (op->op) {
         case GGML_OP_NONE: case GGML_OP_RESHAPE: case GGML_OP_VIEW: case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE: return true;
@@ -1469,6 +1486,7 @@ bool dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
         default: return false;
     }
 }
+bool dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) { if (!ready()) return false; const bool ok = takes(op); if (!ok) on_cpu(op); return ok; }
 bool dev_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t buft) { return ggml_backend_buft_is_host(buft); }
 bool dev_offload_op(ggml_backend_dev_t, const ggml_tensor * op) {   // the scheduler places weightless FLASH_ATTN_EXT here only via this
     return ready() && op->op == GGML_OP_FLASH_ATTN_EXT && att::supports(op);

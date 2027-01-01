@@ -1,10 +1,10 @@
 // One step of the list, 128 bytes. The list starts at input 0 + 64 and ends with op G_END. Blocks for the matrix part (kernels/jit) and simple steps on the control core (ops_graph.c) in any order.
 // Addresses: bytes, bit 31 set = output buffer, else input 0. Strides in f32 values. n is right-aligned: n[4] is the innermost dimension.
 #pragma once
-enum { G_RUN, G_FLUSH, G_COPY, G_ADD, G_SUB, G_MUL, G_DIV, G_RSQRT, G_SIGMOID, G_MEAN, G_SOFTMAX, G_BMM, G_SOFTHEADS, G_SPLAT8, G_END = -1 };
+enum { G_RUN, G_FLUSH, G_COPY, G_ADD, G_SUB, G_MUL, G_DIV, G_RSQRT, G_SIGMOID, G_MEAN, G_SOFTMAX, G_BMM, G_SOFTHEADS, G_SPLAT8, G_EXP, G_SQRT, G_TANH, G_MAX, G_MIN, G_RMAX, G_END = -1 };
 struct g_step {
   int op; unsigned y, a, b;         // G_RUN: n = first chunk, chunks, offset of the places in input 0, places; a place = {chunk in the block, byte in the chunk, address, 0}, sorted by chunk
-  int n[5], sa[5], sb[5], sy[5];    // G_FLUSH: n[4] values at a that the host has written. G_MEAN, G_SOFTMAX: over n[4].
+  int n[5], sa[5], sb[5], sy[5];    // G_FLUSH: n[4] values at a that the host has written. G_MEAN, G_SOFTMAX, G_RMAX (largest value): over n[4].
                                     // G_BMM: n = batch, rows, inner, columns, how often each batch of b is used; sa = batch, row, inner; sb = batch, inner, column; sy = batch, row, column
                                     // G_SOFTHEADS: a [n1 rows][n2 words][n3 heads] + mask b (strides sb1, sb2, the same for all heads) -> softmax over the words, same order. G_SPLAT8: y [n3 rows, stride sy3][n4][8] = a (strides sa3, sa4) x b[0], every value 8 times
   int free;

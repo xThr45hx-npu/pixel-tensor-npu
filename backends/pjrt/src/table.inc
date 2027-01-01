@@ -29,7 +29,6 @@ static PJRT_Error *no_AsyncHostToDeviceTransferManager_SetBufferError(PJRT_Async
 static PJRT_Error *no_AsyncHostToDeviceTransferManager_AddMetadata(PJRT_AsyncHostToDeviceTransferManager_AddMetadata_Args *a) { (void)a; return err(PJRT_Error_Code_UNIMPLEMENTED, "PJRT_AsyncHostToDeviceTransferManager_AddMetadata is not built yet in pjrt_g6"); }
 static PJRT_Error *no_Client_DmaMap(PJRT_Client_DmaMap_Args *a) { (void)a; return err(PJRT_Error_Code_UNIMPLEMENTED, "PJRT_Client_DmaMap is not built yet in pjrt_g6"); }
 static PJRT_Error *no_Client_DmaUnmap(PJRT_Client_DmaUnmap_Args *a) { (void)a; return err(PJRT_Error_Code_UNIMPLEMENTED, "PJRT_Client_DmaUnmap is not built yet in pjrt_g6"); }
-static PJRT_Error *no_Client_CreateUninitializedBuffer(PJRT_Client_CreateUninitializedBuffer_Args *a) { (void)a; return err(PJRT_Error_Code_UNIMPLEMENTED, "PJRT_Client_CreateUninitializedBuffer is not built yet in pjrt_g6"); }
 static PJRT_Error *no_Client_UpdateGlobalProcessInfo(PJRT_Client_UpdateGlobalProcessInfo_Args *a) { (void)a; return err(PJRT_Error_Code_UNIMPLEMENTED, "PJRT_Client_UpdateGlobalProcessInfo is not built yet in pjrt_g6"); }
 static PJRT_Error *no_TopologyDescription_Deserialize(PJRT_TopologyDescription_Deserialize_Args *a) { (void)a; return err(PJRT_Error_Code_UNIMPLEMENTED, "PJRT_TopologyDescription_Deserialize is not built yet in pjrt_g6"); }
 static PJRT_Error *no_Client_CreateAliasBuffer(PJRT_Client_CreateAliasBuffer_Args *a) { (void)a; return err(PJRT_Error_Code_UNIMPLEMENTED, "PJRT_Client_CreateAliasBuffer is not built yet in pjrt_g6"); }
@@ -163,7 +162,7 @@ static void fill(PJRT_Api *t) {
   t->PJRT_AsyncHostToDeviceTransferManager_AddMetadata = no_AsyncHostToDeviceTransferManager_AddMetadata;
   t->PJRT_Client_DmaMap = no_Client_DmaMap;
   t->PJRT_Client_DmaUnmap = no_Client_DmaUnmap;
-  t->PJRT_Client_CreateUninitializedBuffer = no_Client_CreateUninitializedBuffer;
+  t->PJRT_Client_CreateUninitializedBuffer = Client_CreateUninitializedBuffer;
   t->PJRT_Client_UpdateGlobalProcessInfo = no_Client_UpdateGlobalProcessInfo;
   t->PJRT_TopologyDescription_Deserialize = no_TopologyDescription_Deserialize;
   t->PJRT_Client_CreateAliasBuffer = no_Client_CreateAliasBuffer;

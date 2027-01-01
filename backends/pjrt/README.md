@@ -10,7 +10,7 @@ fast = torch.compile(f, backend="tpu")        # torch_tpu, native ARM since 2026
 
 `src/pjrt_g6.c` (the plug-in, glibc) passes the program and the values to `src/g6_worker.c` (Android, root). The worker turns StableHLO into steps (`shlo2g.c`), writes the NPU's instructions itself (`backends/pytorch/g6_graph.c`, `kernels/jit`) and runs everything as one NPU call. Google's `libtpu`, LiteRT converter and phone compiler are not used. A step that is not built is an error with its name. Nothing falls back to the CPU.
 
-**For PyTorch models the native way is better today:** `backends/pytorch` does whole transformer layers, in Termux itself, without FEX. This plug-in knows far fewer steps.
+Whole transformer layers work in the usual way of writing them, `jax.jit(layer)(weights, x)` and `torch.compile(model, backend="tpu")`, as one NPU call. `backends/pytorch` is the way for PyTorch in Termux itself, without a glibc Python.
 
 ## What works (2026-12-29, Pixel 11 Pro XL, root)
 | | Result |
@@ -21,17 +21,37 @@ fast = torch.compile(f, backend="tpu")        # torch_tpu, native ARM since 2026
 | torch_xla 2.9.0 (under FEX): add | exact |
 | **torch_tpu without FEX** (2026-12-30: PyTorch 2.15.0 for ARM, torch_tpu 0.3.0 built from source): add | exact |
 
-`tests/jax_jit.py` checks all of the first two lines, that the same input gives the same bytes, that another input gives another answer, and that an unknown step stops. The driver's own run counter went up by exactly the number of calls.
+Since 2026-12-31 (same phone, root; ordinary random weights, not made for the NPU; the key is float64):
+| | Difference | One call |
+|---|---|---|
+| `jax.jit`, Llama-style layer: RMS norm, rotary positions, 32 / 8 heads, SwiGLU, width 2,048, 16 words (`tests/jax_layer.py`) | 1.2 % | 2.0 to 2.4 ms |
+| `jax.jit`, GPT-style layer: LayerNorm, einsum, mask with `where`, GELU, same size | 1.0 % | 6.2 to 6.6 ms |
+| `torch.compile(backend="tpu")`, ARM: two linear layers with norm and SiLU; a whole Llama-style layer (`tests/torch_tpu_layer.py`) | 0.6 %; 0.1 % | not measured |
+
+Nearly all of this is the storage of the weights in 8 bits. The Llama-style layer with two kinds of random weights, the same ones through both doors, against float64 with the weights as given and with the weights as they are stored:
+| Weights | Door | Against the given weights | Against the stored weights (the engine alone) |
+|---|---|---|---|
+| normal distribution (few large values, so coarse steps) | JAX / torch_tpu | 1.16 % / 1.16 % | 0.070 % / 0.065 % |
+| even distribution (`nn.Linear`'s start values) | JAX / torch_tpu | 0.13 % / 0.13 % | 0.016 % / 0.015 % |
+
+With `G6_GRAPH_BITS=4` the two JAX layers of the table above are 12 to 13 % off and a little faster.
+
+**JIT, and what stays on disk.** Everything is compiled on the phone at the first call. Most of that time is packing the weights, so the packed weights are kept in `OUT_DIR/cache` (`G6_PJRT_CACHE=` another folder, empty = off; at most `G6_PJRT_CACHE_MB`, 4096, the longest unused go first). The file name is a hash of the steps and the weights. First call of the Llama-style layer: 1.2 s, in a later process 0.3 s, same bytes. A damaged file is noticed by its length and packed again. Weights that change with every call (training) are not written.
+
+`tests/jax_jit.py` checks all of the first two lines of the first table, that the same input gives the same bytes, that another input gives another answer, and that an unknown step stops. The driver's own run counter went up by exactly the number of calls.
 
 `tests/torch_tpu_arm.py` checks the last line: the sum, the run counter (+1), and that a step that is not built (sine) stops with its name. More than this one addition has not been tried with the ARM package yet.
 
 ## Limits
-- float32, fixed shapes, one result. Matrices only as [rows, in] x [in, out] with the matrix as a constant in the program. They are stored in 4 bits: weights that are not made for that get rounded.
-- torch_tpu hands weights over as inputs, so matrices do not work there yet.
+- float32, fixed shapes, at most 16 results. Whole numbers only as inputs that are turned into floats at once (`x * 2`).
+- Not built yet, each one an error with its name: looking up rows (`gather`), `dynamic_update_slice` (attention caches), loops (`while`, `scan`), `compare` and `where` on computed values, sine, cosine and log of computed values, exact GELU, bf16, convolutions. Of constants all simple steps are worked out while compiling.
+- Weights may be constants or inputs. Inputs that are used as a matrix are packed when they arrive (1 to 2 s for a layer of width 2,048) and again only when another buffer is passed. A training loop would pack with every step.
+- Matrices that lie on the NPU's 4-bit grid are stored in 4 bits. All others are stored as two 4-bit digits, together 8 bits with one step size per row (`G6_GRAPH_BITS=4`: rounded to 4 bits instead).
+- Attention without rotary positions still has its products on the control core: right, but slower.
 - The CPU copies inputs and outputs twice per call.
 - The start-up code and the description file of the NPU program still come from a compiled program (`exprot_m16`, below).
 - `export/read.py` reads JAX's bytecode with JAX's own reader, so the worker needs a Python with JAX, also for PyTorch. A reader in C is not written yet.
-- 87 of the 138 PJRT functions are built. The others answer with an error that names them.
+- 88 of the 138 PJRT functions (version 0.123) are built, among them every one that OpenXLA's own test of the interface (`xla/pjrt/c/pjrt_c_api_test.cc`) calls. The others answer with an error that names them. That test itself has not been run; its program is written in the older MHLO, which the reader does not take yet.
 
 ## Use
 Needs root, Termux with `clang`, `lld` and `glibc`, a glibc Python with `jax` and `jaxlib`, and a clone of [FreeTPU](https://github.com/freesilicon/freetpu) (packet encoders).
@@ -56,6 +76,6 @@ Start your own scripts with `import g6tpu` (`export/g6tpu.py`): torch_tpu looks 
 
 **PyTorch (x86 packages under FEX; torch_xla still needs this):** build with `X86_LIBC=<x86 rootfs>/lib/x86_64-linux-gnu/libc.so.6`, then
 - torch_tpu: put `export/` first in `PYTHONPATH` (its `libtpu` folder stands in for Google's package) and set `G6_PJRT_LIB=~/pjrt/libtpu_g6_x86.so PJRT_DEVICE=TPU TPU_SKIP_MDS_QUERY=1 TPU_WORKER_HOSTNAMES=localhost TPU_WORKER_ID=0 TPU_CHIPS_PER_HOST_BOUNDS=1,1,1 TPU_HOST_BOUNDS=1,1,1`.
-- torch_xla: `PJRT_DEVICE=LIBRARY PJRT_LIBRARY_PATH=~/pjrt/libtpu_g6_x86.so XLA_STABLEHLO_COMPILE=1 TPU_SKIP_MDS_QUERY=1 TPU_ACCELERATOR_TYPE=v6e-1 ACCELERATOR_TYPE=v6e-1`.
+- torch_xla (given up by its makers in favour of torch_tpu, only an addition was tried here): `PJRT_DEVICE=LIBRARY PJRT_LIBRARY_PATH=~/pjrt/libtpu_g6_x86.so XLA_STABLEHLO_COMPILE=1 TPU_SKIP_MDS_QUERY=1 TPU_ACCELERATOR_TYPE=v6e-1 ACCELERATOR_TYPE=v6e-1`.
 
 `G6_PJRT_LOG=1` prints every call. After a change of the PJRT header or a new function, `export/gen_table.py` writes `src/table.inc` again (developers only).

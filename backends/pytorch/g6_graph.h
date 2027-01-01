@@ -2,12 +2,17 @@
 // Input: a folder with g.json (steps) and w.bin (f32), written by backends/pytorch/export. The NPU's instructions are written here while the model loads (kernels/jit).
 #pragma once
 #include <stddef.h>
+#include <stdint.h>
 #include "npu_g6.h"
 typedef struct g6_graph g6_graph;
+// Environment G6_GRAPH_BITS=8: matrices that are not made for 4 bits are stored as two 4-bit digits (8 bits, twice the reading). Default 4: they are rounded to 4 bits.
 g6_graph *g6_graph_open(g6_dev *d, const char *shell_dir, const char *p0_file, const char *model_dir, int keep);   // shell_dir: kernels/exprot_m16, p0_file: from kernels/jit/build_p0.sh. keep = 1: every step on its own, all results stay readable (for finding a wrong step); 2: groups of steps, results stay readable. NULL: see g6_graph_error
+g6_graph *g6_graph_open_from(g6_dev *d, const char *shell_dir, const char *p0_file, const char *model_dir, int keep, const char *packed, uint64_t key);   // the packed weights come from the file `packed` if it was written for the same steps and the same key (the caller's hash of w.bin). Nothing is written until g6_graph_save
+int g6_graph_save(g6_graph *g);                                   // writes that file; 0 = done
 float *g6_graph_input(g6_graph *g, int i, size_t *values);       // write the input here, then run
 int g6_graph_run(g6_graph *g);                                    // one NPU call; 0 = right
-const float *g6_graph_output(g6_graph *g, size_t *values);
+const float *g6_graph_output(g6_graph *g, size_t *values);         // the first result
+const float *g6_graph_result(g6_graph *g, int i, size_t *values);  // result i, at most 16; NULL = there is none
 long g6_graph_value(g6_graph *g, int step, const char **name, const char **kind, float *dst, long room);   // keep = 1: result number `step` of the model, in order; returns the number of values, 0 = not a computed value, -1 = past the end
 long g6_graph_key(g6_graph *g, int step);                         // where PyTorch's result for it starts in w.bin (f32 values)
 void g6_graph_info(const g6_graph *g, int *steps, int *npu_steps, int *tiles, int *copies, size_t *out_bytes);

@@ -13,9 +13,9 @@ PyTorch takes the model apart into its basic steps. `g6_graph.c` turns them into
 - Matrices, attention and the big simple steps run on the matrix part, small ones on the control core (`kernels/graph`).
 - A step that is not built yet is an error with its name. Nothing falls back to the CPU.
 
-**Built so far:** matrix with fixed weights (with and without bias), product of two computed matrices, add, subtract, multiply, divide, x^2, negate, 1/sqrt, sigmoid (and with it SiLU), softmax and mean over the last dimension, cat, clone and the views above. One output, float values, fixed shapes.
+**Built so far:** matrix with fixed weights (with and without bias), product of two computed matrices, add, subtract, multiply, divide, x^2, negate, 1/sqrt, sqrt, exp, tanh, maximum, minimum, sigmoid (and with it SiLU), softmax, mean and largest value over the last dimension, cat, clone and the views above. At most 16 outputs in C (`g6_graph_result`), one from Python; float values, fixed shapes.
 
-**Matrices are stored in 4 bits**, one step size per row and 2,048 inputs. Weights that are not made for that get rounded, and the results change accordingly.
+**Matrices are stored in 4 bits**, one step size per row and 2,048 inputs. Weights that are not made for that get rounded, and the results change accordingly. `G6_GRAPH_BITS=8` stores such matrices as two 4-bit digits (q = 15 x high + low, 225 steps per row), added up on the matrix part: twice the reading, about a tenth of the error.
 
 ## Use
 `build.sh FREETPU_DIR OUT` makes `p0.bin` (the loop on the NPU's control core) and `libg6graph.so`. FREETPU_DIR is a clone of github.com/freesilicon/freetpu (packet encoders, Apache-2.0). `kernels/exprot_m16` (three files, 0.3 MB) comes from Hugging Face, see [`backends/pjrt/README.md`](../pjrt/README.md). No Python is needed for that. Then set `G6_GRAPH_LIB`, `G6_GRAPH_P0` and `G6_GRAPH_SHELL` (`kernels/exprot_m16`).

@@ -37,22 +37,27 @@ void ops_run(const struct g_step *r, char *in0, char *out) {
   else if (op == G_SOFTHEADS) { softheads(r, a, b, y); bytes = (u64)r->n[1] * (u64)r->n[2] * (u64)r->n[3] * 4; }
   else if (op == G_SPLAT8) { const size_t vl = __riscv_vsetvl_e32m1(8); for (long i = 0; i < r->n[3]; ++i) for (long j = 0; j < n; ++j) __riscv_vse32_v_f32m1(y + i * r->sy[3] + j * 8, __riscv_vfmv_v_f_f32m1(a[i * r->sa[3] + j * r->sa[4]] * b[0], vl), vl); bytes = ((u64)(r->n[3] - 1) * (u64)r->sy[3] + (u64)n * 8) * 4; }
   else {
-    const size_t vm = __riscv_vsetvlmax_e32m4(); long i[4] = {0, 0, 0, 0}; const long w = op == G_MEAN ? 1 : n;
+    const size_t vm = __riscv_vsetvlmax_e32m4(); long i[4] = {0, 0, 0, 0}; const int one = op == G_MEAN || op == G_RMAX; const long w = one ? 1 : n;
     for (int k = 0; k < 4; ++k) bytes += (u64)(r->n[k] - 1) * (u64)r->sy[k] * 4; bytes += (u64)(w - 1) * 4;
     for (;;) {
       const float *pa = a, *pb = b; float *py = y; for (int k = 0; k < 4; ++k) { pa += i[k] * r->sa[k]; pb += i[k] * r->sb[k]; py += i[k] * r->sy[k]; }
       const long ta = r->sa[4], tb = r->sb[4]; V s = __riscv_vfmv_v_f_f32m4(0.f, vm); float mx = 0;
-      if (op == G_SOFTMAX) { V m = __riscv_vfmv_v_f_f32m4(-3.4e38f, vm); for (long j = 0; j < n;) { const size_t vl = VL(n - j); m = __riscv_vfmax_vv_f32m4_tu(m, m, load(pa + j * ta, ta, vl), vl); j += (long)vl; }
+      if (op == G_SOFTMAX || op == G_RMAX) { V m = __riscv_vfmv_v_f_f32m4(-3.4e38f, vm); for (long j = 0; j < n;) { const size_t vl = VL(n - j); m = __riscv_vfmax_vv_f32m4_tu(m, m, load(pa + j * ta, ta, vl), vl); j += (long)vl; }
         mx = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(m, __riscv_vfmv_v_f_f32m1(-3.4e38f, 1), vm)); }
       for (long j = 0; j < n;) { const size_t vl = VL(n - j); V v = load(pa + j * ta, ta, vl);
-        if (op >= G_ADD && op <= G_DIV) { V u = load(pb + j * tb, tb, vl); v = op == G_ADD ? __riscv_vfadd_vv_f32m4(v, u, vl) : op == G_SUB ? __riscv_vfsub_vv_f32m4(v, u, vl) : op == G_MUL ? __riscv_vfmul_vv_f32m4(v, u, vl) : __riscv_vfdiv_vv_f32m4(v, u, vl); }
+        if (op == G_RMAX) break;
+        if (op == G_MAX || op == G_MIN) { V u = load(pb + j * tb, tb, vl); v = op == G_MAX ? __riscv_vfmax_vv_f32m4(v, u, vl) : __riscv_vfmin_vv_f32m4(v, u, vl); }
+        else if (op >= G_ADD && op <= G_DIV) { V u = load(pb + j * tb, tb, vl); v = op == G_ADD ? __riscv_vfadd_vv_f32m4(v, u, vl) : op == G_SUB ? __riscv_vfsub_vv_f32m4(v, u, vl) : op == G_MUL ? __riscv_vfmul_vv_f32m4(v, u, vl) : __riscv_vfdiv_vv_f32m4(v, u, vl); }
         else if (op == G_RSQRT) v = __riscv_vfrdiv_vf_f32m4(__riscv_vfsqrt_v_f32m4(v, vl), 1.f, vl);
+        else if (op == G_EXP) v = vexp(v, vl);
+        else if (op == G_SQRT) v = __riscv_vfsqrt_v_f32m4(v, vl);
+        else if (op == G_TANH) v = __riscv_vfrsub_vf_f32m4(__riscv_vfrdiv_vf_f32m4(__riscv_vfadd_vf_f32m4(vexp(__riscv_vfadd_vv_f32m4(v, v, vl), vl), 1.f, vl), 2.f, vl), 1.f, vl);   // 1 - 2 / (e^2x + 1)
         else if (op == G_SIGMOID) v = __riscv_vfrdiv_vf_f32m4(__riscv_vfadd_vf_f32m4(vexp(__riscv_vfneg_v_f32m4(v, vl), vl), 1.f, vl), 1.f, vl);
         else if (op == G_SOFTMAX) v = vexp(__riscv_vfsub_vf_f32m4(v, mx, vl), vl);
         if (op == G_SOFTMAX || op == G_MEAN) s = __riscv_vfadd_vv_f32m4_tu(s, s, v, vl);
-        if (op != G_MEAN) __riscv_vse32_v_f32m4(py + j, v, vl);
+        if (!one) __riscv_vse32_v_f32m4(py + j, v, vl);
         j += (long)vl; }
-      if (op == G_MEAN) py[0] = sum(s) / (float)n;
+      if (op == G_MEAN) py[0] = sum(s) / (float)n; if (op == G_RMAX) py[0] = mx;
       if (op == G_SOFTMAX) { const float q = 1.f / sum(s); for (long j = 0; j < n;) { const size_t vl = VL(n - j); __riscv_vse32_v_f32m4(py + j, __riscv_vfmul_vf_f32m4(__riscv_vle32_v_f32m4(py + j, vl), q, vl), vl); j += (long)vl; } }
       int k = 3; while (k >= 0 && ++i[k] == r->n[k]) i[k--] = 0; if (k < 0) break;
     }
