@@ -186,10 +186,11 @@ static size_t g6c_build(void *dst, const g6c_prog *pr, int nprog, const void *p1
   }
   size_t be[256]; if (nb > 256) return 0;
   wref(w, m_buf, wtvec(w, nb, be));
-  size_t bdata[256] = { 0 };
+  size_t bdata[256] = { 0 }, big_off = 0, big_size = 0; const char *bige = getenv("G6_TACHYON_BIG"); const int big = bige && *bige == '1';   // G6_TACHYON_BIG=1: the shared weights lie OUTSIDE the flatbuffer, the way TFLite stores models over 2 GB: their Buffer has offset and size (64 bits) and no data
   for (int i = 0; i < nb; ++i) {                                // Buffer: 0 data (only params + metadata carry data)
     int has = i == b_p1 || i == b_meta;
     for (int k = 0; k < nprog; ++k) { int j = i - tb[k] - pr[k].nin; if (j >= 0 && j < pr[k].np && j != 1) has = 1; }
+    if (big && i == b_p1) { int b3[3] = { 0, 8, 8 }; size_t t = wtable(w, 3, b3, fp); wref(w, be[i], t); big_off = fp[1]; big_size = fp[2]; continue; }
     int bsz[1] = { has ? 4 : 0 }; size_t t = wtable(w, 1, bsz, fp); wref(w, be[i], t); bdata[i] = fp[0];
   }
   { size_t d = wbvec_open(w, 16, 16); wref(w, bdata[b_meta], d - 4); wraw(w, NULL, 16); }
@@ -204,7 +205,8 @@ static size_t g6c_build(void *dst, const g6c_prog *pr, int nprog, const void *p1
           while ((w->n + 4 + 256) % ha) { if (w->b) w->b[w->n] = 0; ++w->n; }
           al = 4;
         }
-        size_t d = wbvec_open(w, tot, al); wref(w, bdata[pass ? b_p1 : tb[k] + pr[k].nin + pk], d - 4);
+        if (pass && big) { while (w->n % 64) { if (w->b) w->b[w->n] = 0; ++w->n; } const uint64_t o = w->n, z = tot; wput(w, big_off, &o, 8); wput(w, big_size, &z, 8); }
+        else { size_t d = wbvec_open(w, tot, al); wref(w, bdata[pass ? b_p1 : tb[k] + pr[k].nin + pk], d - 4); }
         uint8_t h[256]; memcpy(h, HDR248, 248); uint64_t pl = len; memcpy(h + 248, &pl, 8); wraw(w, h, 256);
         if (pass && p1_payload_off) *p1_payload_off = w->n;
         if (src) wraw(w, src, len); else w->n += len;
