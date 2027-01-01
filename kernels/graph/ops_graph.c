@@ -155,6 +155,11 @@ void ops_run(const struct g_step *r, char *in0, char *out, char *p1, long *shift
     bytes = ((u64)(r->n[3] - 1) * (u64)r->sy[3] + (u64)n) * 4; }
   else if (op == G_ATTENTION) { attention(r, a, (const char *)b, (const char *)AT(r->more[0]), r->more[1] == 0xffffffffu ? 0 : AT(r->more[1]), AT(r->more[2]), y); bytes = ((u64)(r->n[0] - 1) * (u64)r->sy[0] + (u64)(r->n[1] - 1) * (u64)r->sy[1] + (u64)r->n[3]) * 4; }
   else if (op == G_DELTA) { delta(r, a, b, AT(r->more[0]), AT(r->more[1]), AT(r->more[2]), AT(r->more[3]), AT(r->more[4]), r->more[5] == 0xffffffffu ? 0 : AT(r->more[5]), y); bytes = 0; }
+  else if (op == G_SUMS) { const long Kp = r->n[0], G = r->n[1], R = r->n[2], M = r->n[3]; float *to = y + M * Kp + G * M * R;
+    for (long m = 0; m < M; ++m) { const float *px = a + m * r->sa[3]; float *py = y + m * Kp; for (long k = n; k < Kp; ++k) py[k] = 0.f;
+      for (long g = 0; g < G; ++g) { const long k1 = (g + 1) * 128 < n ? (g + 1) * 128 : n; vfloat32m1_t t = __riscv_vfmv_v_f_f32m1(0.f, 1); for (long k = g * 128; k < k1;) { const size_t vl = VL(k1 - k); const V v = __riscv_vle32_v_f32m4(px + k, vl); __riscv_vse32_v_f32m4(py + k, v, vl); t = __riscv_vfredusum_vs_f32m4_f32m1(v, t, vl); k += (long)vl; }
+        const float x = __riscv_vfmv_f_s_f32m1_f32(t) * (1.f / 64.f); float *pz = to + (g * M + m) * R; for (long j = 0; j < R;) { const size_t vl = VL(R - j); __riscv_vse32_v_f32m4(pz + j, __riscv_vfmv_v_f_f32m4(x, vl), vl); j += (long)vl; } } }
+    bytes = (u64)(M * Kp + 2 * G * M * R) * 4; }
   else if (op == G_HADAMARD) { for (long i = 0; i < r->n[3]; ++i) hadamard(a + i * r->sa[3], y + i * r->sy[3], n); bytes = ((u64)(r->n[3] - 1) * (u64)r->sy[3] + (u64)n) * 4; }
   else if (op == G_LANES) { to_lanes(r, (const char *)a, b, (char *)y); bytes = 0; }
   else if (op == G_SOFTLANES) { softlanes(r, (float *)a, b, y); bytes = 0; }

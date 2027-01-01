@@ -20,7 +20,7 @@ typedef struct {
   const char *steps; size_t steps_length;                         // instead of g.json
   g6_memory *memory;                                              // the caches lie in this memory (g6_memory_new), at the places that the steps give: ["state", name, number, dims, byte, 1 = fp16, 2 = bf16]
   // Weights that are small whole numbers with one fp16 scale per block of inputs (GGUF Q1_0, Q2_0, Q4_0) go to the NPU as they are, without loss. NULL = none
-  int (*blocks)(void *user, long at, int *bits);                  // the weight at `at`: inputs per scale (a multiple of 32) and bits = 2 (-2..1) or 4 (-8..7); 0 = not such a weight
+  int (*blocks)(void *user, long at, int *bits);                  // the weight at `at`: inputs per scale (a multiple of 32) and bits = 2 (-2..1), 4 (-8..7) or 1 (-1 or +1, a scale per 128 inputs); 0 = not such a weight
   void (*block_row)(void *user, long at, long row, int8_t *q, uint16_t *scales);   // one row of it. Called from several threads
 } g6_graph_weights;
 g6_graph *g6_graph_open_from(g6_dev *d, const char *shell_dir, const char *p0_file, const char *model_dir, int keep, const g6_graph_weights *from);   // nothing is written to the folder until g6_graph_save

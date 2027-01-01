@@ -1,8 +1,9 @@
 // One step of the list, 128 bytes. The list starts at input 0 + 64 and ends with op G_END. Blocks for the matrix part (kernels/jit) and simple steps on the control core (ops_graph.c) in any order.
 // Addresses: in units of 4 bytes, bit 31 set = output buffer, else input 0; bit 30 = weights, then in units of 64 bytes. Strides in f32 values. n is right-aligned: n[4] is the innermost dimension.
 #pragma once
-enum { G_RUN, G_FLUSH, G_COPY, G_ADD, G_SUB, G_MUL, G_DIV, G_RSQRT, G_SIGMOID, G_MEAN, G_SOFTMAX, G_BMM, G_SOFTHEADS, G_SPLAT8, G_EXP, G_SQRT, G_TANH, G_MAX, G_MIN, G_RMAX, G_LOG, G_SIN, G_COS, G_ERF, G_ABS, G_FLOOR, G_LT, G_LE, G_EQ, G_WHERE, G_ARGMAX, G_AT, G_TAKE, G_PUT, G_TURN, G_ATTENTION, G_NORM, G_SWIGLU, G_DELTA, G_HADAMARD, G_TOPK, G_LANES, G_SOFTLANES, G_GATHER, G_END = -1 };
+enum { G_RUN, G_FLUSH, G_COPY, G_ADD, G_SUB, G_MUL, G_DIV, G_RSQRT, G_SIGMOID, G_MEAN, G_SOFTMAX, G_BMM, G_SOFTHEADS, G_SPLAT8, G_EXP, G_SQRT, G_TANH, G_MAX, G_MIN, G_RMAX, G_LOG, G_SIN, G_COS, G_ERF, G_ABS, G_FLOOR, G_LT, G_LE, G_EQ, G_WHERE, G_ARGMAX, G_AT, G_TAKE, G_PUT, G_TURN, G_ATTENTION, G_NORM, G_SWIGLU, G_DELTA, G_HADAMARD, G_TOPK, G_LANES, G_SOFTLANES, G_GATHER, G_SUMS, G_END = -1 };
 enum { G_HALF_A = 1, G_HALF_B = 2, G_HALF_Y = 4, G_BF16 = 8 };   // this operand has 16 bits per value in memory (fp16, with G_BF16 bf16): its strides count such values. Only G_COPY (a, y), G_PUT (y) and G_ATTENTION (k and v = b)
+// G_SUMS: the input of a 1-bit matrix block. a [n3 rows, sa3 apart][n4 values] -> y: the rows, n0 apart (the rest of a row 0), then room for n1 x n3 x n2 values, then for every group of 128 inputs its sum / 64, n2 times each, as [n1 groups][n3 rows][n2]
 struct g_step {
   int op; unsigned y, a, b;         // G_RUN: n = first chunk, chunks, offset of the places in input 0, places; a place = {chunk in the block, byte in the chunk, address, 0}, sorted by chunk
   int n[5], sa[5], sb[5], sy[5];    // G_FLUSH: n[4] values at a that the host has written. G_MEAN, G_SOFTMAX, G_RMAX (largest value): over n[4].
