@@ -280,6 +280,7 @@ int g6_memory_lay(g6_memory *m, g6_window *w, int n) { long at = 0; for (int i =
 void g6_memory_remove(g6_memory *m, void *at, size_t bytes) { for (int i = 0; i < m->nwin; ++i) if ((char *)m->win[i].at >= (char *)at && (char *)m->win[i].at < (char *)at + bytes) m->win[i].at = NULL; }
 void g6_memory_written(g6_memory *m) { m->fresh = 1; }
 static long odd(g6_graph *g, long at) { if (at & 3) fail(g, "a value between two places"); return at; }   // places count 4 bytes
+static void clean_dir(g6_graph *g);
 static int finish(g6_graph *g) {
   int np = 0; for (int i = 0; i < g->ns; ++i) if (g->s[i].block >= 0) { unsigned f, n, q; const g6_jit_place *p; g6_jit_block(g->jit, g->s[i].block, &f, &n, &p, &q); np += (int)q; }
   const long list = 64 + (long)(g->ns + 3) * 128, tab = up(list, 64), c0 = up(tab + np * 16l, 4096); long at = c0;
@@ -300,7 +301,7 @@ static int finish(g6_graph *g) {
   L[k].op = G_END; if (g->bad) return 0;
   if (!packed_read(g)) { if (!pack_all(g)) return fail(g, "out of memory"); if (!g->given) packed_write(g); }
   if (g->from_file != 2) g6_flush(g->p1); g6_flush(g->in); g6_flush(g->mem->b); snprintf(g->dir, sizeof g->dir, "%s/g6jitXXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp"); if (!mkdtemp(g->dir)) return fail(g, "cannot make a folder in %s", g->dir); int ok = !g6_jit_write(g->jit, g->p0, g->dir) || fail(g, "%s", g6_jit_error()); if (ok) { g->pr = g6_load(g->d, g->dir); g->bind = g->pr ? g6_bind_buf(g->d, g->pr, g->p1) : NULL; if (!g->bind) ok = fail(g, "the program does not load: %s", last_error()); }
-  if (!ok) return 0; return 1;
+  clean_dir(g); return ok;                                        // the NPU has the program now: nothing stays on the disk, also when somebody kills us later
 }
 static void clean_dir(g6_graph *g) { if (!g->dir[0]) return; static const char *F[] = { "desc.bin", "p0.bin", "p2.bin" }; char p[700]; for (int i = 0; i < 3; ++i) { snprintf(p, sizeof p, "%s/%s", g->dir, F[i]); unlink(p); } rmdir(g->dir); g->dir[0] = 0; }
 static void *slurp(const char *dir, const char *n, long *len) { char p[1024]; snprintf(p, sizeof p, "%s/%s", dir, n); FILE *f = fopen(p, "rb"); if (!f) return NULL; fseek(f, 0, SEEK_END); *len = ftell(f); rewind(f); char *b = *len > 0 ? malloc((size_t)*len + 1) : NULL; if (b && fread(b, 1, (size_t)*len, f) != (size_t)*len) { free(b); b = NULL; } if (b) b[*len] = 0; fclose(f); return b; }
