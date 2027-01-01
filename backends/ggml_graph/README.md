@@ -18,6 +18,7 @@ The NPU reads an answer that llama.cpp's own CPU code gave (SmolLM2: that float3
 
 - `llama-completion` and `llama-server` with their default settings: several chats at once, chats with several turns.
 - **The first start packs the weights** (1 to 8 s for these models, 17 s for the 3B one) and keeps them in `OUT_DIR/cache` (`G6_GRAPH_CACHE=` another folder; at most `G6_GRAPH_CACHE_MB`, 4096, the longest unused files go first). Each new graph size takes 50 to 90 ms, once per start.
+- **A model that does not fit in memory is refused** before anything is reserved, with the numbers in the terminal (the server then answers "Compute error"). The NPU keeps every weight in 8 bits, so a 1-bit 8B file of 1.2 GB needs 8.2 GB. 1,500 MB have to stay free for Android; `G6_GRAPH_SPARE_MB=` another number.
 - **A large context costs nothing until it is used.** Only the part of the cache that a chat has reached is NPU memory. It grows with the chat: 512 words, 1,024, 2,048 and so on.
 - Weights are stored in 8 bits with one step per row (two 4-bit digits), whatever the GGUF had. For Q4 and 1-bit files that is more than they need: right, but larger and slower than it has to be.
 

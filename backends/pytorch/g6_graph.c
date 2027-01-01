@@ -281,6 +281,12 @@ void g6_memory_remove(g6_memory *m, void *at, size_t bytes) { for (int i = 0; i 
 void g6_memory_written(g6_memory *m) { m->fresh = 1; }
 static long odd(g6_graph *g, long at) { if (at & 3) fail(g, "a value between two places"); return at; }   // places count 4 bytes
 static void clean_dir(g6_graph *g);
+// Android kills apps (Termux first) when memory runs out, so a model that does not fit is refused before anything is reserved. G6_GRAPH_SPARE_MB: what has to stay free
+static int fits(g6_graph *g) {
+  char l[128]; long kb = -1; FILE *f = fopen("/proc/meminfo", "r"); while (f && fgets(l, sizeof l, f) && sscanf(l, "MemAvailable: %ld", &kb) != 1) {} if (f) fclose(f);
+  const char *e = getenv("G6_GRAPH_SPARE_MB"); const double spare = (e && *e ? atof(e) : 1500) * 1048576, have = kb * 1024.0; if (kb < 0 || g->wbytes < 64l << 20 || (double)g->wbytes + spare <= have) return 1;
+  return fail(g, "not enough memory: the weights take %.1f GB on the NPU (8 bits each, whatever the file uses), %.1f GB are free and %.1f GB have to stay free. Close apps or take a smaller model", (double)g->wbytes / 1e9, have / 1e9, spare / 1e9);
+}
 static int finish(g6_graph *g) {
   int np = 0; for (int i = 0; i < g->ns; ++i) if (g->s[i].block >= 0) { unsigned f, n, q; const g6_jit_place *p; g6_jit_block(g->jit, g->s[i].block, &f, &n, &p, &q); np += (int)q; }
   const long list = 64 + (long)(g->ns + 3) * 128, tab = up(list, 64), c0 = up(tab + np * 16l, 4096); long at = c0;
@@ -288,6 +294,7 @@ static int finish(g6_graph *g) {
   const long isz = up(at < 1l << 17 ? 1l << 17 : at, 4096), otop = up(place(g), 4096); g->logs = otop; const long osz = up(otop + (g->ns + 3) * 8, 4096); if (isz >= 1l << 31 || osz >= 1l << 32) return fail(g, "model too large for one call: %ld MB of constants (below 2048), %ld MB of caches and values (below 4096)", isz >> 20, osz >> 20);
   g->in = g6_alloc(g->d, (size_t)isz); g->outsz = osz < 1l << 17 ? 1l << 17 : osz; g->mem = calloc(1, sizeof *g->mem); if (!g->mem) abort(); *g->mem = (g6_memory){ .d = g->d, .refs = 1 }; if (g->from && g->from->memory) { free(g->mem); g->mem = g->from->memory; g->mem->refs++; } if (!memory_room(g->mem, g->outsz)) { g->bad = 1; return 0; } g->pkey = packed_key(g); if (g->given) { if (g->from->folder && *g->from->folder && g->wbytes) snprintf(g->packed, sizeof g->packed, "%s/%016llx.packed", g->from->folder, (unsigned long long)g->pkey); }
   for (int i = 0; i < npool && g->wbytes && !g->p1; ++i) if (pool[i].refs && pool[i].key == g->pkey && pool[i].bytes == g->wbytes && pool[i].d == g->d) { pool[i].refs++; g->p1 = pool[i].b; g->from_file = 2; }
+  if (!g->p1 && !fits(g)) return 0;
   if (!g->p1 && (g->p1 = g6_alloc(g->d, (size_t)(g->wbytes ? g->wbytes : 4096)))) { int i = 0; while (i < npool && pool[i].refs) ++i; if (i == npool) pool = grow(pool, npool, sizeof *pool), ++npool; pool[i] = (shared){ g->pkey, g->wbytes, g->d, g->p1, 1 }; } if (!g->in || !g->mem->b || !g->p1) return fail(g, "no NPU memory: %s", last_error());
   memset(g->in->host, 0, g->in->size); char *I = g->in->host; struct g_step *L = (struct g_step *)(I + 64); struct { unsigned chunk, off, addr, pad; } *P = (void *)(I + tab); int k = 0, pi = 0;
   for (int i = 0; i < g->nr; ++i) { root *r = &g->r[i]; if (r->kind != R_IN || r->last < 0 || r->zero) continue; if (r->input && !r->data) continue; if (r->data && !need(g, r)) return fail(g, "a weight is missing"); if (r->data) memcpy(I + r->addr, r->data, (size_t)r->have * 4); else memcpy(I + r->addr, &r->imm, 4); }
