@@ -65,24 +65,31 @@ aux = [cast(s, [('input_pos', [1])], 0, 'pos_emb_cos', [1, 1]) for s in ('prefil
 aux += [cast(s, [('time_step', [1]), ('input_tokens', [1, 1])], 1, 'mask_global', [1, 1, 1, 1]) for s in ('prefill_mask_1', 'decode_mask')]
 aux += [cast(s, [('input_pos', [1])], 0, 'not_used', [1, 1]) for s in ('prefill_cache_update_1', 'decode_cache_update')]
 open(out + '/aux.tflite', 'wb').write(model(aux))
-size = os.path.getsize(prog)
+size = os.path.getsize(prog) if not os.environ.get('LM_MAIN') else 0
 def main(offset):
     fb = flexbuffers.Builder(force_min_bit_width=flexbuffers.BitWidth.W64)
     with fb.Map():
         fb.Key('bytecode_offset'); fb.UInt(offset); fb.Key('bytecode_size'); fb.UInt(size); fb.Key('name'); fb.String('subgraph_0_fn')
     o = bytes(fb.Finish()); g = lambda key, res: (key, [('embeddings', F32, [1, 1, 1], None), ('kv_cache_v_0', F32, [1, state], None), ('pos_emb_cos', F32, [1, 1], None), (res, F32, [1, 1, words], None)], [0, 1, 2], [3], [(32, [0, 1, 2], [3], o)])
     return model([g('prefill_1', 'kv_slice_v_0'), g('decode', 'logits')], 'DISPATCH_OP', True)      # both signatures run the same program: its bytes are in the file once
-w = main(0); pad = -len(w) % 16; w2 = main(len(w) + pad); assert len(w2) == len(w)
-with open(out + '/main.tflite', 'wb') as f:
-    f.write(w2 + b'\0' * pad)
-    with open(prog, 'rb') as p:
-        while True:
-            c = p.read(1 << 24)
-            if not c: break
-            f.write(c)
-# LiteRT-LM hands the template a message's content as a list of parts ({type: text, text: ..}) or as a string
-TEMPLATE = r"""{%- for message in messages -%}{{- '<|im_start|>' + message.role + '\n' -}}{%- if message.content is string -%}{{- message.content -}}{%- else -%}{%- for part in message.content -%}{%- if part.type == 'text' -%}{{- part.text -}}{%- endif -%}{%- endfor -%}{%- endif -%}{{- '<|im_end|>\n' -}}{%- endfor -%}{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n<think>\n\n</think>\n\n' -}}{%- endif -%}"""       # as the model's own template: the answer starts after an empty thinking block (thinking off)
-open(out + '/llm_metadata.textproto', 'w').write('stop_tokens { token_ids { ids: 151645 } }\nstop_tokens { token_ids { ids: 151643 } }\nmax_num_tokens: %d\nllm_model_type { generic_model { } }\nsampler_params { type: TOP_P k: 20 p: 0.85 temperature: 0.5 }\njinja_prompt_template: "%s"\n' % (ctx, TEMPLATE.replace('\\', '\\\\').replace('"', '\\"')))
+if os.environ.get('LM_MAIN'): os.replace(os.environ['LM_MAIN'], out + '/main.tflite') if os.environ['LM_MAIN'] != out + '/main.tflite' else None      # a main model made earlier (only the metadata changes)
+else:
+    w = main(0); pad = -len(w) % 16; w2 = main(len(w) + pad); assert len(w2) == len(w)
+    with open(out + '/main.tflite', 'wb') as f:
+        f.write(w2 + b'\0' * pad)
+        with open(prog, 'rb') as p:
+            while True:
+                c = p.read(1 << 24)
+                if not c: break
+                f.write(c)
+# The chat template: a file (LM_TEMPLATE; tests/bonsai_chat.jinja is Bonsai's own template, adapted for LiteRT-LM) or plain ChatML. LM_THINKING=1: the template has a thinking switch (enable_thinking);
+# LM_CHANNELS=1: also tell LiteRT-LM that <think>..</think> is a reasoning channel
+TEMPLATE = open(os.environ['LM_TEMPLATE']).read() if os.environ.get('LM_TEMPLATE') else r"""{%- for message in messages -%}{{- '<|im_start|>' + message.role + '\n' -}}{%- if message.content is string -%}{{- message.content -}}{%- else -%}{%- for part in message.content -%}{%- if part.type == 'text' -%}{{- part.text -}}{%- endif -%}{%- endfor -%}{%- endif -%}{{- '<|im_end|>\n' -}}{%- endfor -%}{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n<think>\n\n</think>\n\n' -}}{%- endif -%}"""
+esc = lambda x: x.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
+meta = 'stop_tokens { token_ids { ids: 151645 } }\nstop_tokens { token_ids { ids: 151643 } }\nmax_num_tokens: %d\nllm_model_type { generic_model { } }\nsampler_params { type: TOP_P k: 20 p: 0.85 temperature: 0.5 }\njinja_prompt_template: "%s"\n' % (ctx, esc(TEMPLATE))      # sampler: the GGUF's own general.sampling.* values
+if os.environ.get('LM_THINKING'): meta += 'supports_thinking: true\n'
+if os.environ.get('LM_CHANNELS'): meta += 'channels { channel_name: "thought" start: "<think>" end: "</think>" is_reasoning_channel: true }\n'
+open(out + '/llm_metadata.textproto', 'w').write(meta)
 open(out + '/executor_metadata.binarypb', 'wb').write(bytes([0x12, 0x06, 0x08, 0x01, 0x18, 0x01, 0x28, 0x01]))      # also enable_neon_for_npu_greedy_sampling (1) and enable_npu_non_greedy_sampling (5), so the sampler settings above are used where the runtime can;      # llm_npu_executor_metadata { use_hw_cache_update_for_npu: true }: the executor's own code handles the caches, and with our names it finds nothing to copy
 cmd = ['litert-lm-builder', 'llm_metadata', '--path', out + '/llm_metadata.textproto', 'executor_metadata', '--path', out + '/executor_metadata.binarypb', 'hf_tokenizer', '--path', tok,
        'tflite_model', '--path', out + '/main.tflite', '--model_type', 'prefill_decode', '--backend_constraint', 'npu', 'tflite_model', '--path', out + '/embedder.tflite', '--model_type', 'embedder',
