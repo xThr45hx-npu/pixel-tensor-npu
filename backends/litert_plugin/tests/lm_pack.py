@@ -12,7 +12,8 @@ assert m['calls'] == 1, 'a list that needs several calls is not handled yet'
 assert [n for a, n in ins] == [1, 1, 1, 1, ins[4][1], 1], ins            # word, position, key row, value row, mask, result row
 logits = max(res, key=lambda r: r[1]); blob = open(g + '/in.bin', 'rb').read(); blob += b'\0' * (-len(blob) % 8); pad = -len(blob) % 4096; weights = 4096 + len(blob) + pad
 MAGIC = 0x314d4c3647          # "G6LM1"
-h = struct.pack('<13Q', MAGIC, 4096, len(blob), weights, *[a for a, n in ins], ins[4][1], logits[0], logits[1])
+STOP = int(os.environ.get('LM_STOP', '151645'))      # the word that ends an answer (<|im_end|> of Qwen3); the program gives it when asked for a position past its context
+h = struct.pack('<14Q', MAGIC, 4096, len(blob), weights, *[a for a, n in ins], ins[4][1], logits[0], logits[1], STOP)
 with open(out + '/p1.bin', 'wb') as f:
     f.write(h + b'\0' * (4096 - len(h)) + blob + b'\0' * pad)
     with open(p1, 'rb') as s: shutil.copyfileobj(s, f, 1 << 24)

@@ -30,12 +30,14 @@ void body(uint64_t vt, uint64_t in, uint64_t y, uint64_t p1) {
 // A program that is a whole language model for LiteRT-LM (build_p0.sh with LM=1): input 0 = the word's number (one f32), input 1 = ONE tensor that stays between calls and starts as zeros, input 2 = the word's position (one f32), output = the logits.
 // The weights start with a header, then the list of steps as the engine makes it for one word (its input 0), then the packed weights. The first call copies the list into the tensor; behind it lies the engine's memory with
 // the caches. Cache rows and mask follow from the position, so a host may run a position again (LiteRT-LM does). Zeros in the tensor = the list is copied again.
-struct lm { uint64_t magic, list, list_bytes, weights, at[6], mask, logits, words; };   // at: byte in the list of word, position, key row, value row, mask, result row; logits: byte in the memory
+struct lm { uint64_t magic, list, list_bytes, weights, at[6], mask, logits, words, stop; };   // at: byte in the list of word, position, key row, value row, mask, result row; logits: byte in the memory; stop: the word that ends an answer
 static inline uint64_t call0(uint64_t fn) { register uint64_t a0 __asm__("a0") = fn; __asm__ volatile("jalr ra, %0, 0" : "+r"(a0) : : "a1", "a2", CLOB); return a0; }
 void lm(uint64_t vt, uint64_t word, uint64_t out, uint64_t p1, uint64_t io) {
   const volatile struct lm *h = (const volatile struct lm *)p1; const volatile uint64_t *ai = (const volatile uint64_t *)call0(*(const volatile uint64_t *)(io + 8)); const uint64_t st = ai[2], in = st + 4096, nb = h->list_bytes, y = in + ((nb + 4095) & ~4095ull);
   volatile uint64_t *s = (volatile uint64_t *)st; if (s[0] != h->magic) { const volatile uint64_t *f = (const volatile uint64_t *)(p1 + h->list); volatile uint64_t *t = (volatile uint64_t *)in; for (uint64_t i = 0; i < nb / 8; ++i) t[i] = f[i]; flush(in, nb); s[0] = h->magic; flush(st, 64); }
-  const float nf = *(const volatile float *)ai[4]; const uint64_t n = (uint64_t)nf, m = h->mask; volatile float *v = (volatile float *)(in + h->at[4]);
+  const float nf = *(const volatile float *)ai[4]; const uint64_t n = (uint64_t)nf, m = h->mask;
+  if (n >= m) { volatile float *o = (volatile float *)out; const uint64_t w = h->words; for (uint64_t i = 0; i < w; ++i) o[i] = -1e30f; o[h->stop] = 0.f; flush(out, w * 4); return; }   /* past the end of the context (a host may allow more than the file has): the answer ends here, no cache row is touched */
+  volatile float *v = (volatile float *)(in + h->at[4]);
   *(volatile float *)(in + h->at[0]) = *(const volatile float *)word; for (int i = 1; i < 4; ++i) *(volatile float *)(in + h->at[i]) = nf; *(volatile float *)(in + h->at[5]) = 0.f; for (uint64_t j = 0; j < m; ++j) v[j] = j <= n ? 0.f : -__builtin_inff();
   for (int i = 0; i < 6; ++i) flush(in + h->at[i], i == 4 ? m * 4 : 4);
   body(vt, in, y, p1 + h->weights);
