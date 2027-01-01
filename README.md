@@ -220,6 +220,7 @@ Full numbers and methods: [`docs/RESULTS.md`](docs/RESULTS.md).
 | 2026-12-26 | LFM2.5 attention on the NPU at every length, short chats included (`G6NPU_ATTN_MIN` default 1024 → 0): same score as CPU attention on 48 short questions, 6 calls of 0.35 ms per token, writing 4–9 % slower than with CPU attention while the phone is cool (not solved yet: fewer calls), but faster once it is warm. 12 minutes of non-stop short chats on battery, one run each: with NPU attention steady at 14.3 tok/s in the first 3 minutes and 14.2 in the last 3 (battery 37.6 °C), with CPU attention 15.1 → 11.1 tok/s (battery 40.0 °C; that run started 0.6 °C warmer) | `backends/ggml/ggml-g6npu-attn.inc` |
 | 2026-12-29 | PyTorch and JAX without a compiler: `torch.compile` for whole layers, and `jax.jit`, torch_tpu and torch_xla through a PJRT plug-in | `backends/pytorch/`, `backends/pjrt/`, `kernels/jit/` |
 | 2026-12-30 | torch_tpu runs as a native ARM package, no FEX: start script and helper; adding two arrays is exact, larger models not tried yet | `backends/pjrt/torch_tpu.sh`, `backends/pjrt/export/g6tpu.py` |
+| 2027-01-01 | a real chat model in plain JAX: all 32 layers of SmolLM2-360M, caches and the choice of the next word in one NPU call; programs share their packed weights | `backends/pjrt/tests/jax_chat.py` |
 
 
 ## Layout

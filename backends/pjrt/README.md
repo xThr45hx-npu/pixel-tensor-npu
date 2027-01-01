@@ -12,6 +12,12 @@ fast = torch.compile(f, backend="tpu")        # torch_tpu, native ARM since 2026
 
 Whole transformer layers work in the usual way of writing them, `jax.jit(layer)(weights, x)` and `torch.compile(model, backend="tpu")`, as one NPU call. `backends/pytorch` is the way for PyTorch in Termux itself, without a glibc Python.
 
+**A real chat model in plain JAX** (2027-01-01): [`tests/jax_chat.py`](tests/jax_chat.py) runs SmolLM2-360M-Instruct, 32 layers, from Hugging Face's own files. One NPU call per word holds everything: word lookup, all layers, the attention caches and the choice of the next word. About 50 ms per word with room for 512 words. It reads the answer that float32 gave and has to choose the same next word each time: 69 of 69.
+```sh
+hf download HuggingFaceTB/SmolLM2-360M-Instruct config.json tokenizer.json model.safetensors --local-dir ~/smol   # and the Python package tokenizers
+JAX_PLATFORMS=g6 G6_PJRT_PLATFORM=g6 bash run.sh ~/pjrt 90 env -u LD_PRELOAD PYTHONPATH=$G6_PJRT_PYTHONPATH $G6_PJRT_PYTHON tests/jax_chat.py ~/smol "What is 12 plus 30?" "And which planet is the largest?"
+```
+
 ## What works (2026-12-29, Pixel 11 Pro XL, root)
 | | Result |
 |---|---|
@@ -41,16 +47,18 @@ With `G6_GRAPH_BITS=4` the two JAX layers of the table above are 12 to 13 % off 
 **Attention caches stay on the NPU** (2026-12-31). An input that is only read until a piece of it is replaced (`lax.dynamic_update_slice(cache, new, (0, 0, pos, 0))` or `cache.at[:, :, pos].set(new)`) is written in place, in memory that keeps its values between calls. Nothing of it is copied as long as the same cache comes back. Programs whose caches have the same number, order and sizes share that memory, so one can read the prompt and another one can write. The CPU gets the values when somebody looks at them.
 - Use `donate_argnums` for the caches, and `import g6jax` (`export/g6jax.py`) first: JAX lets only platforms it knows by name give buffers away. Without it the answers are the same, but the cache is copied out before every call.
 - `tests/jax_cache.py`: a small decoder, 16 words at once and then 24 one by one, against the same calculation over the whole text in float64: 0.9 % off (the weights in 8 bits), the next word picked on the NPU, two texts taking turns. `tests/jax_stress.py`: about 7,900 calls of programs that are made and thrown away, every answer checked.
-- Attention over the cache runs on the control core for now: right, but not fast for long caches.
+- Attention over the cache runs on the control core for now: right, but not fast for long caches. In the chat model it is two thirds of the control core's work, and the prompt (64 words per call) takes longer than it should.
 
-**JIT, and what stays on disk.** Everything is compiled on the phone at the first call. Most of that time is packing the weights, so the packed weights are kept in `OUT_DIR/cache` (`G6_PJRT_CACHE=` another folder, empty = off; at most `G6_PJRT_CACHE_MB`, 4096, the longest unused go first). The file name is a hash of the steps and the weights. First call of the Llama-style layer: 1.2 s, in a later process 0.3 s, same bytes. A damaged file is noticed by its length and packed again. Weights that change with every call (training) are not written.
+**JIT, and what stays on disk.** Everything is compiled on the phone at the first call. Most of that time is packing the weights, so the packed weights are kept in `OUT_DIR/cache` (`G6_PJRT_CACHE=` another folder, empty = off; at most `G6_PJRT_CACHE_MB`, 4096, the longest unused go first). The file name is a hash of the weights and their order. First call of the Llama-style layer: 1.2 s, in a later process 0.3 s, same bytes. A damaged file is noticed by its length and packed again. Weights that change with every call (training) are not written.
+
+**Weights exist once.** Programs that use the same weights in the same order, such as one for the prompt and one for single words, share one packed copy on the NPU and one file. Arrays of 64 KB and more lie in memory that the plug-in and the worker both see, so they are not copied on the way either. The chat model (1.4 GB in float32, 483 MB packed): 1.5 s for the first packing on a few CPU threads.
 
 `tests/jax_jit.py` checks all of the first two lines of the first table, that the same input gives the same bytes, that another input gives another answer, and that an unknown step stops. The driver's own run counter went up by exactly the number of calls.
 
 `tests/torch_tpu_arm.py` checks the last line: the sum, the run counter (+1), and that a step that is not built (arc tangent) stops with its name. Whole layers with the ARM package: `tests/torch_tpu_layer.py`.
 
 ## Limits
-- float32, fixed shapes, at most 16 results. Whole numbers and true / false work too; on the NPU they are floats, so whole numbers are exact up to 16 million.
+- float32, fixed shapes, at most 512 inputs and 512 results. Whole numbers and true / false work too; on the NPU they are floats, so whole numbers are exact up to 16 million.
 - Not built yet, each one an error with its name: loops (`while`, `scan`), division of whole numbers, bf16, convolutions, sorting, `gather` and `scatter` beyond looking up rows and writing one piece. Of constants all simple steps are worked out while compiling.
 - Weights may be constants or inputs. Inputs that are used as a matrix are packed when they arrive (1 to 2 s for a layer of width 2,048) and again only when another buffer is passed. A training loop would pack with every step.
 - Matrices that lie on the NPU's 4-bit grid are stored in 4 bits. All others are stored as two 4-bit digits, together 8 bits with one step size per row (`G6_GRAPH_BITS=4`: rounded to 4 bits instead).
@@ -95,4 +103,4 @@ bash torch_xla.sh ~/pjrt $PK 80 tests/torch_xla_layer.py
 - torch_tpu: put `export/` first in `PYTHONPATH` (its `libtpu` folder stands in for Google's package) and set `G6_PJRT_LIB=~/pjrt/libtpu_g6_x86.so PJRT_DEVICE=TPU TPU_SKIP_MDS_QUERY=1 TPU_WORKER_HOSTNAMES=localhost TPU_WORKER_ID=0 TPU_CHIPS_PER_HOST_BOUNDS=1,1,1 TPU_HOST_BOUNDS=1,1,1`.
 - torch_xla (under FEX only an addition was tried): `PJRT_DEVICE=LIBRARY PJRT_LIBRARY_PATH=~/pjrt/libtpu_g6_x86.so XLA_STABLEHLO_COMPILE=1 TPU_SKIP_MDS_QUERY=1 TPU_ACCELERATOR_TYPE=v6e-1 ACCELERATOR_TYPE=v6e-1`.
 
-`G6_PJRT_LOG=1` prints every call. After a change of the PJRT header or a new function, `export/gen_table.py` writes `src/table.inc` again (developers only).
+`G6_PJRT_LOG=1` prints every call, `G6_PJRT_TIMES=10` the control core's cycles per kind of step for the first 10 runs (in `worker.log`). After a change of the PJRT header or a new function, `export/gen_table.py` writes `src/table.inc` again (developers only).
