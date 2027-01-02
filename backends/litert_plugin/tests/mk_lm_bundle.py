@@ -66,24 +66,26 @@ shape = lambda *d: np.array(d, np.int32).tobytes()
 def cast(key, inputs, used, out_name, out_shape):        # int32 inputs; tensor `used` as a float in the shape out_shape
     ts = [(n, I32, s, None) for n, s in inputs] + [('as_float', F32, inputs[used][1], None), ('shape', I32, [len(out_shape)], shape(*out_shape)), (out_name, F32, out_shape, None)]; k = len(inputs)
     return (key, ts, list(range(k)), [k + 2], [(CAST, [used], [k], None), (RESHAPE, [k, k + 1], [k + 2], None)])
-open(out + '/embedder.tflite', 'wb').write(model([cast(s, [('token_ids', [1, 1])], 0, 'embeddings', [1, 1, 1]) for s in ('prefill_embedder_1', 'decode_embedder')]))
-aux = [cast(s, [('input_pos', [1])], 0, 'pos_emb_cos', [1, 1]) for s in ('prefill_rope_1', 'decode_rope')]
-aux += [cast(s, [('time_step', [1]), ('input_tokens', [1, 1])], 1, 'mask_global', [1, 1, 1, 1]) for s in ('prefill_mask_1', 'decode_mask')]
-aux += [cast(s, [('input_pos', [1])], 0, 'not_used', [1, 1]) for s in ('prefill_cache_update_1', 'decode_cache_update')]
+P = int(os.environ.get('LM_BATCH', '1'))      # LM_BATCH=T: the program file has a second entry (f1) that reads T words per call; the prompt is then read in chunks of T (prefill_T), answers are written with the entry f0
+open(out + '/embedder.tflite', 'wb').write(model([cast('prefill_embedder_%d' % P, [('token_ids', [1, P])], 0, 'embeddings', [1, P, 1]), cast('decode_embedder', [('token_ids', [1, 1])], 0, 'embeddings', [1, 1, 1])]))
+aux = [cast('prefill_rope_%d' % P, [('input_pos', [P])], 0, 'pos_emb_cos', [1, P]), cast('decode_rope', [('input_pos', [1])], 0, 'pos_emb_cos', [1, 1])]
+aux += [cast('prefill_mask_%d' % P, [('time_step', [1]), ('input_tokens', [1, P])], 1, 'mask_global', [1, 1, 1, P]), cast('decode_mask', [('time_step', [1]), ('input_tokens', [1, 1])], 1, 'mask_global', [1, 1, 1, 1])]
+aux += [cast('prefill_cache_update_%d' % P, [('input_pos', [P])], 0, 'not_used', [1, P]), cast('decode_cache_update', [('input_pos', [1])], 0, 'not_used', [1, 1])]
 open(out + '/aux.tflite', 'wb').write(model(aux))
 progs = prog.split(',')      # several program files = a model as a row of programs (lm_pack.py): they run one after the other on the same state
 sizes = [os.path.getsize(q) for q in progs] if not os.environ.get('LM_MAIN') else [0]
 def main(base):
     n = len(progs); offs = [base]
     for z in sizes[:-1]: offs.append(offs[-1] + z + (-z % 4096))
-    def opt(k):
+    def opt(k, name='subgraph_0_fn'):
         fb = flexbuffers.Builder(force_min_bit_width=flexbuffers.BitWidth.W64)
         with fb.Map():
-            fb.Key('bytecode_offset'); fb.UInt(offs[k]); fb.Key('bytecode_size'); fb.UInt(sizes[k]); fb.Key('name'); fb.String('subgraph_0_fn')
+            fb.Key('bytecode_offset'); fb.UInt(offs[k]); fb.Key('bytecode_size'); fb.UInt(sizes[k]); fb.Key('name'); fb.String(name)
         return bytes(fb.Finish())
-    def g(key, res):      # op k: [the word or what op k - 1 gave out, the state, the position] -> one number for the next op, or the result
-        ts = [('embeddings', F32, [1, 1, 1], None), ('kv_cache_v_0', F32, [1, state], None), ('pos_emb_cos', F32, [1, 1], None)] + [('next_%d' % k, F32, [1, 1], None) for k in range(n - 1)] + [(res, F32, [1, 1, words], None)]
-        return (key, ts, [0, 1, 2], [2 + n], [(32, [0 if k == 0 else 2 + k, 1, 2], [3 + k], opt(k)) for k in range(n)])
+    def g(key, res, T=1, name='subgraph_0_fn'):      # op k: [the word or what op k - 1 gave out, the state, the position] -> one number for the next op, or the result
+        ts = [('embeddings', F32, [1, T, 1], None), ('kv_cache_v_0', F32, [1, state], None), ('pos_emb_cos', F32, [1, T], None)] + [('next_%d' % k, F32, [1, 1], None) for k in range(n - 1)] + [(res, F32, [1, 1, words], None)]
+        return (key, ts, [0, 1, 2], [2 + n], [(32, [0 if k == 0 else 2 + k, 1, 2], [3 + k], opt(k, name)) for k in range(n)])
+    if P > 1: assert n == 1; return model([g('decode', 'logits', 1, 'f0'), g('prefill_%d' % P, 'kv_slice_v_0', P, 'f1')], 'DISPATCH_OP', True)      # two entries of one program file (same bytes, one copy of the weights): f0 = one word, f1 = P words
     if os.environ.get('LM_ONE') or n > 1: return model([g('decode', 'logits')], 'DISPATCH_OP', True, [('prefill_1', 0, {'kv_slice_v_0': 2 + n})])      # ONE graph in the file, both signatures use it, so every program is loaded once (a large model would not fit twice)
     return model([g('prefill_1', 'kv_slice_v_0'), g('decode', 'logits')], 'DISPATCH_OP', True)      # both signatures run the same program: its bytes are in the file once
 if os.environ.get('LM_MAIN'): os.replace(os.environ['LM_MAIN'], out + '/main.tflite') if os.environ['LM_MAIN'] != out + '/main.tflite' else None      # a main model made earlier (only the metadata changes)
