@@ -71,34 +71,44 @@ aux = [cast(s, [('input_pos', [1])], 0, 'pos_emb_cos', [1, 1]) for s in ('prefil
 aux += [cast(s, [('time_step', [1]), ('input_tokens', [1, 1])], 1, 'mask_global', [1, 1, 1, 1]) for s in ('prefill_mask_1', 'decode_mask')]
 aux += [cast(s, [('input_pos', [1])], 0, 'not_used', [1, 1]) for s in ('prefill_cache_update_1', 'decode_cache_update')]
 open(out + '/aux.tflite', 'wb').write(model(aux))
-size = os.path.getsize(prog) if not os.environ.get('LM_MAIN') else 0
-def main(offset):
-    fb = flexbuffers.Builder(force_min_bit_width=flexbuffers.BitWidth.W64)
-    with fb.Map():
-        fb.Key('bytecode_offset'); fb.UInt(offset); fb.Key('bytecode_size'); fb.UInt(size); fb.Key('name'); fb.String('subgraph_0_fn')
-    o = bytes(fb.Finish()); g = lambda key, res: (key, [('embeddings', F32, [1, 1, 1], None), ('kv_cache_v_0', F32, [1, state], None), ('pos_emb_cos', F32, [1, 1], None), (res, F32, [1, 1, words], None)], [0, 1, 2], [3], [(32, [0, 1, 2], [3], o)])
-    if os.environ.get('LM_ONE'): return model([g('decode', 'logits')], 'DISPATCH_OP', True, [('prefill_1', 0, {'kv_slice_v_0': 3})])      # LM_ONE=1: ONE step in the file, both signatures use it, so the program is loaded once (a large model would not fit twice)
+progs = prog.split(',')      # several program files = a model as a row of programs (lm_pack.py): they run one after the other on the same state
+sizes = [os.path.getsize(q) for q in progs] if not os.environ.get('LM_MAIN') else [0]
+def main(base):
+    n = len(progs); offs = [base]
+    for z in sizes[:-1]: offs.append(offs[-1] + z + (-z % 4096))
+    def opt(k):
+        fb = flexbuffers.Builder(force_min_bit_width=flexbuffers.BitWidth.W64)
+        with fb.Map():
+            fb.Key('bytecode_offset'); fb.UInt(offs[k]); fb.Key('bytecode_size'); fb.UInt(sizes[k]); fb.Key('name'); fb.String('subgraph_0_fn')
+        return bytes(fb.Finish())
+    def g(key, res):      # op k: [the word or what op k - 1 gave out, the state, the position] -> one number for the next op, or the result
+        ts = [('embeddings', F32, [1, 1, 1], None), ('kv_cache_v_0', F32, [1, state], None), ('pos_emb_cos', F32, [1, 1], None)] + [('next_%d' % k, F32, [1, 1], None) for k in range(n - 1)] + [(res, F32, [1, 1, words], None)]
+        return (key, ts, [0, 1, 2], [2 + n], [(32, [0 if k == 0 else 2 + k, 1, 2], [3 + k], opt(k)) for k in range(n)])
+    if os.environ.get('LM_ONE') or n > 1: return model([g('decode', 'logits')], 'DISPATCH_OP', True, [('prefill_1', 0, {'kv_slice_v_0': 2 + n})])      # ONE graph in the file, both signatures use it, so every program is loaded once (a large model would not fit twice)
     return model([g('prefill_1', 'kv_slice_v_0'), g('decode', 'logits')], 'DISPATCH_OP', True)      # both signatures run the same program: its bytes are in the file once
 if os.environ.get('LM_MAIN'): os.replace(os.environ['LM_MAIN'], out + '/main.tflite') if os.environ['LM_MAIN'] != out + '/main.tflite' else None      # a main model made earlier (only the metadata changes)
 else:
-    w = main(0); pad = -len(w) % 16; w2 = main(len(w) + pad); assert len(w2) == len(w)
+    w = main(0); pad = -len(w) % 4096; w2 = main(len(w) + pad); assert len(w2) == len(w)
     with open(out + '/main.tflite', 'wb') as f:
         f.write(w2 + b'\0' * pad)
-        with open(prog, 'rb') as p:
-            while True:
-                c = p.read(1 << 24)
-                if not c: break
-                f.write(c)
+        for q, z in zip(progs, sizes):
+            with open(q, 'rb') as p:
+                while True:
+                    c = p.read(1 << 24)
+                    if not c: break
+                    f.write(c)
+            f.write(b'\0' * (-z % 4096))
 # The chat template: a file (LM_TEMPLATE; tests/bonsai_chat.jinja is Bonsai's own template, adapted for LiteRT-LM) or plain ChatML. LM_THINKING=1: the template has a thinking switch (enable_thinking);
 # LM_CHANNELS=1: also tell LiteRT-LM that <think>..</think> is a reasoning channel
 TEMPLATE = open(os.environ['LM_TEMPLATE']).read() if os.environ.get('LM_TEMPLATE') else r"""{%- for message in messages -%}{{- '<|im_start|>' + message.role + '\n' -}}{%- if message.content is string -%}{{- message.content -}}{%- else -%}{%- for part in message.content -%}{%- if part.type == 'text' -%}{{- part.text -}}{%- endif -%}{%- endfor -%}{%- endif -%}{{- '<|im_end|>\n' -}}{%- endfor -%}{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n<think>\n\n</think>\n\n' -}}{%- endif -%}"""
 esc = lambda x: x.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n')
-meta = 'stop_tokens { token_ids { ids: 151645 } }\nstop_tokens { token_ids { ids: 151643 } }\nmax_num_tokens: %d\nllm_model_type { generic_model { } }\nsampler_params { type: TOP_P k: 20 p: 0.85 temperature: 0.5 }\njinja_prompt_template: "%s"\n' % (ctx, esc(TEMPLATE))      # sampler: the GGUF's own general.sampling.* values
+stops = os.environ.get('LM_STOPS', '151645,151643').split(','); k_, p_, t_ = os.environ.get('LM_SAMPLER', '20,0.85,0.5').split(',')      # defaults: Bonsai 1.7B (Qwen3's words, its GGUF's sampling values)
+meta = ''.join('stop_tokens { token_ids { ids: %s } }\n' % x for x in stops) + 'max_num_tokens: %d\nllm_model_type { generic_model { } }\nsampler_params { type: TOP_P k: %s p: %s temperature: %s }\njinja_prompt_template: "%s"\n' % (ctx, k_, p_, t_, esc(TEMPLATE))      # sampler: the GGUF's own general.sampling.* values
 if os.environ.get('LM_THINKING'): meta += 'supports_thinking: true\n'
 if os.environ.get('LM_CHANNELS'): meta += 'channels { channel_name: "thought" start: "<think>" end: "</think>" is_reasoning_channel: true }\n'
 open(out + '/llm_metadata.textproto', 'w').write(meta)
 open(out + '/executor_metadata.binarypb', 'wb').write(bytes([0x12, 0x06, 0x08, 0x01, 0x18, 0x01, 0x28, 0x01]))      # also enable_neon_for_npu_greedy_sampling (1) and enable_npu_non_greedy_sampling (5), so the sampler settings above are used where the runtime can;      # llm_npu_executor_metadata { use_hw_cache_update_for_npu: true }: the executor's own code handles the caches, and with our names it finds nothing to copy
 cmd = ['litert-lm-builder', 'llm_metadata', '--path', out + '/llm_metadata.textproto', 'executor_metadata', '--path', out + '/executor_metadata.binarypb', 'hf_tokenizer', '--path', tok,
        'tflite_model', '--path', out + '/main.tflite', '--model_type', 'prefill_decode', '--backend_constraint', 'npu', 'tflite_model', '--path', out + '/embedder.tflite', '--model_type', 'embedder',
-       'tflite_model', '--path', out + '/aux.tflite', '--model_type', 'aux', 'output', '--path', out + '/Bonsai-1.7B_int1_ctx%d_Tensor_G6.litertlm' % ctx]
+       'tflite_model', '--path', out + '/aux.tflite', '--model_type', 'aux', 'output', '--path', out + '/%s_int1_ctx%d_Tensor_G6.litertlm' % (os.environ.get('LM_NAME', 'Bonsai-1.7B'), ctx)]
 print(' '.join(cmd)); subprocess.check_call(cmd)
