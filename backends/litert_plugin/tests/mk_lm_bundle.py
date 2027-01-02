@@ -8,7 +8,8 @@ import sys, os, subprocess, flatbuffers, tflite as t, numpy as np
 from flatbuffers import flexbuffers
 prog, state, words, ctx, tok, out = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5], sys.argv[6]; os.makedirs(out, exist_ok=True)
 F32, I32, CAST, RESHAPE = t.TensorType.FLOAT32, t.TensorType.INT32, 53, 22
-def model(graphs, custom=None, stamp=False):
+def model(graphs, custom=None, stamp=False, more=()):
+    # more: [(signature, subgraph, {output name: tensor})]: one more signature for a subgraph that is there already, with other names for its outputs
     # graphs: [(signature, tensors [(name, type, shape, constant or None)], inputs [i], outputs [i], ops [(code, ins, outs, custom options or None)])]
     b = flatbuffers.Builder(4096)
     def ivec(start, vals):
@@ -39,6 +40,11 @@ def model(graphs, custom=None, stamp=False):
         t.SubGraphStart(b); t.SubGraphAddTensors(b, tv); t.SubGraphAddInputs(b, vi); t.SubGraphAddOutputs(b, vo); t.SubGraphAddOperators(b, ov); t.SubGraphAddName(b, gn); sgs.append(t.SubGraphEnd(b))
         def tmap(i): n = b.CreateString(tensors[i][0]); t.TensorMapStart(b); t.TensorMapAddName(b, n); t.TensorMapAddTensorIndex(b, i); return t.TensorMapEnd(b)
         mi = ovec(t.SignatureDefStartInputsVector, [tmap(i) for i in gin]); mo = ovec(t.SignatureDefStartOutputsVector, [tmap(i) for i in gout]); k = b.CreateString(key)
+        t.SignatureDefStart(b); t.SignatureDefAddInputs(b, mi); t.SignatureDefAddOutputs(b, mo); t.SignatureDefAddSignatureKey(b, k); t.SignatureDefAddSubgraphIndex(b, gi); sigs.append(t.SignatureDefEnd(b))
+    for key, gi, outs in more:
+        tensors, gin = graphs[gi][1], graphs[gi][2]
+        def tmap2(name, i): n = b.CreateString(name); t.TensorMapStart(b); t.TensorMapAddName(b, n); t.TensorMapAddTensorIndex(b, i); return t.TensorMapEnd(b)
+        mi = ovec(t.SignatureDefStartInputsVector, [tmap2(tensors[i][0], i) for i in gin]); mo = ovec(t.SignatureDefStartOutputsVector, [tmap2(n, i) for n, i in outs.items()]); k = b.CreateString(key)
         t.SignatureDefStart(b); t.SignatureDefAddInputs(b, mi); t.SignatureDefAddOutputs(b, mo); t.SignatureDefAddSignatureKey(b, k); t.SignatureDefAddSubgraphIndex(b, gi); sigs.append(t.SignatureDefEnd(b))
     ocs = []
     for c in codes:
@@ -71,6 +77,7 @@ def main(offset):
     with fb.Map():
         fb.Key('bytecode_offset'); fb.UInt(offset); fb.Key('bytecode_size'); fb.UInt(size); fb.Key('name'); fb.String('subgraph_0_fn')
     o = bytes(fb.Finish()); g = lambda key, res: (key, [('embeddings', F32, [1, 1, 1], None), ('kv_cache_v_0', F32, [1, state], None), ('pos_emb_cos', F32, [1, 1], None), (res, F32, [1, 1, words], None)], [0, 1, 2], [3], [(32, [0, 1, 2], [3], o)])
+    if os.environ.get('LM_ONE'): return model([g('decode', 'logits')], 'DISPATCH_OP', True, [('prefill_1', 0, {'kv_slice_v_0': 3})])      # LM_ONE=1: ONE step in the file, both signatures use it, so the program is loaded once (a large model would not fit twice)
     return model([g('prefill_1', 'kv_slice_v_0'), g('decode', 'logits')], 'DISPATCH_OP', True)      # both signatures run the same program: its bytes are in the file once
 if os.environ.get('LM_MAIN'): os.replace(os.environ['LM_MAIN'], out + '/main.tflite') if os.environ['LM_MAIN'] != out + '/main.tflite' else None      # a main model made earlier (only the metadata changes)
 else:
