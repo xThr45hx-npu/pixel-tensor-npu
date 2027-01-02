@@ -27,21 +27,25 @@ void body(uint64_t vt, uint64_t in, uint64_t y, uint64_t p1) {
     if (r->log) { uint64_t *l = (uint64_t *)(y + r->log); *l = cyc(); flush((uint64_t)l, 8); } }
 }
 #ifdef G6_LM
-// A program that is a language model for LiteRT-LM, or one of several that are one together (build_p0.sh with LM=1). Inputs: 0 = the word's number (one f32; in a later program of a row: whatever the program before it
-// gave out, not looked at), 1 = ONE tensor that stays between calls and starts as zeros, 2 = the word's position (one f32). Output: the logits (last program) or one number.
-// The weights start with a header. The first program has the list of steps behind it, as the engine makes it for one word (its input 0), and copies it into the tensor when the tensor is new; behind the list lies the
-// engine's memory with the caches. Every program does its own run of steps with its own piece of the packed weights (a model over 2 GB does not fit one program file). Cache rows and mask follow from the position.
-// Zeros in the tensor = the list is copied again. Past the end of the context the last program gives the word that ends an answer and nothing is touched.
-enum { LM_FIRST = 1, LM_LAST = 2, LM_WORD = 0, LM_POS = 1, LM_ZERO = 2 };
-struct lm { uint64_t magic, list, list_bytes, list_room, weights, first, count, flags, mask_at, mask, logits, words, stop, sets; struct { uint32_t at, kind; } set[16]; };   // weights: what to add to the weights' address so that the steps' own addresses fit this piece
+// A program that is a language model for LiteRT-LM, or a part of one (build_p0.sh with LM=1). Inputs: 0 = the numbers of T words (f32; in a later program of a row: whatever the program before it gave out, not
+// looked at), 1 = ONE tensor that stays between calls and starts as zeros, 2 = the T words' positions (f32). Output: the logits (last program of a row) or one number.
+// The weights start with one header of 1,024 bytes per list of steps. A list is what the engine makes for one word or for T words at once (its input 0); which list a program runs is a number in its own code
+// (lm_which, set by the packer). The tensor holds a working copy of every list and behind them the engine's memory with the caches, the same for all lists. A model whose weights do not fit one program file is a row
+// of programs: each does its run of steps with its own piece of the weights. Cache rows and masks follow from the positions; a chunk that is not full (positions that do not count on) writes no cache row for the rest.
+// Zeros in the tensor = the lists are copied again. Past the end of the context the last program gives the word that ends an answer and nothing is touched.
+enum { LM_FIRST = 1, LM_LAST = 2, LM_WORD = 0, LM_POS = 1, LM_ZERO = 2, LM_ROW = 3, LM_END = 4 };   // what to write: the words, their positions, zeros, their cache rows (-1 for a word that is not there), the number of the last word that is there
+struct lm { uint64_t magic, list, list_bytes, room, list_at, weights, first, count, flags, mask_at, mask, logits, words, stop, t, sets; struct { uint32_t at; uint16_t kind, n; } set[12]; };   // weights: what to add to the weights' address so that the steps' own addresses fit this piece; room: bytes of all working copies
+static const volatile uint64_t lm_which = 0x5157484943484c4dull;
 static inline uint64_t call0(uint64_t fn) { register uint64_t a0 __asm__("a0") = fn; __asm__ volatile("jalr ra, %0, 0" : "+r"(a0) : : "a1", "a2", CLOB); return a0; }
 void lm(uint64_t vt, uint64_t word, uint64_t out, uint64_t p1, uint64_t io) {
-  const volatile struct lm *h = (const volatile struct lm *)p1; const volatile uint64_t *ai = (const volatile uint64_t *)call0(*(const volatile uint64_t *)(io + 8)); const uint64_t st = ai[2], in = st + 4096, y = in + h->list_room, fl = h->flags;
-  const float nf = *(const volatile float *)ai[4]; const uint64_t n = (uint64_t)nf, m = h->mask; volatile float *o = (volatile float *)out;
+  const uint64_t which = lm_which; const volatile struct lm *h = (const volatile struct lm *)(p1 + which * 1024); const volatile uint64_t *ai = (const volatile uint64_t *)call0(*(const volatile uint64_t *)(io + 8));
+  const uint64_t st = ai[2], in = st + 4096 + h->list_at, y = st + 4096 + h->room, fl = h->flags, T = h->t, m = h->mask; const volatile float *pos = (const volatile float *)ai[4], *wd = (const volatile float *)word; volatile float *o = (volatile float *)out;
+  const float p0 = pos[0]; const uint64_t n = (uint64_t)p0; uint64_t here = 1; while (here < T && pos[here] == p0 + (float)here) ++here;
   if (n >= m) { if (fl & LM_LAST) { const uint64_t w = h->words; for (uint64_t i = 0; i < w; ++i) o[i] = -1e30f; o[h->stop] = 0.f; flush(out, w * 4); } else { o[0] = 0.f; flush(out, 4); } return; }
-  if (fl & LM_FIRST) { volatile uint64_t *s = (volatile uint64_t *)st; const uint64_t nb = h->list_bytes; if (s[0] != h->magic) { const volatile uint64_t *f = (const volatile uint64_t *)(p1 + h->list); volatile uint64_t *t = (volatile uint64_t *)in; for (uint64_t i = 0; i < nb / 8; ++i) t[i] = f[i]; flush(in, nb); s[0] = h->magic; flush(st, 64); }
-    const float wf = *(const volatile float *)word; const uint64_t k = h->sets; for (uint64_t i = 0; i < k; ++i) { const uint64_t a = in + h->set[i].at; *(volatile float *)a = h->set[i].kind == LM_WORD ? wf : h->set[i].kind == LM_POS ? nf : 0.f; flush(a, 4); }
-    volatile float *v = (volatile float *)(in + h->mask_at); for (uint64_t j = 0; j < m; ++j) v[j] = j <= n ? 0.f : -__builtin_inff(); flush(in + h->mask_at, m * 4); }
+  if (fl & LM_FIRST) { volatile uint64_t *s = (volatile uint64_t *)st; const uint64_t nb = h->list_bytes; if (s[which] != h->magic) { const volatile uint64_t *f = (const volatile uint64_t *)(p1 + h->list); volatile uint64_t *t = (volatile uint64_t *)in; for (uint64_t i = 0; i < nb / 8; ++i) t[i] = f[i]; flush(in, nb); s[which] = h->magic; flush(st, 64); }
+    const uint64_t k = h->sets; for (uint64_t i = 0; i < k; ++i) { const uint64_t a = in + h->set[i].at, c = h->set[i].n, kd = h->set[i].kind; volatile float *v = (volatile float *)a;
+      for (uint64_t j = 0; j < c; ++j) v[j] = kd == LM_WORD ? (j < here ? wd[j] : 0.f) : kd == LM_POS ? (j < here ? pos[j] : 0.f) : kd == LM_ROW ? (j < here ? pos[j] : -1.f) : kd == LM_END ? (float)(here - 1) : 0.f; flush(a, c * 4); }
+    volatile float *v = (volatile float *)(in + h->mask_at); for (uint64_t r = 0; r < T; ++r) { const uint64_t see = r < here ? n + r : n; for (uint64_t j = 0; j < m; ++j) v[r * m + j] = j <= see ? 0.f : -__builtin_inff(); } flush(in + h->mask_at, T * m * 4); }
   volatile uint32_t *part = (volatile uint32_t *)in; part[0] = (uint32_t)h->first; part[1] = (uint32_t)h->count; flush(in, 8);
   body(vt, in, y, p1 + h->weights);
   if (fl & LM_LAST) { const volatile float *l = (const volatile float *)(y + h->logits); const uint64_t w = h->words; for (uint64_t i = 0; i < w; ++i) o[i] = l[i]; flush(out, w * 4); } else { o[0] = 1.f; flush(out, 4); } }
