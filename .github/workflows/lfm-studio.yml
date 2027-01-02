@@ -1,0 +1,31 @@
+name: LFM Studio app
+on:
+  push:
+    paths: ['apps/lfm_studio/**', 'models/lfm2_onecall/**', 'core/**', 'apps/agentc/cJSON.*', '.github/workflows/lfm-studio.yml']
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.14.3' }
+      - name: Test the downloader
+        run: apps/lfm_studio/test/run.sh
+      - name: Build the C server
+        run: ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}" apps/lfm_studio/build_native.sh
+      - name: Build the app
+        working-directory: apps/lfm_studio
+        run: gradle --no-daemon lintDebug assembleDebug
+      - name: Check what is in it
+        run: |
+          APK=apps/lfm_studio/app/build/outputs/apk/debug/app-debug.apk
+          unzip -l "$APK" | grep lib/arm64-v8a/liblfm_serve.so
+          "$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"/apksigner verify --print-certs "$APK"
+          cp "$APK" lfm-studio.apk && sha256sum lfm-studio.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: lfm-studio-apk, path: lfm-studio.apk, if-no-files-found: error }
